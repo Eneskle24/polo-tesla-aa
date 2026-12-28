@@ -32,6 +32,31 @@ const VIEW_PRESETS = {
   drive: { pos: [0, 2.05, -5.6], look: [0, 0.9, 3.8] }
 };
 
+const WEATHER_LABELS = {
+  clear: 'Açık',
+  cloudy: 'Bulutlu',
+  fog: 'Sisli',
+  rain: 'Yağmurlu',
+  snow: 'Karlı',
+  storm: 'Fırtına'
+};
+
+const WEATHER_OPTIONS = [
+  { id: 'auto', label: 'Oto' },
+  { id: 'clear', label: 'Açık' },
+  { id: 'cloudy', label: 'Bulutlu' },
+  { id: 'fog', label: 'Sisli' },
+  { id: 'rain', label: 'Yağmur' },
+  { id: 'snow', label: 'Kar' },
+  { id: 'storm', label: 'Fırtına' }
+];
+
+const COAST_OPTIONS = [
+  { id: 'auto', label: 'Oto' },
+  { id: 'city', label: 'Şehir' },
+  { id: 'coast', label: 'Sahil' }
+];
+
 const ROAD_LENGTH = 150;
 const ROAD_TEX_REPEAT_Z = 42;
 const ROAD_TILE_M = ROAD_LENGTH / ROAD_TEX_REPEAT_Z;
@@ -73,6 +98,19 @@ const BLD_SPAN_Z = 148;
 const BLD_SHOP_COLORS = [0x334155, 0x475569, 0x57534e, 0x3f3f46, 0x1e3a5f, 0x4c1d95];
 const BLD_HOUSE_COLORS = [0x64748b, 0x78716c, 0x4b5563, 0x374151, 0x52525b, 0x292524];
 
+const COAST_RAIL_COUNT = 44;
+const COAST_RAIL_SPACING = 3.5;
+const COAST_RAIL_MIN_Z = -20;
+const FAR_HILL_COUNT = 16;
+const FAR_HILL_SPACING = 11.0;
+const FAR_HILL_MIN_Z = -28;
+const FAR_LIGHT_COUNT = 34;
+const FAR_LIGHT_SPACING = 5.0;
+const FAR_LIGHT_MIN_Z = -28;
+
+const RAIN_COUNT = 190;
+const SNOW_COUNT = 180;
+
 const MANUAL_PREVIEW_SPEED_MPS = 12.0;
 
 const DRIVE_TRIGGER_KMH = 4.0;
@@ -94,7 +132,16 @@ let activeTab = 'car';
 let controlMode = 'auto';
 let effectiveGear = 'park';
 let themeMode = 'auto';
+let carDarkMode = null;
 const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+
+let coastOverride = 'auto';
+let coastActive = false;
+let coastSpot = '';
+let coastDistM = -1;
+
+let weatherOverride = 'auto';
+let wxData = null;
 
 let gpsKmh = 0;
 let gpsHasFix = false;
@@ -160,6 +207,34 @@ function normalizeName(str) {
     .replace(/(\d)([a-zA-Z])/g, '$1 $2')
     .replace(/[_\-./#]+/g, ' ')
     .toLowerCase();
+}
+
+function mapWmoToCondition(code) {
+  if (code === 45 || code === 48) return 'fog';
+  if (code === 95 || code === 96 || code === 99) return 'storm';
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) return 'snow';
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return 'rain';
+  if (code === 2 || code === 3) return 'cloudy';
+  return 'clear';
+}
+
+function isCoastEffective() {
+  if (coastOverride === 'coast') return true;
+  if (coastOverride === 'city') return false;
+  return coastActive;
+}
+
+function getEffectiveWeather() {
+  if (weatherOverride !== 'auto') return weatherOverride;
+  if (wxData && Number.isFinite(wxData.code)) return mapWmoToCondition(wxData.code);
+  return 'clear';
+}
+
+function isDarkEffective() {
+  if (themeMode === 'dark') return true;
+  if (themeMode === 'light') return false;
+  if (carDarkMode !== null) return carDarkMode;
+  return systemDarkQuery.matches;
 }
 
 /* =========================
@@ -259,6 +334,10 @@ const btnTrunk = document.getElementById('btn-trunk');
 const btnTheme = document.getElementById('btn-theme');
 const svgCarBody = document.getElementById('svg-car-body');
 
+let envBadgeEl = null;
+let coastGroupButtons = [];
+let weatherGroupButtons = [];
+
 let renderer, scene, camera, controls;
 let rafId = null;
 let lastTime = 0;
@@ -275,6 +354,7 @@ let headlightBeam = null;
 
 let parkGroup, parkFloorMat, parkRingMat;
 let roadGroup, shoulderMat, roadMat, roadTex = null, laneDashMat, outerLineMat;
+let rightShoulderMesh = null;
 const laneDashes = [];
 
 const lampPairs = [];
@@ -303,6 +383,35 @@ let shopGlowInst = null;
 let shopGlowMat = null;
 let spawnCounter = 1;
 
+let coastGroup = null;
+let seaTex = null;
+let seaMat = null;
+let promenadeMat = null;
+let seawallMat = null;
+let railMat = null;
+let coastRailInst = null;
+const coastRailZs = [];
+let farHillInst = null;
+let farHillMat = null;
+const farHills = [];
+let farLightInst = null;
+let farLightMat = null;
+const farLights = [];
+
+let rainLines = null;
+let rainMat = null;
+let rainPosAttr = null;
+let rainDrops = [];
+let snowPoints = null;
+let snowMat = null;
+let snowPosAttr = null;
+let snowFlakes = [];
+let baseBgColor = new THREE.Color(0x080b10);
+let baseHemiIntensity = 0.42;
+let lightningFlash = 0;
+let nextLightningIn = 8.5;
+let animClockSec = 0;
+
 let shadowMat;
 let headlightDriveGroup, headlightParkGroup, headlightLensGlowGroup;
 let leftLensSprite = null, rightLensSprite = null;
@@ -323,10 +432,205 @@ let camTargetLook = null;
 const tmpDummy = new THREE.Object3D();
 const tmpColor = new THREE.Color();
 
-function isDarkEffective() {
-  if (themeMode === 'dark') return true;
-  if (themeMode === 'light') return false;
-  return systemDarkQuery.matches;
+function updateEnvBadge() {
+  if (!envBadgeEl) return;
+  const coastOn = isCoastEffective();
+  const weather = getEffectiveWeather();
+  const hasWx = Boolean(wxData) || weatherOverride !== 'auto';
+  const parts = [];
+
+  if (coastOn) {
+    const labelSpot = coastOverride === 'coast' && !coastActive ? 'Bebek–Sarıyer' : (coastSpot || 'Bebek–Sarıyer');
+    parts.push(`Boğaz • ${labelSpot}`);
+  }
+  if (hasWx) {
+    const condLabel = WEATHER_LABELS[weather] || 'Açık';
+    if (weatherOverride === 'auto' && wxData && Number.isFinite(wxData.tempC)) {
+      parts.push(`${Math.round(wxData.tempC)}° ${condLabel}`);
+    } else {
+      parts.push(condLabel);
+    }
+  }
+
+  if (!parts.length) {
+    envBadgeEl.classList.add('hidden');
+    return;
+  }
+
+  envBadgeEl.textContent = parts.join('  |  ');
+  envBadgeEl.classList.remove('hidden');
+  envBadgeEl.classList.toggle('is-coast', coastOn);
+}
+
+function buildEnvUI() {
+  const styleId = 'polo-env-style';
+  if (!document.getElementById(styleId)) {
+    const st = document.createElement('style');
+    st.id = styleId;
+    st.textContent = `
+      .env-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 6px;
+        padding: 5px 11px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+        color: #e2e8f0;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+        width: fit-content;
+        max-width: 60vw;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .env-badge.is-coast {
+        border-color: rgba(56, 189, 248, 0.55);
+        color: #e0f2fe;
+        background: rgba(7, 29, 48, 0.78);
+      }
+      .theme-light .env-badge {
+        color: #0f172a;
+        background: rgba(248, 250, 252, 0.82);
+        border-color: rgba(15, 23, 42, 0.16);
+      }
+      .theme-light .env-badge.is-coast {
+        color: #0c4a6e;
+        background: rgba(224, 242, 254, 0.88);
+        border-color: rgba(2, 132, 199, 0.42);
+      }
+      .env-badge.hidden {
+        display: none !important;
+      }
+      .env-config-section {
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid rgba(148, 163, 184, 0.22);
+      }
+      .env-config-title {
+        font-size: 12px;
+        font-weight: 700;
+        opacity: 0.82;
+        margin: 0 0 8px 0;
+        letter-spacing: 0.02em;
+      }
+      .env-pill-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 10px;
+      }
+      .env-pill-btn {
+        padding: 6px 11px;
+        border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: rgba(148, 163, 184, 0.12);
+        color: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .env-pill-btn.active {
+        background: #2563eb;
+        border-color: #3b82f6;
+        color: #ffffff;
+      }
+    `;
+    document.head.appendChild(st);
+  }
+
+  if (gpsBadge && gpsBadge.parentElement && !document.getElementById('env-badge')) {
+    envBadgeEl = document.createElement('button');
+    envBadgeEl.type = 'button';
+    envBadgeEl.id = 'env-badge';
+    envBadgeEl.className = 'env-badge hidden';
+    const parentStyle = window.getComputedStyle(gpsBadge.parentElement);
+    if (!parentStyle.display.includes('flex')) {
+      envBadgeEl.style.position = 'absolute';
+      envBadgeEl.style.left = '14px';
+      envBadgeEl.style.top = '90px';
+      envBadgeEl.style.zIndex = '12';
+      envBadgeEl.style.marginTop = '0';
+    }
+    gpsBadge.parentElement.insertBefore(envBadgeEl, gpsBadge.nextSibling);
+    envBadgeEl.addEventListener('click', () => {
+      if (configModal) configModal.classList.remove('hidden');
+    });
+  }
+
+  if (colorGrid && colorGrid.parentElement && !document.getElementById('env-config-section')) {
+    const host = colorGrid.parentElement;
+    host.style.maxHeight = '84vh';
+    host.style.overflowY = 'auto';
+
+    const sec = document.createElement('div');
+    sec.id = 'env-config-section';
+    sec.className = 'env-config-section';
+
+    const coastTitle = document.createElement('div');
+    coastTitle.className = 'env-config-title';
+    coastTitle.textContent = 'Çevre (Bebek–Sarıyer Sahil)';
+    sec.appendChild(coastTitle);
+
+    const coastRow = document.createElement('div');
+    coastRow.className = 'env-pill-row';
+    coastGroupButtons = COAST_OPTIONS.map((opt) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'env-pill-btn' + (coastOverride === opt.id ? ' active' : '');
+      btn.textContent = opt.label;
+      btn.dataset.envCoast = opt.id;
+      btn.addEventListener('click', () => setCoastOverride(opt.id));
+      coastRow.appendChild(btn);
+      return btn;
+    });
+    sec.appendChild(coastRow);
+
+    const wxTitle = document.createElement('div');
+    wxTitle.className = 'env-config-title';
+    wxTitle.textContent = 'Hava Durumu Teması';
+    sec.appendChild(wxTitle);
+
+    const wxRow = document.createElement('div');
+    wxRow.className = 'env-pill-row';
+    weatherGroupButtons = WEATHER_OPTIONS.map((opt) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'env-pill-btn' + (weatherOverride === opt.id ? ' active' : '');
+      btn.textContent = opt.label;
+      btn.dataset.envWeather = opt.id;
+      btn.addEventListener('click', () => setWeatherOverride(opt.id));
+      wxRow.appendChild(btn);
+      return btn;
+    });
+    sec.appendChild(wxRow);
+
+    host.appendChild(sec);
+  }
+
+  updateEnvBadge();
+}
+
+function setCoastOverride(mode) {
+  coastOverride = mode;
+  coastGroupButtons.forEach((b) => b.classList.toggle('active', b.dataset.envCoast === mode));
+  refreshRoadSceneryLayout();
+  applyTheme();
+  updateEnvBadge();
+}
+
+function setWeatherOverride(mode) {
+  weatherOverride = mode;
+  weatherGroupButtons.forEach((b) => b.classList.toggle('active', b.dataset.envWeather === mode));
+  applyTheme();
+  updateEnvBadge();
 }
 
 function buildStudioEnvironment(pmrem, isDark) {
@@ -426,6 +730,29 @@ function createAsphaltTexture() {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(3.5, ROAD_TEX_REPEAT_Z);
+  return tex;
+}
+
+function createWaterTexture() {
+  const w = 128, h = 128;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#d4e6f5';
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < 60; i++) {
+    const x = hashNoise(i, 1.3) * w;
+    const y = hashNoise(i, 7.9) * h;
+    const len = 14 + hashNoise(i, 3.1) * 30;
+    const alpha = 0.14 + hashNoise(i, 5.2) * 0.22;
+    ctx.fillStyle = i % 2 === 0 ? `rgba(255,255,255,${alpha})` : `rgba(120,165,205,${alpha})`;
+    ctx.fillRect(x, y, len, 2.2);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(6, 20);
   return tex;
 }
 
@@ -581,6 +908,40 @@ function buildStreetLamps() {
   }
 }
 
+function applyTreeMatrices(item, coastOn) {
+  const hideOnSea = coastOn && item.side === -1;
+  if (hideOnSea) {
+    tmpDummy.position.set(0, -60, 0);
+    tmpDummy.rotation.set(0, 0, 0);
+    tmpDummy.scale.set(0.001, 0.001, 0.001);
+    tmpDummy.updateMatrix();
+    treeTrunkInst.setMatrixAt(item.idx, tmpDummy.matrix);
+    for (let t = 0; t < treeCanopyInsts.length; t++) {
+      treeCanopyInsts[t].setMatrixAt(item.idx, tmpDummy.matrix);
+    }
+    return;
+  }
+
+  tmpDummy.position.set(item.x, 0.9 * item.scale, item.z);
+  tmpDummy.rotation.set(0, 0, 0);
+  tmpDummy.scale.set(item.scale, item.scale, item.scale);
+  tmpDummy.updateMatrix();
+  treeTrunkInst.setMatrixAt(item.idx, tmpDummy.matrix);
+
+  for (let t = 0; t < treeCanopyInsts.length; t++) {
+    if (t === item.type) {
+      const yOff = t === 0 ? 3.2 : t === 1 ? 2.6 : t === 2 ? 2.9 : 2.0;
+      tmpDummy.position.set(item.x, yOff * item.scale, item.z);
+      tmpDummy.scale.set(item.scale, item.scale * (t === 3 ? 0.72 : 1.0), item.scale);
+    } else {
+      tmpDummy.position.set(0, -60, 0);
+      tmpDummy.scale.set(0.001, 0.001, 0.001);
+    }
+    tmpDummy.updateMatrix();
+    treeCanopyInsts[t].setMatrixAt(item.idx, tmpDummy.matrix);
+  }
+}
+
 function buildRoadTrees() {
   const totalSlots = TREE_SLOTS_PER_SIDE * 2;
   treeTrunkMat = new THREE.MeshStandardMaterial({ color: 0x4b3626, roughness: 0.92, fog: true });
@@ -616,26 +977,9 @@ function buildRoadTrees() {
       const x = side * randRange(seed, 3.3, 6.8, 8.8);
       const scale = randRange(seed, 4.4, 0.85, 1.35);
 
-      treeItems.push({ idx, side, x, z, type, scale });
-
-      tmpDummy.position.set(x, 0.9 * scale, z);
-      tmpDummy.rotation.set(0, 0, 0);
-      tmpDummy.scale.set(scale, scale, scale);
-      tmpDummy.updateMatrix();
-      treeTrunkInst.setMatrixAt(idx, tmpDummy.matrix);
-
-      for (let t = 0; t < treeCanopyInsts.length; t++) {
-        if (t === type) {
-          const yOff = t === 0 ? 3.2 : t === 1 ? 2.6 : t === 2 ? 2.9 : 2.0;
-          tmpDummy.position.set(x, yOff * scale, z);
-          tmpDummy.scale.set(scale, scale * (t === 3 ? 0.72 : 1.0), scale);
-        } else {
-          tmpDummy.position.set(0, -60, 0);
-          tmpDummy.scale.set(0.001, 0.001, 0.001);
-        }
-        tmpDummy.updateMatrix();
-        treeCanopyInsts[t].setMatrixAt(idx, tmpDummy.matrix);
-      }
+      const item = { idx, side, x, z, type, scale };
+      treeItems.push(item);
+      applyTreeMatrices(item, false);
       idx++;
     }
   });
@@ -674,7 +1018,18 @@ function randomizeBuildingItem(item, zPos) {
   }
 }
 
-function applyBuildingMatrices(item) {
+function applyBuildingMatrices(item, coastOn) {
+  const hideOnSea = coastOn && item.side === -1;
+  if (hideOnSea) {
+    tmpDummy.position.set(0, -60, 0);
+    tmpDummy.rotation.set(0, 0, 0);
+    tmpDummy.scale.set(0.001, 0.001, 0.001);
+    tmpDummy.updateMatrix();
+    buildingInst.setMatrixAt(item.idx, tmpDummy.matrix);
+    if (shopGlowInst) shopGlowInst.setMatrixAt(item.idx, tmpDummy.matrix);
+    return;
+  }
+
   tmpDummy.position.set(item.x, item.h * 0.5 - 0.02, item.z);
   tmpDummy.rotation.set(0, 0, 0);
   tmpDummy.scale.set(item.w, item.h, item.d);
@@ -724,12 +1079,164 @@ function buildRoadBuildings() {
     const item = { idx: i, side, x: 0, z, w: 7, h: 10, d: 7, kind: 2, colorHex: 0x475569 };
     randomizeBuildingItem(item, z);
     buildingItems.push(item);
-    applyBuildingMatrices(item);
+    applyBuildingMatrices(item, false);
   }
 
   buildingInst.instanceMatrix.needsUpdate = true;
   if (buildingInst.instanceColor) buildingInst.instanceColor.needsUpdate = true;
   shopGlowInst.instanceMatrix.needsUpdate = true;
+}
+
+function buildCoastalScenery() {
+  coastGroup = new THREE.Group();
+
+  promenadeMat = new THREE.MeshStandardMaterial({ color: 0x3b4452, roughness: 0.9, metalness: 0.02, fog: true });
+  const prom = new THREE.Mesh(new THREE.PlaneGeometry(2.65, ROAD_LENGTH), promenadeMat);
+  prom.rotation.x = -Math.PI / 2;
+  prom.position.set(-7.05, 0.005, 40);
+  coastGroup.add(prom);
+
+  seawallMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.88, metalness: 0.05, fog: true });
+  const wall = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.68, ROAD_LENGTH), seawallMat);
+  wall.position.set(-8.28, 0.32, 40);
+  coastGroup.add(wall);
+
+  railMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.42, metalness: 0.68, fog: true });
+  const railBar = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, ROAD_LENGTH), railMat);
+  railBar.position.set(-8.28, 0.98, 40);
+  coastGroup.add(railBar);
+
+  coastRailInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.09, 0.36, 0.09), railMat, COAST_RAIL_COUNT);
+  coastRailInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  coastRailInst.frustumCulled = false;
+  for (let i = 0; i < COAST_RAIL_COUNT; i++) {
+    const z = COAST_RAIL_MIN_Z + i * COAST_RAIL_SPACING;
+    coastRailZs.push(z);
+    tmpDummy.position.set(-8.28, 0.8, z);
+    tmpDummy.rotation.set(0, 0, 0);
+    tmpDummy.scale.set(1, 1, 1);
+    tmpDummy.updateMatrix();
+    coastRailInst.setMatrixAt(i, tmpDummy.matrix);
+  }
+  coastRailInst.instanceMatrix.needsUpdate = true;
+  coastGroup.add(coastRailInst);
+
+  seaTex = createWaterTexture();
+  seaMat = new THREE.MeshStandardMaterial({
+    color: 0x0a2540, map: seaTex, roughness: 0.24, metalness: 0.38, envMapIntensity: 0.8, fog: true
+  });
+  const seaMesh = new THREE.Mesh(new THREE.PlaneGeometry(54, ROAD_LENGTH + 20), seaMat);
+  seaMesh.rotation.x = -Math.PI / 2;
+  seaMesh.position.set(-35.4, -0.18, 42);
+  coastGroup.add(seaMesh);
+
+  farHillMat = new THREE.MeshStandardMaterial({ color: 0x162230, roughness: 0.96, metalness: 0.0, fog: true });
+  farHillInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), farHillMat, FAR_HILL_COUNT);
+  farHillInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  farHillInst.frustumCulled = false;
+  for (let i = 0; i < FAR_HILL_COUNT; i++) {
+    const z = FAR_HILL_MIN_Z + i * FAR_HILL_SPACING;
+    const h = randRange(i * 4.3, 1.2, 4.2, 11.5);
+    const d = randRange(i * 4.3, 2.2, 9.5, 16.0);
+    const w = randRange(i * 4.3, 3.2, 8.0, 14.0);
+    const x = -56.0 - randRange(i * 4.3, 4.2, 0.0, 4.5);
+    const item = { x, z, w, h, d };
+    farHills.push(item);
+    tmpDummy.position.set(x, h * 0.5 - 0.3, z);
+    tmpDummy.rotation.set(0, 0, 0);
+    tmpDummy.scale.set(w, h, d);
+    tmpDummy.updateMatrix();
+    farHillInst.setMatrixAt(i, tmpDummy.matrix);
+  }
+  farHillInst.instanceMatrix.needsUpdate = true;
+  coastGroup.add(farHillInst);
+
+  farLightMat = new THREE.MeshBasicMaterial({ color: 0xffd580, toneMapped: false, fog: true });
+  farLightInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.45, 0.32, 0.45), farLightMat, FAR_LIGHT_COUNT);
+  farLightInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  farLightInst.frustumCulled = false;
+  for (let i = 0; i < FAR_LIGHT_COUNT; i++) {
+    const z = FAR_LIGHT_MIN_Z + i * FAR_LIGHT_SPACING;
+    const y = randRange(i * 6.7, 1.1, 0.4, 3.6);
+    const x = -50.2 - randRange(i * 6.7, 2.1, 0.0, 3.8);
+    const item = { x, y, z };
+    farLights.push(item);
+    tmpDummy.position.set(x, y, z);
+    tmpDummy.rotation.set(0, 0, 0);
+    tmpDummy.scale.set(1, 1, 1);
+    tmpDummy.updateMatrix();
+    farLightInst.setMatrixAt(i, tmpDummy.matrix);
+  }
+  farLightInst.instanceMatrix.needsUpdate = true;
+  coastGroup.add(farLightInst);
+
+  coastGroup.visible = false;
+  roadGroup.add(coastGroup);
+}
+
+function buildWeatherEffects() {
+  const rainGeo = new THREE.BufferGeometry();
+  const rainPos = new Float32Array(RAIN_COUNT * 6);
+  rainDrops = [];
+  for (let i = 0; i < RAIN_COUNT; i++) {
+    const x = randRange(i * 3.1, 1.1, -13, 13);
+    const y = randRange(i * 3.1, 2.2, 0.2, 11.5);
+    const z = randRange(i * 3.1, 3.3, -6, 28);
+    const spd = randRange(i * 3.1, 4.4, 15, 22);
+    rainDrops.push({ x, y, z, spd });
+    const bi = i * 6;
+    rainPos[bi] = x; rainPos[bi + 1] = y; rainPos[bi + 2] = z;
+    rainPos[bi + 3] = x; rainPos[bi + 4] = y + 0.55; rainPos[bi + 5] = z;
+  }
+  rainPosAttr = new THREE.BufferAttribute(rainPos, 3);
+  rainGeo.setAttribute('position', rainPosAttr);
+  rainMat = new THREE.LineBasicMaterial({ color: 0xcbe0f5, transparent: true, opacity: 0.36, depthWrite: false });
+  rainLines = new THREE.LineSegments(rainGeo, rainMat);
+  rainLines.frustumCulled = false;
+  rainLines.visible = false;
+  scene.add(rainLines);
+
+  const snowGeo = new THREE.BufferGeometry();
+  const snowPos = new Float32Array(SNOW_COUNT * 3);
+  snowFlakes = [];
+  for (let i = 0; i < SNOW_COUNT; i++) {
+    const x = randRange(i * 5.3, 1.4, -14, 14);
+    const y = randRange(i * 5.3, 2.4, 0.2, 11.0);
+    const z = randRange(i * 5.3, 3.4, -6, 28);
+    const spd = randRange(i * 5.3, 4.4, 1.4, 2.8);
+    const phase = randRange(i * 5.3, 5.4, 0, Math.PI * 2);
+    snowFlakes.push({ x, y, z, spd, phase });
+    snowPos[i * 3] = x; snowPos[i * 3 + 1] = y; snowPos[i * 3 + 2] = z;
+  }
+  snowPosAttr = new THREE.BufferAttribute(snowPos, 3);
+  snowGeo.setAttribute('position', snowPosAttr);
+  const flakeTex = createSoftGlowTexture('rgba(255,255,255,0.95)', 'rgba(230,242,255,0.45)', 'rgba(255,255,255,0)');
+  snowMat = new THREE.PointsMaterial({
+    map: flakeTex, size: 0.2, transparent: true, opacity: 0.85, depthWrite: false, color: 0xf1f5f9
+  });
+  snowPoints = new THREE.Points(snowGeo, snowMat);
+  snowPoints.frustumCulled = false;
+  snowPoints.visible = false;
+  scene.add(snowPoints);
+}
+
+function refreshRoadSceneryLayout() {
+  const coastOn = isCoastEffective();
+  if (coastGroup) coastGroup.visible = coastOn;
+  if (rightShoulderMesh) rightShoulderMesh.visible = !coastOn;
+
+  if (treeTrunkInst && treeCanopyInsts.length) {
+    for (let i = 0; i < treeItems.length; i++) applyTreeMatrices(treeItems[i], coastOn);
+    treeTrunkInst.instanceMatrix.needsUpdate = true;
+    treeCanopyInsts.forEach((inst) => { inst.instanceMatrix.needsUpdate = true; });
+  }
+
+  if (buildingInst && buildingItems.length) {
+    for (let i = 0; i < buildingItems.length; i++) applyBuildingMatrices(buildingItems[i], coastOn);
+    buildingInst.instanceMatrix.needsUpdate = true;
+    if (buildingInst.instanceColor) buildingInst.instanceColor.needsUpdate = true;
+    if (shopGlowInst) shopGlowInst.instanceMatrix.needsUpdate = true;
+  }
 }
 
 function randomizeTrafficCar(car, laneIndex, zPos) {
@@ -926,15 +1433,17 @@ function applyCarColor(colorId) {
   const cfg = CAR_COLORS.find((c) => c.id === colorId) || CAR_COLORS[0];
   currentColorId = cfg.id;
   const dark = isDarkEffective();
+  const weather = getEffectiveWeather();
   const paintColor = new THREE.Color(cfg.hex);
-  const envPower = dark ? cfg.envNight : cfg.envDay;
+  const wetBoost = weather === 'rain' || weather === 'storm' ? 1.15 : 1.0;
+  const envPower = (dark ? cfg.envNight : cfg.envDay) * wetBoost;
 
   carPaintMaterials.forEach((mat) => {
     mat.color.copy(paintColor);
     mat.roughness = cfg.roughness;
     mat.metalness = cfg.metalness;
     mat.clearcoat = cfg.clearcoat;
-    mat.clearcoatRoughness = cfg.clearcoatRoughness;
+    mat.clearcoatRoughness = weather === 'rain' || weather === 'storm' ? 0.02 : cfg.clearcoatRoughness;
     mat.ior = 1.52;
     mat.reflectivity = 1.0;
     mat.specularIntensity = 1.0;
@@ -964,10 +1473,15 @@ function buildEnvironments() {
 
   roadGroup = new THREE.Group();
   shoulderMat = new THREE.MeshBasicMaterial({ color: 0x090d12, toneMapped: false });
-  const shoulder = new THREE.Mesh(new THREE.PlaneGeometry(110, ROAD_LENGTH), shoulderMat);
-  shoulder.rotation.x = -Math.PI / 2;
-  shoulder.position.set(0, -0.02, 40);
-  roadGroup.add(shoulder);
+  const leftShoulder = new THREE.Mesh(new THREE.PlaneGeometry(54, ROAD_LENGTH), shoulderMat);
+  leftShoulder.rotation.x = -Math.PI / 2;
+  leftShoulder.position.set(32.8, -0.02, 40);
+  roadGroup.add(leftShoulder);
+
+  rightShoulderMesh = new THREE.Mesh(new THREE.PlaneGeometry(54, ROAD_LENGTH), shoulderMat);
+  rightShoulderMesh.rotation.x = -Math.PI / 2;
+  rightShoulderMesh.position.set(-32.8, -0.02, 40);
+  roadGroup.add(rightShoulderMesh);
 
   roadTex = createAsphaltTexture();
   roadMat = new THREE.MeshStandardMaterial({ color: 0x151b23, map: roadTex, roughness: 0.94, metalness: 0.0, envMapIntensity: 0.08 });
@@ -1001,6 +1515,7 @@ function buildEnvironments() {
   buildStreetLamps();
   buildRoadTrees();
   buildRoadBuildings();
+  buildCoastalScenery();
   buildTrafficPool();
 
   roadGroup.visible = false;
@@ -1061,17 +1576,26 @@ function buildEnvironments() {
 
 function updateNightLightingVisibility() {
   const dark = isDarkEffective();
+  const weather = getEffectiveWeather();
   const isDrive = effectiveGear === 'drive';
-  if (headlightDriveGroup) headlightDriveGroup.visible = dark && isDrive;
-  if (headlightParkGroup) headlightParkGroup.visible = dark && !isDrive;
-  if (headlightLensGlowGroup) headlightLensGlowGroup.visible = dark;
-  if (taillightGlowMesh) taillightGlowMesh.visible = dark;
-  if (headlightBeam) headlightBeam.intensity = dark ? (isDrive ? 24 : 16) : 0;
-  for (let i = 0; i < lampNightGroups.length; i++) lampNightGroups[i].visible = dark;
+  const lowVis = weather === 'fog' || weather === 'storm';
+  const lampsOn = dark || lowVis;
+  const beamsOn = dark || lowVis || weather === 'rain';
+
+  if (headlightDriveGroup) headlightDriveGroup.visible = beamsOn && isDrive;
+  if (headlightParkGroup) headlightParkGroup.visible = beamsOn && !isDrive;
+  if (headlightLensGlowGroup) headlightLensGlowGroup.visible = beamsOn;
+  if (taillightGlowMesh) taillightGlowMesh.visible = lampsOn;
+  if (headlightBeam) headlightBeam.intensity = dark ? (isDrive ? 24 : 16) : (lowVis ? 14 : (weather === 'rain' ? 8 : 0));
+  if (lampBulbMat) lampBulbMat.color.setHex(lampsOn ? 0xffdf70 : 0x9099a6);
+  for (let i = 0; i < lampNightGroups.length; i++) lampNightGroups[i].visible = lampsOn;
 }
 
 function applyTheme() {
   const dark = isDarkEffective();
+  const weather = getEffectiveWeather();
+  const coastOn = isCoastEffective();
+
   document.documentElement.classList.toggle('theme-light', !dark);
 
   if (themeMode === 'auto') { btnTheme.textContent = 'Tema: Oto'; btnTheme.classList.remove('active'); }
@@ -1079,23 +1603,99 @@ function applyTheme() {
   else { btnTheme.textContent = 'Tema: Gündüz'; btnTheme.classList.add('active'); }
 
   if (!scene) return;
-  const bgHex = dark ? 0x080b10 : 0xd4dde8;
-  scene.background = new THREE.Color(bgHex);
-  scene.fog = new THREE.Fog(bgHex, 26, 86);
+
+  let bgHex = dark ? 0x080b10 : 0xd4dde8;
+  let fogNear = 26, fogFar = 86;
+  let hemi = dark ? 0.42 : 0.72;
+  let keyI = dark ? 1.15 : 1.55;
+  let rimI = dark ? 1.15 : 0.85;
+  let fillI = dark ? 0.45 : 0.55;
+  let roadHex = dark ? 0x161c24 : 0x596372;
+  let roadRough = 0.94, roadMetal = 0.0, roadEnv = 0.08;
+  let shoulderHex = dark ? 0x080b10 : 0xc5d0de;
+  let parkHex = dark ? 0x11161e : 0xbcc7d6;
+  let expo = dark ? 1.06 : 0.98;
+
+  if (weather === 'cloudy') {
+    bgHex = dark ? 0x0b1018 : 0xb6c1ce;
+    fogNear = 22; fogFar = 74;
+    hemi = dark ? 0.48 : 0.78;
+    keyI = dark ? 0.85 : 1.15;
+    rimI = dark ? 0.95 : 0.75;
+    roadHex = dark ? 0x151a22 : 0x4e5766;
+  } else if (weather === 'fog') {
+    bgHex = dark ? 0x1c232d : 0xc4cdd6;
+    fogNear = 9; fogFar = 38;
+    hemi = dark ? 0.62 : 0.88;
+    keyI = dark ? 0.7 : 0.9;
+    rimI = dark ? 0.75 : 0.65;
+    roadHex = dark ? 0x1e2530 : 0x5a6370;
+    shoulderHex = bgHex;
+  } else if (weather === 'rain') {
+    bgHex = dark ? 0x060a10 : 0x8c9aa8;
+    fogNear = 17; fogFar = 60;
+    hemi = dark ? 0.5 : 0.7;
+    keyI = dark ? 0.95 : 0.95;
+    rimI = dark ? 1.25 : 0.85;
+    roadHex = dark ? 0x0e131b : 0x363e4a;
+    roadRough = dark ? 0.24 : 0.27;
+    roadMetal = dark ? 0.24 : 0.18;
+    roadEnv = dark ? 0.65 : 0.56;
+    shoulderHex = dark ? 0x060a10 : 0x7b8896;
+    parkHex = dark ? 0x0c1118 : 0x6f7c8a;
+  } else if (weather === 'storm') {
+    bgHex = dark ? 0x05070c : 0x687686;
+    fogNear = 13; fogFar = 50;
+    hemi = dark ? 0.4 : 0.62;
+    keyI = dark ? 0.75 : 0.72;
+    rimI = dark ? 1.05 : 0.8;
+    roadHex = dark ? 0x0b1017 : 0x2b323d;
+    roadRough = 0.2;
+    roadMetal = 0.26;
+    roadEnv = 0.72;
+    shoulderHex = bgHex;
+    parkHex = dark ? 0x0a0e15 : 0x5a6674;
+  } else if (weather === 'snow') {
+    bgHex = dark ? 0x16202e : 0xcbd6e2;
+    fogNear = 14; fogFar = 52;
+    hemi = dark ? 0.72 : 0.95;
+    keyI = dark ? 1.05 : 1.2;
+    rimI = dark ? 1.1 : 0.85;
+    roadHex = dark ? 0x222c38 : 0x6d7785;
+    roadRough = 0.68;
+    shoulderHex = dark ? 0x283444 : 0xdfe7ef;
+    parkHex = dark ? 0x1c2735 : 0xcfd9e4;
+  }
+
+  baseBgColor.setHex(bgHex);
+  if (coastOn && (weather === 'clear' || weather === 'cloudy')) {
+    tmpColor.setHex(dark ? 0x071526 : 0xbad2eb);
+    baseBgColor.lerp(tmpColor, 0.38);
+  }
+
+  scene.background = baseBgColor.clone();
+  scene.fog = new THREE.Fog(baseBgColor.getHex(), fogNear, fogFar);
   if (nightEnvTex && dayEnvTex) scene.environment = dark ? nightEnvTex : dayEnvTex;
 
-  hemiLight.intensity = dark ? 0.42 : 0.72;
-  keyLight.intensity = dark ? 1.15 : 1.55;
-  rimLight.intensity = dark ? 1.15 : 0.85;
-  sideFillLight.intensity = dark ? 0.45 : 0.55;
-  renderer.toneMappingExposure = dark ? 1.06 : 0.98;
+  baseHemiIntensity = hemi;
+  hemiLight.intensity = hemi;
+  keyLight.intensity = keyI;
+  rimLight.intensity = rimI;
+  sideFillLight.intensity = fillI;
+  renderer.toneMappingExposure = expo;
 
-  parkFloorMat.color.setHex(dark ? 0x11161e : 0xbcc7d6);
+  parkFloorMat.color.setHex(parkHex);
+  parkFloorMat.roughness = weather === 'rain' || weather === 'storm' ? 0.3 : 0.78;
   parkRingMat.color.setHex(dark ? 0x3b82f6 : 0x2563eb);
   parkRingMat.opacity = dark ? 0.42 : 0.36;
 
-  shoulderMat.color.setHex(dark ? 0x080b10 : 0xc5d0de);
-  roadMat.color.setHex(dark ? 0x161c24 : 0x596372);
+  shoulderMat.color.setHex(shoulderHex);
+  roadMat.color.setHex(roadHex);
+  roadMat.roughness = roadRough;
+  roadMat.metalness = roadMetal;
+  roadMat.envMapIntensity = roadEnv;
+  roadMat.needsUpdate = true;
+
   laneDashMat.color.setHex(0xffffff);
   outerLineMat.color.setHex(dark ? 0x94a3b8 : 0xf1f5f9);
   outerLineMat.opacity = dark ? 0.85 : 0.94;
@@ -1103,43 +1703,103 @@ function applyTheme() {
 
   if (lampPoleMat) lampPoleMat.color.setHex(dark ? 0x222a36 : 0x7c8694);
   if (lampHeadMat) lampHeadMat.color.setHex(dark ? 0x2a3444 : 0x626b78);
-  if (lampBulbMat) lampBulbMat.color.setHex(dark ? 0xffdf70 : 0x9099a6);
 
-  if (buildingMat) buildingMat.emissiveIntensity = dark ? 0.75 : 0.0;
-  if (shopGlowMat) shopGlowMat.opacity = dark ? 0.72 : 0.0;
-  if (trafficTailMat) trafficTailMat.color.setHex(dark ? 0xff2222 : 0xaa1818);
-  if (trafficHeadMat) trafficHeadMat.color.setHex(dark ? 0xffffff : 0xe2e8f0);
+  if (seaMat) {
+    let seaHex = dark ? 0x07182b : 0x1f6291;
+    if (weather === 'rain' || weather === 'storm') seaHex = dark ? 0x071320 : 0x274c66;
+    else if (weather === 'fog' || weather === 'snow') seaHex = dark ? 0x152536 : 0x5c7c96;
+    seaMat.color.setHex(seaHex);
+    seaMat.roughness = weather === 'rain' || weather === 'storm' ? 0.34 : 0.22;
+    seaMat.envMapIntensity = dark ? 0.85 : 0.72;
+  }
+  if (promenadeMat) promenadeMat.color.setHex(dark ? 0x1b222d : (weather === 'snow' ? 0xcbd5e1 : 0x64748b));
+  if (seawallMat) seawallMat.color.setHex(dark ? 0x222b38 : 0x7b8794);
+  if (railMat) railMat.color.setHex(dark ? 0x475569 : 0xcbd5e1);
+  if (farHillMat) farHillMat.color.setHex(dark ? 0x0d1724 : (weather === 'fog' ? 0x8ea0b2 : 0x475e75));
+  if (farLightInst) farLightInst.visible = dark || weather === 'fog' || weather === 'storm';
+
+  if (rainLines && rainMat) {
+    rainLines.visible = weather === 'rain' || weather === 'storm';
+    rainMat.color.setHex(dark ? 0xbfd8f5 : 0xe2edf8);
+    rainMat.opacity = weather === 'storm' ? (dark ? 0.46 : 0.38) : (dark ? 0.36 : 0.28);
+  }
+  if (snowPoints && snowMat) {
+    snowPoints.visible = weather === 'snow';
+    snowMat.opacity = dark ? 0.86 : 0.92;
+  }
+
+  if (buildingMat) buildingMat.emissiveIntensity = dark || weather === 'fog' || weather === 'storm' ? 0.75 : 0.0;
+  if (shopGlowMat) shopGlowMat.opacity = dark || weather === 'fog' || weather === 'storm' ? 0.72 : 0.0;
+  if (trafficTailMat) trafficTailMat.color.setHex(dark || weather === 'fog' || weather === 'storm' ? 0xff2222 : 0xaa1818);
+  if (trafficHeadMat) trafficHeadMat.color.setHex(dark || weather === 'fog' || weather === 'storm' ? 0xffffff : 0xe2e8f0);
 
   treeCanopyMats.forEach((mat) => {
     mat.emissive.setHex(dark ? 0x07130a : 0x000000);
     mat.emissiveIntensity = dark ? 0.25 : 0.0;
   });
 
+  const lampsOn = dark || weather === 'fog' || weather === 'storm';
   drlMaterials.forEach((mat) => {
-    if (mat.emissive) { mat.emissive.setHex(dark ? 0xffffff : 0xdde5ef); mat.emissiveIntensity = dark ? 3.2 : 0.22; }
-    if (mat.color) mat.color.setHex(dark ? 0xffffff : 0xcbd5e1);
-    mat.toneMapped = !dark;
+    if (mat.emissive) { mat.emissive.setHex(lampsOn ? 0xffffff : 0xdde5ef); mat.emissiveIntensity = lampsOn ? 3.2 : 0.22; }
+    if (mat.color) mat.color.setHex(lampsOn ? 0xffffff : 0xcbd5e1);
+    mat.toneMapped = !lampsOn;
   });
 
   tailMaterials.forEach((mat) => {
-    if (mat.emissive) { mat.emissive.setHex(dark ? 0xff1a1a : 0x450a0a); mat.emissiveIntensity = dark ? 3.0 : 0.08; }
-    if (mat.color) mat.color.setHex(dark ? 0xff2b2b : 0x8f1515);
-    mat.toneMapped = !dark;
+    if (mat.emissive) { mat.emissive.setHex(lampsOn ? 0xff1a1a : 0x450a0a); mat.emissiveIntensity = lampsOn ? 3.0 : 0.08; }
+    if (mat.color) mat.color.setHex(lampsOn ? 0xff2b2b : 0x8f1515);
+    mat.toneMapped = !lampsOn;
   });
 
   plateMaterials.forEach((mat) => {
     if (mat.emissive) { mat.emissive.setHex(dark ? 0xfff3db : 0x000000); mat.emissiveIntensity = dark ? 2.0 : 0.0; }
   });
 
+  refreshRoadSceneryLayout();
   updateNightLightingVisibility();
   applyCarColor(currentColorId);
 }
+
+window.__setCarDarkMode = (isDark) => {
+  carDarkMode = Boolean(isDark);
+  if (themeMode === 'auto') applyTheme();
+};
 
 window.__setTheme = (mode) => {
   if (mode === 'dark' || mode === 'light' || mode === 'auto') {
     themeMode = mode;
     applyTheme();
   }
+};
+
+window.__onCoastUpdate = (active, spot, distM) => {
+  const nextActive = Boolean(active);
+  const nextSpot = typeof spot === 'string' ? spot : '';
+  const changed = nextActive !== coastActive || nextSpot !== coastSpot;
+  coastActive = nextActive;
+  coastSpot = nextSpot;
+  coastDistM = Number.isFinite(distM) ? distM : -1;
+  if (changed && coastOverride === 'auto' && scene) {
+    refreshRoadSceneryLayout();
+    applyTheme();
+  }
+  updateEnvBadge();
+};
+
+window.__onWeatherUpdate = (code, tempC, isDay, windKmh, updatedMs) => {
+  const safeCode = Number.isFinite(code) ? Math.round(code) : -1;
+  if (safeCode < 0) return;
+  wxData = {
+    code: safeCode,
+    tempC: Number.isFinite(tempC) ? tempC : NaN,
+    isDay: Number.isFinite(isDay) ? isDay : 1,
+    windKmh: Number.isFinite(windKmh) ? Math.max(0, windKmh) : 0,
+    updatedMs: Number.isFinite(updatedMs) ? updatedMs : Date.now()
+  };
+  if (weatherOverride === 'auto' && scene) {
+    applyTheme();
+  }
+  updateEnvBadge();
 };
 
 function applyEffectiveGear(gear, instantCam = false) {
@@ -1247,6 +1907,7 @@ function initCarScene() {
   try {
     enhanceSeatButtons();
     buildColorUI();
+    buildEnvUI();
     applyCarColor(currentColorId);
 
     scene = new THREE.Scene();
@@ -1276,6 +1937,7 @@ function initCarScene() {
     scene.add(headlightBeam); scene.add(headlightBeam.target);
 
     buildEnvironments();
+    buildWeatherEffects();
 
     controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true; controls.dampingFactor = 0.07; controls.enablePan = false;
@@ -1287,7 +1949,7 @@ function initCarScene() {
 
     controls.addEventListener('start', () => { camTargetPos = null; camTargetLook = null; });
     renderer.domElement.addEventListener('webglcontextlost', (e) => { e.preventDefault(); stopCarLoop(); showToast('3D grafik bağlamı yenileniyor...', 2500); });
-    systemDarkQuery.addEventListener('change', () => { if (themeMode === 'auto') applyTheme(); });
+    systemDarkQuery.addEventListener('change', () => { if (themeMode === 'auto' && carDarkMode === null) applyTheme(); });
     window.addEventListener('resize', onCarResize);
 
     applyTheme();
@@ -1592,6 +2254,7 @@ function setupArticulatedParts(stage, modelRoot) {
 
 function updateDynamicRoadWorld(speedMps, dt) {
   const dz = speedMps * dt;
+  const coastOn = isCoastEffective();
   const dashSpan = DASH_COUNT * DASH_SPACING;
   const lampSpan = LAMP_COUNT * LAMP_SPACING;
   const treeSpan = TREE_SLOTS_PER_SIDE * TREE_SPACING;
@@ -1610,6 +2273,50 @@ function updateDynamicRoadWorld(speedMps, dt) {
     if (pair.position.z < LAMP_MIN_Z) pair.position.z += lampSpan;
   }
 
+  if (coastOn && coastRailInst) {
+    const railSpan = COAST_RAIL_COUNT * COAST_RAIL_SPACING;
+    for (let i = 0; i < coastRailZs.length; i++) {
+      coastRailZs[i] -= dz;
+      if (coastRailZs[i] < COAST_RAIL_MIN_Z) coastRailZs[i] += railSpan;
+      tmpDummy.position.set(-8.28, 0.8, coastRailZs[i]);
+      tmpDummy.rotation.set(0, 0, 0);
+      tmpDummy.scale.set(1, 1, 1);
+      tmpDummy.updateMatrix();
+      coastRailInst.setMatrixAt(i, tmpDummy.matrix);
+    }
+    coastRailInst.instanceMatrix.needsUpdate = true;
+
+    const farDz = dz * 0.14;
+    if (farHillInst) {
+      const hillSpan = FAR_HILL_COUNT * FAR_HILL_SPACING;
+      for (let i = 0; i < farHills.length; i++) {
+        const hItem = farHills[i];
+        hItem.z -= farDz;
+        if (hItem.z < FAR_HILL_MIN_Z) hItem.z += hillSpan;
+        tmpDummy.position.set(hItem.x, hItem.h * 0.5 - 0.3, hItem.z);
+        tmpDummy.rotation.set(0, 0, 0);
+        tmpDummy.scale.set(hItem.w, hItem.h, hItem.d);
+        tmpDummy.updateMatrix();
+        farHillInst.setMatrixAt(i, tmpDummy.matrix);
+      }
+      farHillInst.instanceMatrix.needsUpdate = true;
+    }
+    if (farLightInst) {
+      const lightSpan = FAR_LIGHT_COUNT * FAR_LIGHT_SPACING;
+      for (let i = 0; i < farLights.length; i++) {
+        const lItem = farLights[i];
+        lItem.z -= farDz;
+        if (lItem.z < FAR_LIGHT_MIN_Z) lItem.z += lightSpan;
+        tmpDummy.position.set(lItem.x, lItem.y, lItem.z);
+        tmpDummy.rotation.set(0, 0, 0);
+        tmpDummy.scale.set(1, 1, 1);
+        tmpDummy.updateMatrix();
+        farLightInst.setMatrixAt(i, tmpDummy.matrix);
+      }
+      farLightInst.instanceMatrix.needsUpdate = true;
+    }
+  }
+
   if (treeTrunkInst && treeCanopyInsts.length) {
     for (let i = 0; i < treeItems.length; i++) {
       const item = treeItems[i];
@@ -1620,24 +2327,7 @@ function updateDynamicRoadWorld(speedMps, dt) {
         item.type = Math.floor(randRange(s, 1.4, 0, 4));
         item.scale = randRange(s, 2.8, 0.82, 1.38);
       }
-      tmpDummy.position.set(item.x, 0.9 * item.scale, item.z);
-      tmpDummy.rotation.set(0, 0, 0);
-      tmpDummy.scale.set(item.scale, item.scale, item.scale);
-      tmpDummy.updateMatrix();
-      treeTrunkInst.setMatrixAt(item.idx, tmpDummy.matrix);
-
-      for (let t = 0; t < treeCanopyInsts.length; t++) {
-        if (t === item.type) {
-          const yOff = t === 0 ? 3.2 : t === 1 ? 2.6 : t === 2 ? 2.9 : 2.0;
-          tmpDummy.position.set(item.x, yOff * item.scale, item.z);
-          tmpDummy.scale.set(item.scale, item.scale * (t === 3 ? 0.72 : 1.0), item.scale);
-        } else {
-          tmpDummy.position.set(0, -60, 0);
-          tmpDummy.scale.set(0.001, 0.001, 0.001);
-        }
-        tmpDummy.updateMatrix();
-        treeCanopyInsts[t].setMatrixAt(item.idx, tmpDummy.matrix);
-      }
+      applyTreeMatrices(item, coastOn);
     }
     treeTrunkInst.instanceMatrix.needsUpdate = true;
     treeCanopyInsts.forEach((inst) => { inst.instanceMatrix.needsUpdate = true; });
@@ -1652,7 +2342,7 @@ function updateDynamicRoadWorld(speedMps, dt) {
         randomizeBuildingItem(item, item.z + BLD_SPAN_Z);
         bldDirty = true;
       }
-      applyBuildingMatrices(item);
+      applyBuildingMatrices(item, coastOn);
     }
     buildingInst.instanceMatrix.needsUpdate = true;
     if (bldDirty && buildingInst.instanceColor) buildingInst.instanceColor.needsUpdate = true;
@@ -1701,6 +2391,86 @@ function updateDynamicRoadWorld(speedMps, dt) {
   for (let i = 0; i < wheelPivots.length; i++) wheelPivots[i].pivot.rotation.x += dz / wheelPivots[i].radius;
 }
 
+function updateAmbientWeather(dt, driveSpeedMps) {
+  animClockSec += dt;
+  const weather = getEffectiveWeather();
+  const coastOn = isCoastEffective();
+  const windKmh = wxData && Number.isFinite(wxData.windKmh) ? wxData.windKmh : (weather === 'storm' ? 32 : 8);
+  const windTilt = Math.min(2.4, windKmh * 0.045);
+
+  if (coastOn && seaTex) {
+    seaTex.offset.x = (seaTex.offset.x + dt * (0.04 + windKmh * 0.002)) % 1;
+    seaTex.offset.y = (seaTex.offset.y - dt * (0.06 + driveSpeedMps * 0.025)) % 1;
+  }
+
+  if (rainLines && rainLines.visible && rainPosAttr) {
+    const arr = rainPosAttr.array;
+    const zMin = effectiveGear === 'drive' ? -4 : -8;
+    const zMax = effectiveGear === 'drive' ? 28 : 12;
+    const streakLen = weather === 'storm' ? 0.72 : 0.54;
+    const fwdPush = Math.min(18, driveSpeedMps * 0.85);
+    for (let i = 0; i < rainDrops.length; i++) {
+      const d = rainDrops[i];
+      d.y -= d.spd * dt;
+      d.x += windTilt * dt * 0.9;
+      d.z -= fwdPush * dt;
+      if (d.y < 0.05 || d.z < zMin) {
+        d.y = 9.5 + (i % 5) * 0.55;
+        d.x = ((d.x + 26) % 26) - 13;
+        d.z = zMax - (i % 7) * 0.6;
+      }
+      const bi = i * 6;
+      arr[bi] = d.x; arr[bi + 1] = d.y; arr[bi + 2] = d.z;
+      arr[bi + 3] = d.x - windTilt * 0.07;
+      arr[bi + 4] = d.y + streakLen;
+      arr[bi + 5] = d.z + fwdPush * 0.032;
+    }
+    rainPosAttr.needsUpdate = true;
+  }
+
+  if (snowPoints && snowPoints.visible && snowPosAttr) {
+    const arr = snowPosAttr.array;
+    const zMin = effectiveGear === 'drive' ? -4 : -8;
+    const zMax = effectiveGear === 'drive' ? 28 : 12;
+    const fwdPush = Math.min(14, driveSpeedMps * 0.6);
+    for (let i = 0; i < snowFlakes.length; i++) {
+      const f = snowFlakes[i];
+      f.y -= f.spd * dt;
+      f.x += (Math.sin(animClockSec * 1.4 + f.phase) * 0.55 + windTilt * 0.25) * dt;
+      f.z -= fwdPush * dt;
+      if (f.y < 0.05 || f.z < zMin) {
+        f.y = 9.5 + (i % 4) * 0.5;
+        f.x = ((f.x + 28) % 28) - 14;
+        f.z = zMax - (i % 6) * 0.7;
+      }
+      arr[i * 3] = f.x;
+      arr[i * 3 + 1] = f.y;
+      arr[i * 3 + 2] = f.z;
+    }
+    snowPosAttr.needsUpdate = true;
+  }
+
+  if (weather === 'storm') {
+    nextLightningIn -= dt;
+    if (nextLightningIn <= 0) {
+      lightningFlash = 1.0;
+      nextLightningIn = 7.0 + Math.random() * 8.0;
+    }
+    if (lightningFlash > 0) {
+      lightningFlash = Math.max(0, lightningFlash - dt * 4.2);
+      hemiLight.intensity = baseHemiIntensity + lightningFlash * 0.58;
+      tmpColor.setHex(0xb8cde8);
+      scene.background.copy(baseBgColor).lerp(tmpColor, lightningFlash * 0.28);
+    } else {
+      hemiLight.intensity = baseHemiIntensity;
+    }
+  } else if (lightningFlash > 0) {
+    lightningFlash = 0;
+    hemiLight.intensity = baseHemiIntensity;
+    scene.background.copy(baseBgColor);
+  }
+}
+
 function startCarLoop() {
   if (rafId !== null || !renderer) return;
   lastTime = performance.now();
@@ -1716,10 +2486,13 @@ function startCarLoop() {
     doorPivots.forEach(({ pivot, openAngle }) => { pivot.rotation.y += ((doorsOpen ? openAngle : 0) - pivot.rotation.y) * lerpFactor; });
     if (trunkPivot) trunkPivot.pivot.rotation.x += ((trunkOpen ? trunkPivot.openAngle : 0) - trunkPivot.pivot.rotation.x) * lerpFactor;
 
+    let speedMps = 0;
     if (effectiveGear === 'drive') {
-      const speedMps = gpsHasFix && gpsKmh >= 1.5 ? gpsKmh / 3.6 : (controlMode === 'drive' ? MANUAL_PREVIEW_SPEED_MPS : 0);
+      speedMps = gpsHasFix && gpsKmh >= 1.5 ? gpsKmh / 3.6 : (controlMode === 'drive' ? MANUAL_PREVIEW_SPEED_MPS : 0);
       if (speedMps > 0) updateDynamicRoadWorld(speedMps, dt);
     }
+
+    updateAmbientWeather(dt, speedMps);
 
     if (camTargetPos && camTargetLook) {
       camera.position.lerp(camTargetPos, Math.min(1, dt * 5.2));
