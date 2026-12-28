@@ -72,6 +72,12 @@ const XMAS_OPTIONS = [
   { id: 'snow', label: 'Açık + Kar' }
 ];
 
+const ROAD_MODE_OPTIONS = [
+  { id: 'auto', label: 'Oto (OSM)' },
+  { id: 'osm', label: 'Gerçek Sokak' },
+  { id: 'classic', label: 'Şehir-Sahil' }
+];
+
 const ROAD_LENGTH = 150;
 const ROAD_TEX_REPEAT_Z = 42;
 const ROAD_TILE_M = ROAD_LENGTH / ROAD_TEX_REPEAT_Z;
@@ -135,6 +141,10 @@ const PARK_HOLD_MS = 3000;
 const GPS_STALE_MS = 6000;
 const FP_IDLE_MS = 3500;
 
+const OSM_REBUILD_MOVE_M = 3.0;
+const OSM_REBUILD_ANGLE_DEG = 8.0;
+const MAX_STEER_RAD = 0.42;
+
 const WHEEL_CORNERS = ['FL', 'FR', 'RL', 'RR'];
 const WHEEL_EXCLUDE_RE =
   /\b(brake|caliper|kalyper|pad|fren|disc|rotor|fender|bumper|chassis|underbody|floor|hood|bonnet|roof|trunk|tailgate|door|glass|window|windshield|lamp|light|headlight|taillight|drl|mirror|exhaust|muffler|pipe|plate|grill|grille|spoiler|wing|antenna|wiper|seat|dash|steering|steer|interior|pedal|console|suspension|strut|spring|shock|wishbone|control\s+arm|liner|arch|mudflap|panel|skirt|diffuser|seal|gasket)\b/i;
@@ -150,12 +160,12 @@ let themeMode = 'auto';
 let carDarkMode = null;
 const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
-let coastOverride = 'auto';      // 'auto' | 'city' | 'Boğaz' | 'Marmara' | 'Haliç' | 'Karadeniz'
-let coastSideOverride = 'auto';  // 'auto' | 'right' | 'left'
+let coastOverride = 'auto';
+let coastSideOverride = 'auto';
 let coastActive = false;
 let coastSpot = '';
 let coastRegion = 'Boğaz';
-let coastSide = -1;              // -1 = sağ (-X), 1 = sol (+X)
+let coastSide = -1;
 let coastDistM = -1;
 
 let weatherOverride = 'auto';
@@ -170,12 +180,32 @@ function readSavedXmasMode() {
 }
 let xmasMode = readSavedXmasMode();
 
+function readSavedRoadMode() {
+  try {
+    const v = localStorage.getItem('polo_road_mode');
+    if (v === 'auto' || v === 'osm' || v === 'classic') return v;
+  } catch (_) {}
+  return 'auto';
+}
+let roadMode = readSavedRoadMode();
+
 let gpsKmh = 0;
 let gpsHasFix = false;
 let gpsPermState = 'unknown';
 let gpsLastUpdateMs = 0;
 let moveSinceMs = null;
 let stopSinceMs = null;
+
+let gpsLat = null;
+let gpsLon = null;
+let gpsHeadingDeg = 0;
+let smoothedHeadingDeg = 0;
+let hasGpsHeading = false;
+let currentSteerRad = 0;
+let turnCameraOffsetX = 0;
+let osmData = null;
+let osmDirty = false;
+let matchedRoadName = '';
 
 function readSavedColorId() {
   try {
@@ -231,6 +261,17 @@ function safeMod1(v) {
   return ((v % 1) + 1) % 1;
 }
 
+function normalizeDeg(deg) {
+  const r = deg % 360;
+  return r < 0 ? r + 360 : r;
+}
+
+function shortestAngleDiffDeg(a, b) {
+  let diff = (a - b + 540) % 360 - 180;
+  if (diff < -180) diff += 360;
+  return diff;
+}
+
 function normalizeName(str) {
   return (str || '')
     .replace(/([a-z])([A-Z])/g, '$1 $2')
@@ -278,9 +319,11 @@ function getEffectiveWeather() {
 function isXmasActive() {
   return xmasMode !== 'off';
 }
+
 function isXmasSnowForced() {
   return xmasMode === 'snow';
 }
+
 function getXmasCountdownText() {
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -291,6 +334,13 @@ function getXmasCountdownText() {
   return 'Yılbaşı Modu';
 }
 
+function isOsmRoadEffective() {
+  if (roadMode === 'classic') return false;
+  const hasWays = Boolean(osmData && Array.isArray(osmData.ways) && osmData.ways.length > 0);
+  if (roadMode === 'osm') return hasWays;
+  return hasWays;
+}
+
 function isDarkEffective() {
   if (themeMode === 'dark') return true;
   if (themeMode === 'light') return false;
@@ -299,7 +349,7 @@ function isDarkEffective() {
 }
 
 /* =========================
-1. SEKME YÖNETİMİ
+   1. SEKME YÖNETİMİ
 ========================= */
 const dockButtons = document.querySelectorAll('.dock-btn');
 const views = {
@@ -369,7 +419,7 @@ dockButtons.forEach((btn) => {
 });
 
 /* =========================
-2. 3D VW POLO SAHNESİ
+   2. 3D VW POLO SAHNESİ
 ========================= */
 const carWrap = document.getElementById('car-canvas-wrap');
 const loaderOverlay = document.getElementById('car-loader');
@@ -400,6 +450,7 @@ let coastGroupButtons = [];
 let coastSideButtons = [];
 let weatherGroupButtons = [];
 let xmasGroupButtons = [];
+let roadModeButtons = [];
 
 let renderer, scene, camera, controls;
 let rafId = null;
@@ -497,6 +548,19 @@ const xmasShopGold = new THREE.Color(0xffc857);
 const xmasShopRed = new THREE.Color(0xff3b3b);
 const xmasParkGlowColor = new THREE.Color();
 
+let osmGroup = null;
+let osmGroundMesh = null;
+let osmGroundMat = null;
+let osmRoadMesh = null;
+let osmRoadMat = null;
+let osmEdgeLines = null;
+let osmEdgeMat = null;
+let osmCenterLines = null;
+let osmCenterMat = null;
+let osmLastRebuildLat = NaN;
+let osmLastRebuildLon = NaN;
+let osmLastRebuildHeadingDeg = NaN;
+
 let shadowMat;
 let headlightDriveGroup, headlightParkGroup, headlightLensGlowGroup;
 let leftLensSprite = null, rightLensSprite = null;
@@ -526,7 +590,12 @@ function updateEnvBadge() {
   const hasWx = Boolean(wxData) || weatherOverride !== 'auto';
   const parts = [];
 
-  if (coastOn) {
+  if (isXmasActive()) {
+    parts.push(`🎄 ${getXmasCountdownText()}`);
+  }
+  if (isOsmRoadEffective()) {
+    parts.push(matchedRoadName ? `OSM • ${matchedRoadName}` : 'OSM Sokak');
+  } else if (coastOn) {
     const showSpot = coastOverride === 'auto' && coastActive && coastSpot;
     const baseText = showSpot ? `${effRegion} • ${coastSpot}` : effRegion;
     parts.push(effSide === 1 ? `← ${baseText}` : `${baseText} →`);
@@ -539,9 +608,6 @@ function updateEnvBadge() {
       parts.push(condLabel);
     }
   }
-  if (isXmasActive()) {
-    parts.push(`🎄 ${getXmasCountdownText()}`);
-  }
 
   if (!parts.length) {
     envBadgeEl.classList.add('hidden');
@@ -550,7 +616,7 @@ function updateEnvBadge() {
 
   envBadgeEl.textContent = parts.join('  |  ');
   envBadgeEl.classList.remove('hidden');
-  envBadgeEl.classList.toggle('is-coast', coastOn);
+  envBadgeEl.classList.toggle('is-coast', coastOn && !isOsmRoadEffective());
   envBadgeEl.classList.toggle('is-xmas', isXmasActive());
 }
 
@@ -588,6 +654,9 @@ function buildEnvUI() {
         color: #e0f2fe;
         background: rgba(7, 29, 48, 0.78);
       }
+      .env-badge.is-xmas {
+        border-color: rgba(251, 191, 36, 0.62);
+      }
       .theme-light .env-badge {
         color: #0f172a;
         background: rgba(248, 250, 252, 0.82);
@@ -597,9 +666,6 @@ function buildEnvUI() {
         color: #0c4a6e;
         background: rgba(224, 242, 254, 0.88);
         border-color: rgba(2, 132, 199, 0.42);
-      }
-      .env-badge.is-xmas {
-        border-color: rgba(251, 191, 36, 0.62);
       }
       .env-badge.hidden {
         display: none !important;
@@ -669,6 +735,25 @@ function buildEnvUI() {
     const sec = document.createElement('div');
     sec.id = 'env-config-section';
     sec.className = 'env-config-section';
+
+    const roadTitle = document.createElement('div');
+    roadTitle.className = 'env-config-title';
+    roadTitle.textContent = 'Yol Modu (Tesla / OSM)';
+    sec.appendChild(roadTitle);
+
+    const roadRow = document.createElement('div');
+    roadRow.className = 'env-pill-row';
+    roadModeButtons = ROAD_MODE_OPTIONS.map((opt) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'env-pill-btn' + (roadMode === opt.id ? ' active' : '');
+      btn.textContent = opt.label;
+      btn.dataset.envRoad = opt.id;
+      btn.addEventListener('click', () => setRoadMode(opt.id));
+      roadRow.appendChild(btn);
+      return btn;
+    });
+    sec.appendChild(roadRow);
 
     const coastTitle = document.createElement('div');
     coastTitle.className = 'env-config-title';
@@ -749,6 +834,18 @@ function buildEnvUI() {
     host.appendChild(sec);
   }
 
+  updateEnvBadge();
+}
+
+function setRoadMode(mode) {
+  roadMode = mode;
+  try { localStorage.setItem('polo_road_mode', mode); } catch (_) {}
+  roadModeButtons.forEach((b) => b.classList.toggle('active', b.dataset.envRoad === mode));
+  if (mode === 'osm' && (!osmData || !osmData.ways || !osmData.ways.length)) {
+    showToast('OSM sokak verisi henüz gelmedi, GPS bekleniyor', 2200);
+  }
+  syncRoadVisibility();
+  applyTheme();
   updateEnvBadge();
 }
 
@@ -902,7 +999,8 @@ function createWaterTexture() {
   }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(14, 24);
   return tex;
 }
@@ -1402,12 +1500,16 @@ function buildWeatherEffects() {
   scene.add(snowPoints);
 }
 
+/* =========================
+   YILBAŞI TEMASI + NOEL ŞAPKASI
+========================= */
 function makeTwinkleMat(hex, speed, phase) {
   const baseColor = new THREE.Color(hex);
   const mat = new THREE.MeshBasicMaterial({ color: baseColor.clone(), toneMapped: false, fog: true });
   xmasTwinkleMats.push({ mat, baseColor, speed, phase });
   return mat;
 }
+
 function resetFireworkBurst(burst, initialDelay) {
   const centers = [
     [-10.5, 3.3, -5.2],
@@ -1435,6 +1537,7 @@ function resetFireworkBurst(burst, initialDelay) {
     );
   }
 }
+
 function syncXmasTreeLights() {
   if (!xmasTreeLights || !xmasTreeLightPosAttr || !xmasTreeLightColAttr) return;
   const effRegion = getEffectiveCoastRegion();
@@ -1462,6 +1565,7 @@ function syncXmasTreeLights() {
   }
   xmasTreeLightPosAttr.needsUpdate = true;
 }
+
 function buildXmasScenery() {
   const redTwinkle = makeTwinkleMat(0xff3b3b, 3.2, 0.0);
   const goldTwinkle = makeTwinkleMat(0xfbbf24, 2.7, 1.4);
@@ -1469,7 +1573,6 @@ function buildXmasScenery() {
   const blueTwinkle = makeTwinkleMat(0x38bdf8, 2.9, 4.1);
   const starMat = new THREE.MeshBasicMaterial({ color: 0xfde047, toneMapped: false });
 
-  // P modu: yıldızlı ve renkli toplu çam ağacı + 4 hediye kutusu
   xmasParkGroup = new THREE.Group();
   const treeBase = new THREE.Group();
   treeBase.position.set(-2.85, 0, -0.35);
@@ -1545,7 +1648,6 @@ function buildXmasScenery() {
   xmasParkGroup.visible = false;
   scene.add(xmasParkGroup);
 
-  // P modu: hafif havai fişek (tek draw call)
   const burstCount = 2;
   const perBurst = 48;
   const totalFw = burstCount * perBurst;
@@ -1573,7 +1675,6 @@ function buildXmasScenery() {
     xmasFwBursts.push(burst);
   }
 
-  // D modu: sokak lambası direklerinde kırmızı/yeşil/altın süs kemerleri
   const wireMat = new THREE.MeshBasicMaterial({ color: 0x1e293b, fog: true });
   const archCurve = new THREE.QuadraticBezierCurve3(
     new THREE.Vector3(-4.62, 4.48, 0),
@@ -1609,7 +1710,6 @@ function buildXmasScenery() {
     xmasLampGroups.push(grp);
   });
 
-  // D modu: yol kenarı ağaçlarda renkli ışık noktaları (tek draw call)
   const lightCount = treeItems.length * 4;
   const tlPos = new Float32Array(lightCount * 3);
   const tlCol = new Float32Array(lightCount * 3);
@@ -1634,6 +1734,7 @@ function buildXmasScenery() {
   roadGroup.add(xmasTreeLights);
   syncXmasTreeLights();
 }
+
 function detectCarAnchors(stage) {
   stage.updateMatrixWorld(true);
   const v = new THREE.Vector3();
@@ -1682,6 +1783,7 @@ function detectCarAnchors(stage) {
     grille: new THREE.Vector3(0, grilleY, grilleZ)
   };
 }
+
 function createSantaHatMesh() {
   const hat = new THREE.Group();
   const brimMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.94, metalness: 0.0 });
@@ -1742,17 +1844,16 @@ function createSantaHatMesh() {
 
   return hat;
 }
+
 function buildXmasCarDecor(stage) {
   const anchors = detectCarAnchors(stage);
   xmasCarGroup = new THREE.Group();
 
-  // 1. Kaputa Noel şapkası
   const santaHat = createSantaHatMesh();
   santaHat.position.copy(anchors.hood);
   santaHat.rotation.x = anchors.hoodSlope;
   xmasCarGroup.add(santaHat);
 
-  // 2. Tavanda halatla bağlı minik ışıklı çam ağacı
   const roofTree = new THREE.Group();
   roofTree.position.copy(anchors.roof);
 
@@ -1796,7 +1897,6 @@ function buildXmasCarDecor(stage) {
   });
   xmasCarGroup.add(roofTree);
 
-  // 3. Ön panjurda kırmızı kurdeleli yılbaşı çelengi
   const wreath = new THREE.Group();
   wreath.position.set(anchors.grille.x, anchors.grille.y, anchors.grille.z + 0.045);
 
@@ -1821,21 +1921,24 @@ function buildXmasCarDecor(stage) {
   xmasCarGroup.visible = isXmasActive();
   stage.add(xmasCarGroup);
 }
+
 function syncXmasVisibility() {
   const active = isXmasActive();
   const isDrive = effectiveGear === 'drive';
+  const osmOn = isOsmRoadEffective();
   if (xmasParkGroup) xmasParkGroup.visible = active && !isDrive;
   if (xmasFireworks) xmasFireworks.visible = active && !isDrive;
   if (xmasCarGroup) xmasCarGroup.visible = active;
-  if (xmasTreeLights) xmasTreeLights.visible = active;
+  if (xmasTreeLights) xmasTreeLights.visible = active && !osmOn;
   for (let i = 0; i < xmasLampGroups.length; i++) {
-    xmasLampGroups[i].visible = active;
+    xmasLampGroups[i].visible = active && !osmOn;
   }
   if (!active) {
     if (parkRingMat) parkRingMat.color.setHex(isDarkEffective() ? 0x3b82f6 : 0x2563eb);
     if (shopGlowMat) shopGlowMat.color.setHex(0xffd27d);
   }
 }
+
 function updateXmasAnimations(dt) {
   if (!isXmasActive()) return;
   const dark = isDarkEffective();
@@ -1902,6 +2005,215 @@ function updateXmasAnimations(dt) {
     xmasFwColAttr.needsUpdate = true;
   }
 }
+
+/* =========================
+   OSM / TESLA SOKAK AĞI (SEVİYE 2)
+========================= */
+function buildOsmScene() {
+  osmGroup = new THREE.Group();
+
+  osmGroundMat = new THREE.MeshBasicMaterial({ color: 0x0b1017, fog: true });
+  osmGroundMesh = new THREE.Mesh(new THREE.PlaneGeometry(1400, 1400), osmGroundMat);
+  osmGroundMesh.rotation.x = -Math.PI / 2;
+  osmGroundMesh.position.y = -0.04;
+  osmGroup.add(osmGroundMesh);
+
+  osmRoadMat = new THREE.MeshBasicMaterial({ color: 0x1e293b, side: THREE.DoubleSide, fog: true });
+  osmEdgeMat = new THREE.LineBasicMaterial({ color: 0x94a3b8, transparent: true, opacity: 0.72, fog: true });
+  osmCenterMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.78, fog: true });
+
+  osmGroup.visible = false;
+  scene.add(osmGroup);
+}
+
+function latLonToLocalXZ(lat, lon, refLat, refLon, cosLat, headingRad) {
+  const mPerLat = 111320.0;
+  const mPerLon = 111320.0 * cosLat;
+  const east = (lon - refLon) * mPerLon;
+  const north = (lat - refLat) * mPerLat;
+  const sinH = Math.sin(headingRad);
+  const cosH = Math.cos(headingRad);
+  // Araç +Z yönüne bakar; heading=0 kuzeydir.
+  const x = east * cosH - north * sinH;
+  const z = east * sinH + north * cosH;
+  return [x, z];
+}
+
+function highwayWidthMeters(hw, lanes) {
+  const laneCount = Math.max(1, Math.min(6, lanes || 2));
+  if (hw === 'motorway' || hw === 'trunk') return Math.max(9.0, laneCount * 3.4);
+  if (hw === 'primary' || hw === 'secondary') return Math.max(7.2, laneCount * 3.1);
+  if (hw === 'tertiary') return Math.max(6.2, laneCount * 2.9);
+  if (hw === 'service') return 3.6;
+  return Math.max(5.0, laneCount * 2.7);
+}
+
+function rebuildOsmGeometry() {
+  if (!osmGroup || !osmData || !Array.isArray(osmData.ways)) return;
+  if (gpsLat === null || gpsLon === null) return;
+
+  if (osmRoadMesh) { osmGroup.remove(osmRoadMesh); osmRoadMesh.geometry.dispose(); osmRoadMesh = null; }
+  if (osmEdgeLines) { osmGroup.remove(osmEdgeLines); osmEdgeLines.geometry.dispose(); osmEdgeLines = null; }
+  if (osmCenterLines) { osmGroup.remove(osmCenterLines); osmCenterLines.geometry.dispose(); osmCenterLines = null; }
+
+  const refLat = gpsLat;
+  const refLon = gpsLon;
+  const cosLat = Math.max(0.2, Math.cos((refLat * Math.PI) / 180));
+  const activeHeadingDeg = hasGpsHeading ? smoothedHeadingDeg : 0;
+  const headingRad = (activeHeadingDeg * Math.PI) / 180;
+
+  const roadPos = [];
+  const roadIdx = [];
+  const edgePos = [];
+  const centerPos = [];
+
+  let bestDist = Infinity;
+  let bestName = '';
+
+  const ways = osmData.ways;
+  for (let w = 0; w < ways.length; w++) {
+    const way = ways[w];
+    const pts = way.p;
+    if (!Array.isArray(pts) || pts.length < 2) continue;
+
+    const halfW = highwayWidthMeters(way.h, way.l) * 0.5;
+    const isMajor = way.h === 'motorway' || way.h === 'trunk' || way.h === 'primary' || way.h === 'secondary';
+    const localPts = new Array(pts.length);
+
+    for (let i = 0; i < pts.length; i++) {
+      const [x, z] = latLonToLocalXZ(pts[i][0], pts[i][1], refLat, refLon, cosLat, headingRad);
+      localPts[i] = [x, z];
+    }
+
+    for (let i = 0; i < localPts.length - 1; i++) {
+      const [x0, z0] = localPts[i];
+      const [x1, z1] = localPts[i + 1];
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const segLen = Math.hypot(dx, dz);
+      if (segLen < 0.05) continue;
+
+      // Araç merkezine (0,0) en yakın yol segmenti (map matching bilgisi)
+      const t = Math.max(0, Math.min(1, (-x0 * dx - z0 * dz) / (segLen * segLen)));
+      const px = x0 + dx * t;
+      const pz = z0 + dz * t;
+      const d = Math.hypot(px, pz);
+      if (d < bestDist && d < halfW + 18.0) {
+        bestDist = d;
+        bestName = way.n || '';
+      }
+
+      const nx = -dz / segLen;
+      const nz = dx / segLen;
+
+      const lx0 = x0 + nx * halfW, lz0 = z0 + nz * halfW;
+      const rx0 = x0 - nx * halfW, rz0 = z0 - nz * halfW;
+      const lx1 = x1 + nx * halfW, lz1 = z1 + nz * halfW;
+      const rx1 = x1 - nx * halfW, rz1 = z1 - nz * halfW;
+
+      const baseVert = roadPos.length / 3;
+      roadPos.push(
+        lx0, 0.0, lz0,
+        rx0, 0.0, rz0,
+        lx1, 0.0, lz1,
+        rx1, 0.0, rz1
+      );
+      roadIdx.push(baseVert, baseVert + 1, baseVert + 2, baseVert + 1, baseVert + 3, baseVert + 2);
+
+      edgePos.push(lx0, 0.025, lz0, lx1, 0.025, lz1);
+      edgePos.push(rx0, 0.025, rz0, rx1, 0.025, rz1);
+
+      if (isMajor && way.o === 0) {
+        centerPos.push(x0, 0.03, z0, x1, 0.03, z1);
+      }
+    }
+  }
+
+  matchedRoadName = bestName;
+
+  if (roadPos.length > 0) {
+    const roadGeo = new THREE.BufferGeometry();
+    roadGeo.setAttribute('position', new THREE.Float32BufferAttribute(roadPos, 3));
+    roadGeo.setIndex(roadIdx);
+    roadGeo.computeVertexNormals();
+    osmRoadMesh = new THREE.Mesh(roadGeo, osmRoadMat);
+    osmGroup.add(osmRoadMesh);
+  }
+
+  if (edgePos.length > 0) {
+    const edgeGeo = new THREE.BufferGeometry();
+    edgeGeo.setAttribute('position', new THREE.Float32BufferAttribute(edgePos, 3));
+    osmEdgeLines = new THREE.LineSegments(edgeGeo, osmEdgeMat);
+    osmGroup.add(osmEdgeLines);
+  }
+
+  if (centerPos.length > 0) {
+    const ctrGeo = new THREE.BufferGeometry();
+    ctrGeo.setAttribute('position', new THREE.Float32BufferAttribute(centerPos, 3));
+    osmCenterLines = new THREE.LineSegments(ctrGeo, osmCenterMat);
+    osmGroup.add(osmCenterLines);
+  }
+
+  osmLastRebuildLat = refLat;
+  osmLastRebuildLon = refLon;
+  osmLastRebuildHeadingDeg = activeHeadingDeg;
+  osmDirty = false;
+  updateEnvBadge();
+}
+
+function syncRoadVisibility() {
+  const isDrive = effectiveGear === 'drive';
+  const osmOn = isDrive && isOsmRoadEffective();
+  if (roadGroup) roadGroup.visible = isDrive && !osmOn;
+  if (osmGroup) osmGroup.visible = osmOn;
+  syncXmasVisibility();
+}
+
+window.__onGpsPose = (lat, lon, headingDeg, speedKmh) => {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+  gpsLat = lat;
+  gpsLon = lon;
+  if (Number.isFinite(headingDeg) && headingDeg >= 0) {
+    const norm = normalizeDeg(headingDeg);
+    if (!hasGpsHeading) smoothedHeadingDeg = norm;
+    gpsHeadingDeg = norm;
+    hasGpsHeading = true;
+  }
+  if (Number.isFinite(speedKmh) && speedKmh >= 0) {
+    gpsKmh = speedKmh < 2.2 ? 0 : speedKmh;
+  }
+
+  if (osmData && scene) {
+    if (Number.isNaN(osmLastRebuildLat)) {
+      osmDirty = true;
+    } else {
+      const dLat = (lat - osmLastRebuildLat) * 111320.0;
+      const dLon = (lon - osmLastRebuildLon) * 111320.0 * Math.cos((lat * Math.PI) / 180);
+      const dHeading = hasGpsHeading && !Number.isNaN(osmLastRebuildHeadingDeg)
+        ? Math.abs(shortestAngleDiffDeg(gpsHeadingDeg, osmLastRebuildHeadingDeg))
+        : 0;
+      if (Math.hypot(dLat, dLon) >= OSM_REBUILD_MOVE_M || dHeading >= OSM_REBUILD_ANGLE_DEG) {
+        osmDirty = true;
+      }
+    }
+  }
+};
+
+window.__onRoadsUpdate = (payload) => {
+  if (!payload || !Array.isArray(payload.ways)) return;
+  osmData = payload;
+  osmDirty = true;
+  if (scene) {
+    if (gpsLat === null && Number.isFinite(payload.lat) && Number.isFinite(payload.lon)) {
+      gpsLat = payload.lat;
+      gpsLon = payload.lon;
+    }
+    rebuildOsmGeometry();
+    syncRoadVisibility();
+    applyTheme();
+  }
+  updateEnvBadge();
+};
 
 function refreshRoadSceneryLayout() {
   const effRegion = getEffectiveCoastRegion();
@@ -2370,7 +2682,7 @@ function applyTheme() {
   }
 
   baseBgColor.setHex(bgHex);
-  if (coastOn && (weather === 'clear' || weather === 'cloudy')) {
+  if (coastOn && !isOsmRoadEffective() && (weather === 'clear' || weather === 'cloudy')) {
     let tintHex = dark ? 0x071526 : 0xbad2eb;
     if (effRegion === 'Karadeniz') tintHex = dark ? 0x06161d : 0xaec8d6;
     else if (effRegion === 'Marmara') tintHex = dark ? 0x07172b : 0xb5d0ed;
@@ -2401,6 +2713,11 @@ function applyTheme() {
   roadMat.metalness = roadMetal;
   roadMat.envMapIntensity = roadEnv;
   roadMat.needsUpdate = true;
+
+  if (osmGroundMat) osmGroundMat.color.setHex(dark ? 0x0b1017 : 0xcfd8e3);
+  if (osmRoadMat) osmRoadMat.color.setHex(dark ? 0x1e293b : 0x64748b);
+  if (osmEdgeMat) osmEdgeMat.color.setHex(dark ? 0x94a3b8 : 0x1e293b);
+  if (osmCenterMat) osmCenterMat.color.setHex(dark ? 0x38bdf8 : 0x0284c7);
 
   laneDashMat.color.setHex(0xffffff);
   outerLineMat.color.setHex(dark ? 0x94a3b8 : 0xf1f5f9);
@@ -2472,7 +2789,7 @@ function applyTheme() {
 
   refreshRoadSceneryLayout();
   updateNightLightingVisibility();
-  syncXmasVisibility();
+  syncRoadVisibility();
   applyCarColor(currentColorId);
 }
 
@@ -2538,8 +2855,7 @@ function applyEffectiveGear(gear, instantCam = false) {
   gearBadge.classList.toggle('gear-p', !isDrive);
 
   if (parkGroup) parkGroup.visible = !isDrive;
-  if (roadGroup) roadGroup.visible = isDrive;
-  syncXmasVisibility();
+  syncRoadVisibility();
   updateNightLightingVisibility();
   speedHud.classList.toggle('hidden', !isDrive);
 
@@ -2550,6 +2866,8 @@ function applyEffectiveGear(gear, instantCam = false) {
     if (modelLoaded && wheelPivots.length === 0) showToast('Tekerlek parçaları modelde ayrı bulunamadı (GLB)', 2600);
   } else {
     btnDoors.disabled = false; btnTrunk.disabled = false;
+    currentSteerRad = 0;
+    turnCameraOffsetX = 0;
   }
 
   if (camera && controls) {
@@ -2623,6 +2941,10 @@ function initFallbackGeolocation() {
     (pos) => {
       const mps = pos.coords && Number.isFinite(pos.coords.speed) ? pos.coords.speed : 0;
       window.__onGpsUpdate(Math.max(0, mps * 3.6), true, pos.coords.accuracy || 0, 'granted');
+      if (pos.coords && Number.isFinite(pos.coords.latitude) && Number.isFinite(pos.coords.longitude)) {
+        const h = Number.isFinite(pos.coords.heading) ? pos.coords.heading : -1;
+        window.__onGpsPose(pos.coords.latitude, pos.coords.longitude, h, Math.max(0, mps * 3.6));
+      }
     },
     (err) => {
       const denied = err && err.code === 1;
@@ -2668,6 +2990,7 @@ function initCarScene() {
     buildEnvironments();
     buildWeatherEffects();
     buildXmasScenery();
+    buildOsmScene();
 
     controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true; controls.dampingFactor = 0.07; controls.enablePan = false;
@@ -2979,7 +3302,7 @@ function setupArticulatedParts(stage, modelRoot) {
     stage.add(pivot);
     stage.updateMatrixWorld(true);
     entries.forEach(({ node }) => pivot.attach(node));
-    wheelPivots.push({ pivot, radius });
+    wheelPivots.push({ key, pivot, radius, spin: 0 });
   });
 }
 
@@ -3102,7 +3425,9 @@ function updateDynamicRoadWorld(speedMps, dt) {
     updateTrafficInstancedMatrices();
   }
 
-  for (let i = 0; i < wheelPivots.length; i++) wheelPivots[i].pivot.rotation.x += dz / wheelPivots[i].radius;
+  for (let i = 0; i < wheelPivots.length; i++) {
+    wheelPivots[i].spin += dz / wheelPivots[i].radius;
+  }
 }
 
 function updateAmbientWeather(dt, driveSpeedMps) {
@@ -3206,17 +3531,57 @@ function startCarLoop() {
     if (trunkPivot) trunkPivot.pivot.rotation.x += ((trunkOpen ? trunkPivot.openAngle : 0) - trunkPivot.pivot.rotation.x) * lerpFactor;
 
     let speedMps = 0;
+    let yawRateDegPerSec = 0;
+
     if (effectiveGear === 'drive') {
       speedMps = gpsHasFix && gpsKmh >= 1.5 ? gpsKmh / 3.6 : (controlMode === 'drive' ? MANUAL_PREVIEW_SPEED_MPS : 0);
-      if (speedMps > 0) updateDynamicRoadWorld(speedMps, dt);
+
+      if (hasGpsHeading) {
+        const diffDeg = shortestAngleDiffDeg(gpsHeadingDeg, smoothedHeadingDeg);
+        const hAlpha = Math.min(1, dt * 6.5);
+        const stepDeg = diffDeg * hAlpha;
+        smoothedHeadingDeg = normalizeDeg(smoothedHeadingDeg + stepDeg);
+        yawRateDegPerSec = dt > 0 ? stepDeg / dt : 0;
+      }
+
+      if (isOsmRoadEffective()) {
+        if (osmDirty || (!Number.isNaN(osmLastRebuildHeadingDeg) && Math.abs(shortestAngleDiffDeg(smoothedHeadingDeg, osmLastRebuildHeadingDeg)) >= 1.2)) {
+          rebuildOsmGeometry();
+        }
+        for (let i = 0; i < wheelPivots.length; i++) wheelPivots[i].spin += (speedMps * dt) / wheelPivots[i].radius;
+      } else if (speedMps > 0) {
+        updateDynamicRoadWorld(speedMps, dt);
+      }
+    } else {
+      yawRateDegPerSec = 0;
+    }
+
+    const targetSteer = effectiveGear === 'drive'
+      ? Math.max(-MAX_STEER_RAD, Math.min(MAX_STEER_RAD, (yawRateDegPerSec / 38) * MAX_STEER_RAD))
+      : 0;
+    currentSteerRad += (targetSteer - currentSteerRad) * Math.min(1, dt * 8.5);
+
+    for (let i = 0; i < wheelPivots.length; i++) {
+      const wp = wheelPivots[i];
+      wp.pivot.rotation.order = 'YXZ';
+      wp.pivot.rotation.y = (wp.key === 'FL' || wp.key === 'FR') ? currentSteerRad : 0;
+      wp.pivot.rotation.x = wp.spin;
     }
 
     updateAmbientWeather(dt, speedMps);
+
+    const targetCamOffsetX = effectiveGear === 'drive' ? -currentSteerRad * 1.45 : 0;
+    turnCameraOffsetX += (targetCamOffsetX - turnCameraOffsetX) * Math.min(1, dt * 4.5);
 
     if (camTargetPos && camTargetLook) {
       camera.position.lerp(camTargetPos, Math.min(1, dt * 5.2));
       controls.target.lerp(camTargetLook, Math.min(1, dt * 5.2));
       if (camera.position.distanceTo(camTargetPos) < 0.04) { camTargetPos = null; camTargetLook = null; }
+    } else if (effectiveGear === 'drive') {
+      const basePos = VIEW_PRESETS.drive.pos;
+      const baseLook = VIEW_PRESETS.drive.look;
+      camera.position.x += (basePos[0] + turnCameraOffsetX - camera.position.x) * Math.min(1, dt * 4.5);
+      controls.target.x += (baseLook[0] + turnCameraOffsetX * 0.65 - controls.target.x) * Math.min(1, dt * 4.5);
     }
 
     controls.update();
@@ -3266,7 +3631,7 @@ btnTheme.addEventListener('click', () => {
 });
 
 /* =========================
-3. ŞÖMİNE MODU
+   3. ŞÖMİNE MODU
 ========================= */
 const fpVideo = document.getElementById('fireplace-video');
 const fpErrorEl = document.getElementById('fp-error');
@@ -3337,7 +3702,7 @@ btnFpZen.addEventListener('click', (e) => { e.stopPropagation(); clearTimeout(fp
 views.fireplace.addEventListener('click', () => resetFpIdle());
 
 /* =========================
-4. OSURUK MODU (WEB AUDIO)
+   4. OSURUK MODU (WEB AUDIO)
 ========================= */
 let audioCtx = null;
 const soundBuffers = [];
