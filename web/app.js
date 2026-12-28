@@ -106,7 +106,8 @@ const LAMP_COUNT = 7;
 const LAMP_SPACING = 15.0;
 const LAMP_MIN_Z = -14;
 
-const MANUAL_PREVIEW_SPEED_MPS = 11.5;
+// 10 kollu jantta 60 FPS stroboskopik sabit görünme etkisini önlemek için ~32 km/s
+const MANUAL_PREVIEW_SPEED_MPS = 9.0;
 
 // GPS -> P/D eşik ve gecikme süreleri
 const DRIVE_TRIGGER_KMH = 4.0;
@@ -114,6 +115,14 @@ const DRIVE_HOLD_MS = 1200;
 const PARK_TRIGGER_KMH = 1.5;
 const PARK_HOLD_MS = 3000;
 const GPS_STALE_MS = 6000;
+
+const WHEEL_CORNERS = ['FL', 'FR', 'RL', 'RR'];
+const WHEEL_EXCLUDE_RE =
+  /\b(brake|caliper|kalyper|pad|fren|disc|rotor|fender|bumper|chassis|underbody|floor|hood|bonnet|roof|trunk|tailgate|door|glass|window|windshield|lamp|light|headlight|taillight|drl|mirror|exhaust|muffler|pipe|plate|grill|grille|spoiler|wing|antenna|wiper|seat|dash|steering|steer|interior|pedal|console|suspension|strut|spring|shock|wishbone|control\s+arm|liner|arch|mudflap|panel|skirt|diffuser|seal|gasket)\b/i;
+const WHEEL_NAME_RE =
+  /\b(rims?|tires?|tyres?|wheels?|alloys?|hubs?|hubcaps?|lugs?|bolts?|nuts?|spokes?|jants?|teker|tekerlek|lastik|pneu|rodas?|ruedas?|felge|felgen)\b/i;
+const WHEEL_MERGED_RE =
+  /\b(rims?|tires?|tyres?|wheels?|alloys?|rubber|kaucuk|jants?|teker|tekerlek|lastik|pneu|rodas?|ruedas?|felge|felgen)\b/i;
 
 let activeTab = 'car';
 let controlMode = 'auto'; // 'auto' | 'park' | 'drive'
@@ -173,6 +182,15 @@ function smoothstep(edge0, edge1, x) {
 function hashNoise(x, y) {
   const s = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
   return s - Math.floor(s);
+}
+
+function normalizeName(str) {
+  return (str || '')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([a-zA-Z])(\d)/g, '$1 $2')
+    .replace(/(\d)([a-zA-Z])/g, '$1 $2')
+    .replace(/[_\-./#]+/g, ' ')
+    .toLowerCase();
 }
 
 /* =========================
@@ -253,6 +271,7 @@ let lastTime = 0;
 
 let doorsOpen = false;
 let trunkOpen = false;
+let modelLoaded = false;
 
 let nightEnvTex = null;
 let dayEnvTex = null;
@@ -407,7 +426,6 @@ function createSoftGlowTexture(innerRgba, midRgba, outerRgba) {
   return tex;
 }
 
-// Hafif asfalt tanecik dokusu (hem far hem sokak lambası ışığını gerçekçi taşır)
 function createAsphaltTexture() {
   const size = 128;
   const c = document.createElement('canvas');
@@ -439,7 +457,6 @@ function createAsphaltTexture() {
   return tex;
 }
 
-// Sokak lambasından aşağı inen yumuşak sarı ışık konisi dokusu
 function createLampConeTexture() {
   const w = 64;
   const h = 128;
@@ -459,7 +476,6 @@ function createLampConeTexture() {
   return tex;
 }
 
-// Gerçekçi çift odaklı, kenarları yumuşatılmış ve hafif sağa uzun kısa far projeksiyonu
 function createHeadlightGroundTexture(planeW, planeL, zStart, isDrive) {
   const W = 256;
   const H = 384;
@@ -470,13 +486,11 @@ function createHeadlightGroundTexture(planeW, planeL, zStart, isDrive) {
   const img = ctx.createImageData(W, H);
   const data = img.data;
 
-  // +X = sürücü (sol), -X = yolcu / sağ banket
   const lampL = 0.64;
   const lampR = -0.64;
   const lampZ = 1.88;
 
   for (let y = 0; y < H; y++) {
-    // flipY=true + PlaneGeometry(-PI/2 X): y=0 -> zStart (tampon önü), y=H -> zStart + planeL
     const v = (y + 0.5) / H;
     const dz = v * planeL;
     const wz = zStart + dz;
@@ -493,10 +507,8 @@ function createHeadlightGroundTexture(planeW, planeL, zStart, isDrive) {
 
     for (let x = 0; x < W; x++) {
       const u = (x + 0.5) / W;
-      // u=0 -> -planeW/2 (Sağ), u=1 -> +planeW/2 (Sol)
       const wx = (u - 0.5) * planeW;
 
-      // Türkiye sağ şerit sürüşü: sağ tarafı biraz daha ileri aydınlatan hafif ECE asimetrisi
       const asym = isDrive ? 1.0 + 0.22 * (1.0 - smoothstep(-2.4, 2.2, wx)) : 1.0;
 
       const dxR = wx - lampR;
@@ -509,13 +521,8 @@ function createHeadlightGroundTexture(planeW, planeL, zStart, isDrive) {
       const core = Math.max(coreR, coreL) + 0.32 * Math.min(coreR, coreL);
       const spill = 0.62 * (spillR + spillL);
 
-      // Tampon önünde iki far arasında hafif gölge, 2 m sonra tek bütün aydınlatma
       const centerDip = 1.0 - 0.34 * Math.exp(-(wx * wx) / 0.16) * (1.0 - smoothstep(0.0, 2.2, fwd));
-
-      // Yan kenarları sıfıra yumuşatarak düz kenar hissini tamamen kaldır
       const sideEdge = 1.0 - smoothstep(planeW * 0.33, planeW * 0.495, Math.abs(wx));
-
-      // Asfaltta ince ışık dokusu kırılması
       const grain = 0.94 + 0.12 * hashNoise(x, y);
 
       let intensity =
@@ -527,7 +534,6 @@ function createHeadlightGroundTexture(planeW, planeL, zStart, isDrive) {
         grain;
       intensity = Math.min(1.0, intensity);
 
-      // Merkezde saf/sıcak LED beyazı, dışlarda ve uzakta hafif soğuk mavi-beyaz
       const coolness = smoothstep(0.0, 0.72, 1.0 - Math.min(1.0, core * coreFalloff));
       const r = Math.round(255 - 48 * coolness);
       const g = Math.round(251 - 24 * coolness);
@@ -620,7 +626,6 @@ function buildStreetLamps() {
     const pair = new THREE.Group();
     pair.position.z = LAMP_MIN_Z + i * LAMP_SPACING;
 
-    // Sol (+1) ve sağ (-1) simetrik sokak lambası
     [1, -1].forEach((side) => {
       const lamp = new THREE.Group();
       lamp.position.x = side * 6.05;
@@ -653,7 +658,6 @@ function buildStreetLamps() {
       bulb.position.set(headX, headY - 0.045, 0);
       lamp.add(bulb);
 
-      // Gece yanan sarı ışık grubu
       const nightGroup = new THREE.Group();
 
       const halo = new THREE.Sprite(haloMat);
@@ -833,7 +837,6 @@ function buildEnvironments() {
   roadGroup.visible = false;
   scene.add(roadGroup);
 
-  // Araç altı yumuşak gölge
   shadowMat = new THREE.MeshBasicMaterial({
     map: createSoftGlowTexture('rgba(0, 0, 0, 0.68)', 'rgba(0, 0, 0, 0.25)', 'rgba(0, 0, 0, 0)'),
     transparent: true,
@@ -844,7 +847,6 @@ function buildEnvironments() {
   shadow.position.y = 0.026;
   scene.add(shadow);
 
-  // Gece modu SÜRÜŞ için uzun gerçekçi kısa far projeksiyonu
   headlightDriveGroup = new THREE.Group();
   const driveBeamW = 11.8;
   const driveBeamL = 26.0;
@@ -867,7 +869,6 @@ function buildEnvironments() {
   headlightDriveGroup.visible = false;
   scene.add(headlightDriveGroup);
 
-  // Gece modu PARK için zemin dairesi içine sığan yumuşak far yansıması
   headlightParkGroup = new THREE.Group();
   const parkBeamW = 8.4;
   const parkBeamL = 8.6;
@@ -890,7 +891,6 @@ function buildEnvironments() {
   headlightParkGroup.visible = false;
   scene.add(headlightParkGroup);
 
-  // Far merceklerinde hafif LED parlama (depthTest:true ile arkadan araç gövdesinin arkasında gizlenir)
   headlightLensGlowGroup = new THREE.Group();
   const lensTex = createSoftGlowTexture(
     'rgba(255, 255, 255, 0.92)',
@@ -914,7 +914,6 @@ function buildEnvironments() {
   headlightLensGlowGroup.visible = false;
   scene.add(headlightLensGlowGroup);
 
-  // Arka stop zemin yansıması
   const tailGlowMat = new THREE.MeshBasicMaterial({
     map: createSoftGlowTexture(
       'rgba(255, 32, 32, 0.42)',
@@ -989,7 +988,6 @@ function applyTheme() {
   outerLineMat.opacity = dark ? 0.85 : 0.94;
   shadowMat.opacity = dark ? 0.95 : 0.6;
 
-  // Sokak lambaları: Gündüz gri silüet, Gece koyu direk + sarı lamba ışığı
   if (lampPoleMat) lampPoleMat.color.setHex(dark ? 0x222a36 : 0x7c8694);
   if (lampHeadMat) lampHeadMat.color.setHex(dark ? 0x2a3444 : 0x626b78);
   if (lampBulbMat) lampBulbMat.color.setHex(dark ? 0xffdf70 : 0x9099a6);
@@ -1044,6 +1042,9 @@ function applyEffectiveGear(gear, instantCam = false) {
     btnTrunk.classList.remove('active');
     btnDoors.disabled = true;
     btnTrunk.disabled = true;
+    if (modelLoaded && wheelPivots.length === 0) {
+      showToast('Tekerlek parçaları modelde ayrı bulunamadı (GLB)', 2600);
+    }
   } else {
     btnDoors.disabled = false;
     btnTrunk.disabled = false;
@@ -1288,6 +1289,28 @@ function getFullName(obj) {
   return parts.join(' / ');
 }
 
+function getLocalHierarchyName(obj, stopAt) {
+  const parts = [];
+  let curr = obj;
+  while (curr && curr !== stopAt) {
+    if (curr.name) parts.push(curr.name);
+    curr = curr.parent;
+  }
+  return parts.join(' ');
+}
+
+function getMeshMaterialNames(mesh) {
+  if (!mesh.material) return '';
+  if (Array.isArray(mesh.material)) return mesh.material.map((m) => m?.name || '').join(' ');
+  return mesh.material.name || '';
+}
+
+function meshUsesAnyMaterial(mesh, matSet) {
+  if (!mesh.material) return false;
+  if (Array.isArray(mesh.material)) return mesh.material.some((m) => matSet.has(m));
+  return matSet.has(mesh.material);
+}
+
 function anchorHeadlightSprites(stage) {
   if (!leftLensSprite || !rightLensSprite) return;
   stage.updateMatrixWorld(true);
@@ -1473,7 +1496,8 @@ function loadPoloModel() {
       scene.add(stage);
 
       anchorHeadlightSprites(stage);
-      setupArticulatedParts(stage);
+      setupArticulatedParts(stage, model);
+      modelLoaded = true;
       applyTheme();
       loaderOverlay.classList.add('hidden');
     },
@@ -1495,18 +1519,205 @@ function loadPoloModel() {
   );
 }
 
-function setupArticulatedParts(stage) {
+// Indexed meshler için attribute'ları paylaşıp sadece üçgen indeksini ayırır
+function buildIndexedSubGeometry(geom, tris) {
+  const srcIndex = geom.index;
+  const posCount = geom.attributes.position.count;
+  const use32 = posCount > 65535 || srcIndex.array instanceof Uint32Array;
+  const ArrayCtor = use32 ? Uint32Array : Uint16Array;
+  const idxArr = new ArrayCtor(tris.length * 3);
+
+  for (let i = 0; i < tris.length; i++) {
+    const b = tris[i] * 3;
+    const o = i * 3;
+    idxArr[o] = srcIndex.getX(b);
+    idxArr[o + 1] = srcIndex.getX(b + 1);
+    idxArr[o + 2] = srcIndex.getX(b + 2);
+  }
+
+  const subGeom = new THREE.BufferGeometry();
+  Object.keys(geom.attributes).forEach((k) => {
+    subGeom.setAttribute(k, geom.attributes[k]);
+  });
+  subGeom.setIndex(new THREE.BufferAttribute(idxArr, 1));
+  return subGeom;
+}
+
+// Non-indexed ve Interleaved güvenli alt geometri üretici
+function buildNonIndexedSubGeometry(geom, tris) {
+  const subGeom = new THREE.BufferGeometry();
+  const attrNames = Object.keys(geom.attributes);
+
+  for (let a = 0; a < attrNames.length; a++) {
+    const attrName = attrNames[a];
+    const src = geom.attributes[attrName];
+    if (!src || !src.itemSize) continue;
+    const itemSize = src.itemSize;
+    const dst = new Float32Array(tris.length * 3 * itemSize);
+    let write = 0;
+
+    for (let ti = 0; ti < tris.length; ti++) {
+      const base = tris[ti] * 3;
+      for (let k = 0; k < 3; k++) {
+        const vi = base + k;
+        if (itemSize >= 1) dst[write++] = src.getX(vi);
+        if (itemSize >= 2) dst[write++] = src.getY(vi);
+        if (itemSize >= 3) dst[write++] = src.getZ(vi);
+        if (itemSize >= 4) dst[write++] = src.getW(vi);
+      }
+    }
+    subGeom.setAttribute(attrName, new THREE.BufferAttribute(dst, itemSize, false));
+  }
+  return subGeom;
+}
+
+function splitMergedWheelMesh(mesh, wheelEntries, existingBoxes, hasWheelLabel) {
+  const geom = mesh.geometry;
+  if (!geom || !geom.attributes || !geom.attributes.position || !mesh.parent) return false;
+
+  const posAttr = geom.attributes.position;
+  const indexAttr = geom.index;
+  const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(posAttr.count / 3);
+  if (triCount < 12) return false;
+
+  const matWorld = mesh.matrixWorld;
+  const v0 = new THREE.Vector3();
+  const v1 = new THREE.Vector3();
+  const v2 = new THREE.Vector3();
+
+  const buckets = {
+    FL: { tris: [], box: new THREE.Box3() },
+    FR: { tris: [], box: new THREE.Box3() },
+    RL: { tris: [], box: new THREE.Box3() },
+    RR: { tris: [], box: new THREE.Box3() },
+    REST: { tris: [] }
+  };
+
+  for (let t = 0; t < triCount; t++) {
+    const b = t * 3;
+    const i0 = indexAttr ? indexAttr.getX(b) : b;
+    const i1 = indexAttr ? indexAttr.getX(b + 1) : b + 1;
+    const i2 = indexAttr ? indexAttr.getX(b + 2) : b + 2;
+
+    v0.fromBufferAttribute(posAttr, i0).applyMatrix4(matWorld);
+    v1.fromBufferAttribute(posAttr, i1).applyMatrix4(matWorld);
+    v2.fromBufferAttribute(posAttr, i2).applyMatrix4(matWorld);
+
+    const cx = (v0.x + v1.x + v2.x) / 3;
+    const cy = (v0.y + v1.y + v2.y) / 3;
+    const cz = (v0.z + v1.z + v2.z) / 3;
+
+    let targetKey = null;
+    if (Math.abs(cx) >= 0.38 && Math.abs(cz) >= 0.55 && cy >= -0.08 && cy <= 0.88) {
+      const guess = (cz >= 0 ? 'F' : 'R') + (cx >= 0 ? 'L' : 'R');
+      const refBox = existingBoxes[guess];
+      if (refBox && !refBox.isEmpty()) {
+        const pad = 0.045;
+        if (
+          cx >= refBox.min.x - pad && cx <= refBox.max.x + pad &&
+          cy >= refBox.min.y - pad && cy <= refBox.max.y + pad &&
+          cz >= refBox.min.z - pad && cz <= refBox.max.z + pad
+        ) {
+          targetKey = guess;
+        }
+      } else if (
+        Math.abs(cx) >= 0.44 && Math.abs(cx) <= 1.08 &&
+        Math.abs(cz) >= 0.72 && Math.abs(cz) <= 1.82 &&
+        cy <= 0.84
+      ) {
+        targetKey = guess;
+      }
+    }
+
+    if (targetKey) {
+      buckets[targetKey].tris.push(t);
+      buckets[targetKey].box.expandByPoint(v0).expandByPoint(v1).expandByPoint(v2);
+    } else {
+      buckets.REST.tris.push(t);
+    }
+  }
+
+  const sizeTmp = new THREE.Vector3();
+  const validKeys = [];
+  for (let i = 0; i < WHEEL_CORNERS.length; i++) {
+    const key = WHEEL_CORNERS[i];
+    const bkt = buckets[key];
+    if (bkt.tris.length < 6 || bkt.box.isEmpty()) {
+      for (let j = 0; j < bkt.tris.length; j++) buckets.REST.tris.push(bkt.tris[j]);
+      continue;
+    }
+
+    bkt.box.getSize(sizeTmp);
+    const hasRef = existingBoxes[key] && !existingBoxes[key].isEmpty();
+    const ok = hasRef
+      ? sizeTmp.y <= 0.88 && sizeTmp.z <= 0.88 && sizeTmp.x <= 0.45
+      : sizeTmp.y >= 0.24 && sizeTmp.y <= 0.85 &&
+        sizeTmp.z >= 0.24 && sizeTmp.z <= 0.85 &&
+        sizeTmp.x >= 0.008 && sizeTmp.x <= 0.44 &&
+        Math.abs(sizeTmp.y - sizeTmp.z) <= (hasWheelLabel ? 0.22 : 0.16) &&
+        bkt.box.min.y >= -0.06 && bkt.box.min.y <= 0.28;
+
+    if (ok) {
+      validKeys.push(key);
+    } else {
+      for (let j = 0; j < bkt.tris.length; j++) buckets.REST.tris.push(bkt.tris[j]);
+    }
+  }
+
+  if (validKeys.length === 0) return false;
+  if (!hasWheelLabel && validKeys.length < 2) return false;
+
+  const makeSub = indexAttr ? buildIndexedSubGeometry : buildNonIndexedSubGeometry;
+
+  for (let i = 0; i < validKeys.length; i++) {
+    const key = validKeys[i];
+    const bkt = buckets[key];
+    const subGeom = makeSub(geom, bkt.tris);
+    const subMesh = new THREE.Mesh(subGeom, mesh.material);
+    subMesh.name = `${mesh.name || 'wheel'}_${key}`;
+    subMesh.position.copy(mesh.position);
+    subMesh.quaternion.copy(mesh.quaternion);
+    subMesh.scale.copy(mesh.scale);
+    subMesh.castShadow = mesh.castShadow;
+    subMesh.receiveShadow = mesh.receiveShadow;
+    subMesh.renderOrder = mesh.renderOrder;
+    subMesh.frustumCulled = false;
+    mesh.parent.add(subMesh);
+
+    const boxClone = bkt.box.clone();
+    wheelEntries[key].push({ node: subMesh, box: boxClone });
+    existingBoxes[key].union(boxClone);
+  }
+
+  if (buckets.REST.tris.length === 0) {
+    mesh.visible = false;
+  } else {
+    mesh.geometry = makeSub(geom, buckets.REST.tris);
+    mesh.frustumCulled = false;
+  }
+
+  return true;
+}
+
+function setupArticulatedParts(stage, modelRoot) {
   stage.updateMatrixWorld(true);
 
   const doorSlots = { FL: [], FR: [], RL: [], RR: [], TRUNK: [] };
-  const wheelSlots = { FL: [], FR: [], RL: [], RR: [] };
+  const claimedNonWheel = new Set();
 
-  const scan = (node) => {
+  const markSubtree = (node) => {
+    claimedNonWheel.add(node);
+    node.children.forEach(markSubtree);
+  };
+
+  // 1) Kapılar ve bagaj kapağı
+  const scanDoors = (node) => {
     if (!node.visible) return;
     const n = (node.name || '').toLowerCase();
 
     if (/ext\s+trunk\s+lid|trunk[_\s-]*lid/.test(n)) {
       doorSlots.TRUNK.push(node);
+      markSubtree(node);
       return;
     }
 
@@ -1515,24 +1726,14 @@ function setupArticulatedParts(stage) {
       const key = (doorMatch[1] || doorMatch[2]).toUpperCase();
       if (doorSlots[key]) {
         doorSlots[key].push(node);
+        markSubtree(node);
         return;
       }
     }
 
-    if (!/brake|caliper|disc/.test(n)) {
-      const wheelMatch = /\b(rim|tire|wheel)\b.*\b(fl|fr|rl|rr)\b/i.exec(n);
-      if (wheelMatch) {
-        const key = wheelMatch[2].toUpperCase();
-        if (wheelSlots[key]) {
-          wheelSlots[key].push(node);
-          return;
-        }
-      }
-    }
-
-    node.children.forEach(scan);
+    node.children.forEach(scanDoors);
   };
-  scan(stage);
+  scanDoors(stage);
 
   ['FL', 'FR', 'RL', 'RR'].forEach((key) => {
     const nodes = doorSlots[key];
@@ -1575,26 +1776,184 @@ function setupArticulatedParts(stage) {
     }
   }
 
-  ['FL', 'FR', 'RL', 'RR'].forEach((key) => {
-    const nodes = wheelSlots[key];
-    if (!nodes.length) return;
+  // 2) Tekerlek tespiti (Tier 1: isim, Tier 2: geometri, İç parça: eş merkezli, Tier 3: birleşik mesh bölme)
+  stage.updateMatrixWorld(true);
+  const wheelEntries = { FL: [], FR: [], RL: [], RR: [] };
+  const wheelBoxes = {
+    FL: new THREE.Box3(),
+    FR: new THREE.Box3(),
+    RL: new THREE.Box3(),
+    RR: new THREE.Box3()
+  };
+  const usedWheelMeshes = new Set();
 
-    const unionBox = new THREE.Box3();
-    nodes.forEach((n) => unionBox.union(computeVisibleBox(n)));
-    if (unionBox.isEmpty()) return;
+  const candidates = [];
+  stage.traverse((obj) => {
+    if (!obj.isMesh || !obj.geometry || !obj.geometry.attributes?.position) return;
+    if (!isObjectChainVisible(obj) || claimedNonWheel.has(obj)) return;
+    if (
+      meshUsesAnyMaterial(obj, carPaintMaterials) ||
+      meshUsesAnyMaterial(obj, drlMaterials) ||
+      meshUsesAnyMaterial(obj, tailMaterials) ||
+      meshUsesAnyMaterial(obj, plateMaterials)
+    ) {
+      return;
+    }
 
-    const center = unionBox.getCenter(new THREE.Vector3());
-    const size = unionBox.getSize(new THREE.Vector3());
-    const radius = Math.max(0.22, size.y / 2);
+    obj.geometry.computeBoundingBox();
+    if (!obj.geometry.boundingBox) return;
+
+    const box = new THREE.Box3().copy(obj.geometry.boundingBox).applyMatrix4(obj.matrixWorld);
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    const nameNorm = normalizeName(getLocalHierarchyName(obj, modelRoot));
+    const matNorm = normalizeName(getMeshMaterialNames(obj));
+    const combined = `${nameNorm} ${matNorm}`;
+
+    if (WHEEL_EXCLUDE_RE.test(combined)) return;
+
+    candidates.push({
+      mesh: obj,
+      box,
+      size,
+      center,
+      hasWheelName: WHEEL_NAME_RE.test(nameNorm),
+      hasWheelMat: WHEEL_NAME_RE.test(matNorm),
+      hasMergedHint: WHEEL_MERGED_RE.test(combined)
+    });
+  });
+
+  const isSingleWheelBounds = (c, allowSmall) => {
+    if (Math.abs(c.center.x) < 0.42 || Math.abs(c.center.x) > 1.15) return false;
+    if (Math.abs(c.center.z) < 0.65 || Math.abs(c.center.z) > 1.85) return false;
+    if (c.box.min.y < -0.06 || c.box.max.y > 0.92) return false;
+    if (c.size.x > 0.46 || c.size.y > 0.88 || c.size.z > 0.88) return false;
+    if (allowSmall) return true;
+    return c.size.y >= 0.2 && c.size.z >= 0.2;
+  };
+
+  // Tier 1: Genişletilmiş isim/materyal eşleşmesi (konuma göre doğru köşeye atanır)
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (!c.hasWheelName && !c.hasWheelMat) continue;
+    if (!isSingleWheelBounds(c, c.hasWheelName)) continue;
+
+    const key = (c.center.z >= 0 ? 'F' : 'R') + (c.center.x >= 0 ? 'L' : 'R');
+    wheelEntries[key].push({ node: c.mesh, box: c.box.clone() });
+    if (c.size.y >= 0.2 && c.size.z >= 0.2) {
+      wheelBoxes[key].union(c.box);
+    }
+    usedWheelMeshes.add(c.mesh);
+  }
+
+  // Tier 2: İsimsiz ayrı tekerlek mesh'leri için geometrik tespit
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (usedWheelMeshes.has(c.mesh)) continue;
+    if (Math.abs(c.center.x) < 0.5 || Math.abs(c.center.x) > 1.05) continue;
+    if (Math.abs(c.center.z) < 0.75 || Math.abs(c.center.z) > 1.75) continue;
+    if (c.box.min.y < -0.06 || c.box.min.y > 0.26 || c.box.max.y > 0.88) continue;
+    if (c.size.y < 0.34 || c.size.y > 0.82 || c.size.z < 0.34 || c.size.z > 0.82) continue;
+    if (c.size.x < 0.015 || c.size.x > 0.4) continue;
+    if (Math.abs(c.size.y - c.size.z) > 0.16) continue;
+
+    const key = (c.center.z >= 0 ? 'F' : 'R') + (c.center.x >= 0 ? 'L' : 'R');
+    wheelEntries[key].push({ node: c.mesh, box: c.box.clone() });
+    wheelBoxes[key].union(c.box);
+    usedWheelMeshes.add(c.mesh);
+  }
+
+  // Tier 3: Birleşik (4 tekerlek tek mesh) lastik/jant ayırma
+  const mergedCandidates = candidates
+    .filter((c) => {
+      if (usedWheelMeshes.has(c.mesh)) return false;
+      const spansMulti = c.size.x > 0.46 || c.size.z > 0.9;
+      if (!spansMulti) return false;
+      if (c.hasMergedHint) return true;
+      return c.box.min.y >= -0.06 && c.box.max.y <= 0.88;
+    })
+    .sort((a, b) => Number(b.hasMergedHint) - Number(a.hasMergedHint));
+
+  for (let i = 0; i < mergedCandidates.length; i++) {
+    const c = mergedCandidates[i];
+    if (splitMergedWheelMesh(c.mesh, wheelEntries, wheelBoxes, c.hasMergedHint)) {
+      usedWheelMeshes.add(c.mesh);
+    }
+  }
+
+  // Eş merkezli iç tekerlek parçalarını (göbek kapağı, VW logosu, bijon) dahil et
+  const wcTmp = new THREE.Vector3();
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (usedWheelMeshes.has(c.mesh)) continue;
+    if (!isSingleWheelBounds(c, true)) continue;
+
+    const key = (c.center.z >= 0 ? 'F' : 'R') + (c.center.x >= 0 ? 'L' : 'R');
+    const wb = wheelBoxes[key];
+    if (wb.isEmpty()) continue;
+
+    const pad = 0.03;
+    const inside =
+      c.box.min.x >= wb.min.x - pad && c.box.max.x <= wb.max.x + pad &&
+      c.box.min.y >= wb.min.y - pad && c.box.max.y <= wb.max.y + pad &&
+      c.box.min.z >= wb.min.z - pad && c.box.max.z <= wb.max.z + pad;
+    if (!inside) continue;
+
+    wb.getCenter(wcTmp);
+    const axisOffset = Math.hypot(c.center.y - wcTmp.y, c.center.z - wcTmp.z);
+    if (axisOffset <= 0.05) {
+      wheelEntries[key].push({ node: c.mesh, box: c.box.clone() });
+      usedWheelMeshes.add(c.mesh);
+    }
+  }
+
+  stage.updateMatrixWorld(true);
+
+  WHEEL_CORNERS.forEach((key) => {
+    const entries = wheelEntries[key];
+    if (!entries.length) return;
+
+    // Pivot merkezini en büyük (dış lastik/jant) parçaya göre belirle ki yalpalama olmasın
+    let refBox = null;
+    let bestArea = -1;
+    const sTmp = new THREE.Vector3();
+    for (let i = 0; i < entries.length; i++) {
+      entries[i].box.getSize(sTmp);
+      const area = sTmp.y * sTmp.z;
+      if (area > bestArea) {
+        bestArea = area;
+        refBox = entries[i].box;
+      }
+    }
+    if (!refBox || refBox.isEmpty()) return;
+
+    const center = refBox.getCenter(new THREE.Vector3());
+    const size = refBox.getSize(new THREE.Vector3());
+    const radius = Math.max(0.2, (size.y + size.z) / 4);
 
     const pivot = new THREE.Group();
     pivot.position.copy(stage.worldToLocal(center));
     stage.add(pivot);
     stage.updateMatrixWorld(true);
-    nodes.forEach((n) => pivot.attach(n));
+
+    const attachedSet = new Set(entries.map((e) => e.node));
+    entries.forEach(({ node }) => {
+      let curr = node.parent;
+      let nested = false;
+      while (curr) {
+        if (attachedSet.has(curr)) {
+          nested = true;
+          break;
+        }
+        curr = curr.parent;
+      }
+      if (!nested) pivot.attach(node);
+    });
 
     wheelPivots.push({ pivot, radius });
   });
+
+  console.log('[PoloKokpit] Tekerlek pivot sayısı:', wheelPivots.length);
 }
 
 function startCarLoop() {
@@ -1638,12 +1997,10 @@ function startCarLoop() {
       if (speedMps > 0) {
         const dz = speedMps * dt;
 
-        // Asfalt dokusu akışı
         if (roadTex) {
           roadTex.offset.y = (roadTex.offset.y - dz / ROAD_TILE_M) % 1;
         }
 
-        // Şerit çizgileri akışı
         for (let i = 0; i < laneDashes.length; i++) {
           const dash = laneDashes[i];
           dash.position.z -= dz;
@@ -1652,7 +2009,6 @@ function startCarLoop() {
           }
         }
 
-        // Sokak lambaları akışı
         for (let i = 0; i < lampPairs.length; i++) {
           const pair = lampPairs[i];
           pair.position.z -= dz;
@@ -1661,7 +2017,6 @@ function startCarLoop() {
           }
         }
 
-        // Tekerlek dönüşü
         for (let i = 0; i < wheelPivots.length; i++) {
           const wp = wheelPivots[i];
           wp.pivot.rotation.x += dz / wp.radius;
