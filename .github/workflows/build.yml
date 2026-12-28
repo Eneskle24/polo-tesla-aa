@@ -30,9 +30,14 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 12266719
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: true
 
       - name: Install Android Build-Tools and Platform
         run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
 
       - name: Bundle web/app.js with esbuild
@@ -58,7 +63,9 @@ jobs:
           mkdir -p app/src/main/assets/assets
 
           cp -r web/* app/src/main/assets/web/
-          cp -r assets/* app/src/main/assets/assets/
+          if [ -d assets ]; then
+            cp -r assets/* app/src/main/assets/assets/
+          fi
 
       - name: Write Gradle Files
         run: |
@@ -236,7 +243,6 @@ jobs:
           import android.location.Location;
           import android.location.LocationListener;
           import android.location.LocationManager;
-          import android.net.Uri;
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
@@ -336,9 +342,7 @@ jobs:
                   }
               }
 
-              // Tüm segment noktaları "su sağda kalacak" yönde sıralanmıştır
               private static final CoastSegment[] COAST_SEGMENTS = new CoastSegment[] {
-                  // Boğaz - Avrupa Yakası (kuzey -> güney)
                   new CoastSegment("Boğaz", new double[][] {
                       {41.1862, 29.0762}, {41.1705, 29.0558}, {41.1476, 29.0544},
                       {41.1325, 29.0588}, {41.1168, 29.0598}, {41.1045, 29.0556},
@@ -352,7 +356,6 @@ jobs:
                       "Kuruçeşme", "Ortaköy", "Beşiktaş",
                       "Dolmabahçe", "Kabataş", "Karaköy"
                   }),
-                  // Boğaz - Anadolu Yakası (güney -> kuzey)
                   new CoastSegment("Boğaz", new double[][] {
                       {41.0258, 29.0068}, {41.0332, 29.0245}, {41.0448, 29.0382},
                       {41.0582, 29.0504}, {41.0668, 29.0595}, {41.0818, 29.0672},
@@ -362,7 +365,6 @@ jobs:
                       "Çengelköy", "Kandilli", "Anadolu Hisarı",
                       "Kanlıca", "Çubuklu", "Beykoz"
                   }),
-                  // Haliç - Kuzey Yakası (Eminönü/Karaköy -> Kağıthane)
                   new CoastSegment("Haliç", new double[][] {
                       {41.0226, 28.9766}, {41.0278, 28.9692}, {41.0342, 28.9612},
                       {41.0405, 28.9538}, {41.0485, 28.9472}, {41.0575, 28.9455}
@@ -370,7 +372,6 @@ jobs:
                       "Karaköy", "Azapkapı", "Kasımpaşa",
                       "Hasköy", "Sütlüce", "Kağıthane"
                   }),
-                  // Haliç - Güney Yakası (Eyüp -> Eminönü)
                   new CoastSegment("Haliç", new double[][] {
                       {41.0488, 28.9382}, {41.0398, 28.9445}, {41.0315, 28.9488},
                       {41.0248, 28.9578}, {41.0185, 28.9682}, {41.0172, 28.9722}
@@ -378,7 +379,6 @@ jobs:
                       "Eyüpsultan", "Feshane", "Balat",
                       "Fener", "Cibali", "Eminönü"
                   }),
-                  // Marmara - Avrupa Sahil (Sarayburnu -> Büyükçekmece)
                   new CoastSegment("Marmara", new double[][] {
                       {41.0115, 28.9838}, {41.0018, 28.9725}, {40.9968, 28.9548},
                       {40.9912, 28.9328}, {40.9862, 28.9125}, {40.9788, 28.8842},
@@ -390,7 +390,6 @@ jobs:
                       "Yeşilköy", "Florya", "Menekşe",
                       "Avcılar", "Beylikdüzü", "Büyükçekmece"
                   }),
-                  // Marmara - Anadolu Sahil (Tuzla -> Üsküdar)
                   new CoastSegment("Marmara", new double[][] {
                       {40.8162, 29.2982}, {40.8652, 29.2582}, {40.8882, 29.2122},
                       {40.9162, 29.1582}, {40.9462, 29.1082}, {40.9588, 29.0828},
@@ -402,7 +401,6 @@ jobs:
                       "Suadiye", "Caddebostan", "Fenerbahçe",
                       "Kadıköy", "Harem", "Üsküdar"
                   }),
-                  // Karadeniz - Kilyos / Rumelifeneri
                   new CoastSegment("Karadeniz", new double[][] {
                       {41.2368, 29.1128}, {41.2468, 29.0822}, {41.2512, 29.0518},
                       {41.2495, 29.0225}, {41.2412, 28.9958}
@@ -410,7 +408,6 @@ jobs:
                       "Rumelifeneri", "Demirciköy", "Kilyos",
                       "Gümüşdere", "Kısırkaya"
                   }),
-                  // Karadeniz - Riva / Şile
                   new CoastSegment("Karadeniz", new double[][] {
                       {41.2248, 29.2188}, {41.2022, 29.3422}, {41.1818, 29.4882},
                       {41.1782, 29.6122}, {41.1248, 29.8522}
@@ -573,7 +570,7 @@ jobs:
                               double segBearing = normalizeDeg(tmp[1]);
                               if (!Double.isNaN(lastHeadingDeg)) {
                                   double delta = Math.abs(shortestAngleDiff(lastHeadingDeg, segBearing));
-                                  bestSide = delta <= 90.0 ? -1 : 1; // -1 sağ (-X), 1 sol (+X)
+                                  bestSide = delta <= 90.0 ? -1 : 1;
                               } else {
                                   bestSide = -1;
                               }
@@ -581,12 +578,7 @@ jobs:
                       }
                   }
 
-                  boolean active;
-                  if (lastCoastActive) {
-                      active = bestDist <= COAST_EXIT_M;
-                  } else {
-                      active = bestDist <= COAST_ENTER_M;
-                  }
+                  boolean active = lastCoastActive ? (bestDist <= COAST_EXIT_M) : (bestDist <= COAST_ENTER_M);
 
                   boolean changed = (active != lastCoastActive)
                           || (bestSide != lastCoastSide)
@@ -1136,10 +1128,13 @@ jobs:
           }
           EOF
 
-      - name: Build Debug APK
+      - name: Setup Gradle Wrapper and Build Debug APK
         run: |
-          chmod +x gradlew 2>/dev/null || true
-          gradle assembleDebug --no-daemon --stacktrace
+          if [ ! -x ./gradlew ]; then
+            gradle wrapper --gradle-version 8.5 --distribution-type bin
+            chmod +x ./gradlew
+          fi
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
