@@ -44,26 +44,28 @@ const LAMP_COUNT = 7;
 const LAMP_SPACING = 15.0;
 const LAMP_MIN_Z = -14;
 
-const TRAFFIC_LANES = [-1.75, 1.75];
-const TRAFFIC_PER_LANE = 5;
-const TRAFFIC_MIN_Z = -16;
-const TRAFFIC_MAX_Z = 112;
-const TRAFFIC_GAP_Z = 22;
+const TRAFFIC_LANES = [-3.5, 3.5];
+const TRAFFIC_PER_LANE = 4;
+const TRAFFIC_MIN_Z = -18;
+const TRAFFIC_MAX_Z = 104;
+const TRAFFIC_GAP_Z = 28;
+const MIN_SAME_LANE_GAP = 14;
 const TRAFFIC_COLORS = [
   0xdbeafe, 0x94a3b8, 0x1e293b, 0xb91c1c, 0x1d4ed8,
   0xe2e8f0, 0x475569, 0xd97706, 0x0f766e, 0x334155
 ];
 const TRAFFIC_PROFILES = [
-  { name: 'Sedan', w: 1.78, hBody: 0.62, lBody: 4.35, wCab: 1.54, hCab: 0.54, lCab: 2.15, cabZ: -0.18, speedKmh: 62 },
-  { name: 'Hatchback', w: 1.76, hBody: 0.64, lBody: 3.95, wCab: 1.55, hCab: 0.58, lCab: 2.28, cabZ: -0.26, speedKmh: 56 },
-  { name: 'SUV', w: 1.9, hBody: 0.76, lBody: 4.5, wCab: 1.68, hCab: 0.68, lCab: 2.55, cabZ: -0.15, speedKmh: 52 },
-  { name: 'Coupe', w: 1.82, hBody: 0.56, lBody: 4.25, wCab: 1.5, hCab: 0.46, lCab: 1.95, cabZ: -0.22, speedKmh: 76 },
-  { name: 'Van', w: 1.95, hBody: 0.88, lBody: 4.9, wCab: 1.82, hCab: 0.92, lCab: 3.45, cabZ: -0.25, speedKmh: 44 }
+  { name: 'Sedan', w: 1.78, hBody: 0.62, lBody: 4.35, wCab: 1.52, hCab: 0.54, lCab: 2.15, cabZ: -0.18 },
+  { name: 'Hatchback', w: 1.74, hBody: 0.64, lBody: 3.92, wCab: 1.52, hCab: 0.56, lCab: 2.24, cabZ: -0.26 },
+  { name: 'SUV', w: 1.88, hBody: 0.74, lBody: 4.48, wCab: 1.64, hCab: 0.66, lCab: 2.52, cabZ: -0.15 },
+  { name: 'Coupe', w: 1.8, hBody: 0.56, lBody: 4.2, wCab: 1.48, hCab: 0.46, lCab: 1.9, cabZ: -0.22 },
+  { name: 'Van', w: 1.92, hBody: 0.86, lBody: 4.82, wCab: 1.78, hCab: 0.88, lCab: 3.4, cabZ: -0.24 }
 ];
 
 const TREE_SLOTS_PER_SIDE = 12;
 const TREE_SPACING = 11.5;
 const TREE_MIN_Z = -18;
+const TREE_CANOPY_COLORS = [0x1d3b27, 0x2d5a36, 0x1b4332, 0x3b6e3c];
 
 const BLD_COUNT = 36;
 const BLD_MIN_Z = -20;
@@ -71,7 +73,7 @@ const BLD_SPAN_Z = 148;
 const BLD_SHOP_COLORS = [0x334155, 0x475569, 0x57534e, 0x3f3f46, 0x1e3a5f, 0x4c1d95];
 const BLD_HOUSE_COLORS = [0x64748b, 0x78716c, 0x4b5563, 0x374151, 0x52525b, 0x292524];
 
-const MANUAL_PREVIEW_SPEED_MPS = 9.0;
+const MANUAL_PREVIEW_SPEED_MPS = 12.0;
 
 const DRIVE_TRIGGER_KMH = 4.0;
 const DRIVE_HOLD_MS = 1200;
@@ -170,6 +172,34 @@ const views = {
   fart: document.getElementById('view-fart')
 };
 
+function enhanceSeatButtons() {
+  const styleId = 'polo-seat-scale-style';
+  if (!document.getElementById(styleId)) {
+    const st = document.createElement('style');
+    st.id = styleId;
+    st.textContent = `
+      #view-fart .seat-zone {
+        min-height: clamp(92px, 23vh, 168px) !important;
+        padding: 16px 20px !important;
+        border-radius: 18px !important;
+        font-size: clamp(16px, 2.3vw, 24px) !important;
+        font-weight: 700 !important;
+        gap: 8px !important;
+      }
+      #view-fart .seat-zone span,
+      #view-fart .seat-zone small,
+      #view-fart .seat-zone strong {
+        font-size: clamp(15px, 2.1vw, 22px) !important;
+      }
+      #view-fart .seat-zone svg {
+        width: clamp(30px, 4.8vw, 48px) !important;
+        height: clamp(30px, 4.8vw, 48px) !important;
+      }
+    `;
+    document.head.appendChild(st);
+  }
+}
+
 function switchTab(tab) {
   if (tab === activeTab) return;
   activeTab = tab;
@@ -193,6 +223,7 @@ function switchTab(tab) {
   }
 
   if (tab === 'fart') {
+    enhanceSeatButtons();
     ensureAudioReady();
   }
 }
@@ -254,12 +285,16 @@ const trafficCars = [];
 const trafficBodyInsts = [];
 const trafficCabInsts = [];
 const trafficWheelInsts = [];
+let trafficTailInst = null;
+let trafficHeadInst = null;
+let trafficTailMat = null;
+let trafficHeadMat = null;
 
 const treeItems = [];
 let treeTrunkInst = null;
 let treeTrunkMat = null;
 const treeCanopyInsts = [];
-let treeCanopyMat = null;
+const treeCanopyMats = [];
 
 const buildingItems = [];
 let buildingInst = null;
@@ -284,6 +319,9 @@ let trunkPivot = null;
 
 let camTargetPos = null;
 let camTargetLook = null;
+
+const tmpDummy = new THREE.Object3D();
+const tmpColor = new THREE.Color();
 
 function isDarkEffective() {
   if (themeMode === 'dark') return true;
@@ -355,15 +393,13 @@ function buildStudioEnvironment(pmrem, isDark) {
 function createSoftGlowTexture(innerRgba, midRgba, outerRgba) {
   const size = 128;
   const c = document.createElement('canvas');
-  c.width = size;
-  c.height = size;
+  c.width = size; c.height = size;
   const ctx = c.getContext('2d');
   const g = ctx.createRadialGradient(size / 2, size / 2, 1, size / 2, size / 2, size / 2);
   g.addColorStop(0.0, innerRgba);
   if (midRgba) g.addColorStop(0.38, midRgba);
   g.addColorStop(1.0, outerRgba);
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, size, size);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
@@ -372,8 +408,7 @@ function createSoftGlowTexture(innerRgba, midRgba, outerRgba) {
 function createAsphaltTexture() {
   const size = 128;
   const c = document.createElement('canvas');
-  c.width = size;
-  c.height = size;
+  c.width = size; c.height = size;
   const ctx = c.getContext('2d');
   const img = ctx.createImageData(size, size);
   const d = img.data;
@@ -389,8 +424,7 @@ function createAsphaltTexture() {
   ctx.putImageData(img, 0, 0);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
+  tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(3.5, ROAD_TEX_REPEAT_Z);
   return tex;
 }
@@ -404,8 +438,7 @@ function createLampConeTexture() {
   g.addColorStop(0.22, 'rgba(255, 205, 92, 0.11)');
   g.addColorStop(0.65, 'rgba(255, 185, 62, 0.035)');
   g.addColorStop(1.0, 'rgba(255, 175, 50, 0.0)');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 64, 128);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 64, 128);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
@@ -415,8 +448,7 @@ function createBuildingWindowTexture() {
   const c = document.createElement('canvas');
   c.width = 128; c.height = 256;
   const ctx = c.getContext('2d');
-  ctx.fillStyle = '#0f1724';
-  ctx.fillRect(0, 0, 128, 256);
+  ctx.fillStyle = '#0f1724'; ctx.fillRect(0, 0, 128, 256);
   for (let y = 10; y < 246; y += 22) {
     for (let x = 10; x < 118; x += 18) {
       const r = hashNoise(x * 1.7, y * 3.1);
@@ -428,8 +460,7 @@ function createBuildingWindowTexture() {
   }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
+  tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(2, 3);
   return tex;
 }
@@ -553,10 +584,10 @@ function buildStreetLamps() {
 function buildRoadTrees() {
   const totalSlots = TREE_SLOTS_PER_SIDE * 2;
   treeTrunkMat = new THREE.MeshStandardMaterial({ color: 0x4b3626, roughness: 0.92, fog: true });
-  treeCanopyMat = new THREE.MeshStandardMaterial({ color: 0x2d5a36, roughness: 0.85, fog: true });
 
   treeTrunkInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.11, 0.18, 1.8, 7), treeTrunkMat, totalSlots);
   treeTrunkInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  treeTrunkInst.frustumCulled = false;
   roadGroup.add(treeTrunkInst);
 
   const canopyGeos = [
@@ -566,43 +597,44 @@ function buildRoadTrees() {
     new THREE.SphereGeometry(1.25, 8, 6)
   ];
 
-  canopyGeos.forEach((geo) => {
-    const inst = new THREE.InstancedMesh(geo, treeCanopyMat, totalSlots);
+  canopyGeos.forEach((geo, tIdx) => {
+    const mat = new THREE.MeshStandardMaterial({ color: TREE_CANOPY_COLORS[tIdx], roughness: 0.86, fog: true });
+    treeCanopyMats.push(mat);
+    const inst = new THREE.InstancedMesh(geo, mat, totalSlots);
     inst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    inst.frustumCulled = false;
     roadGroup.add(inst);
     treeCanopyInsts.push(inst);
   });
 
-  const dummy = new THREE.Object3D();
   let idx = 0;
-
   [1, -1].forEach((side) => {
     for (let i = 0; i < TREE_SLOTS_PER_SIDE; i++) {
       const seed = (idx + 1) * 7.3;
       const type = Math.floor(randRange(seed, 1.1, 0, 4));
-      const z = TREE_MIN_Z + i * TREE_SPACING + randRange(seed, 2.2, -1.6, 1.6);
-      const x = side * randRange(seed, 3.3, 6.2, 8.2);
+      const z = TREE_MIN_Z + i * TREE_SPACING + randRange(seed, 2.2, -1.5, 1.5);
+      const x = side * randRange(seed, 3.3, 6.8, 8.8);
       const scale = randRange(seed, 4.4, 0.85, 1.35);
 
       treeItems.push({ idx, side, x, z, type, scale });
 
-      dummy.position.set(x, 0.9 * scale, z);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(scale, scale, scale);
-      dummy.updateMatrix();
-      treeTrunkInst.setMatrixAt(idx, dummy.matrix);
+      tmpDummy.position.set(x, 0.9 * scale, z);
+      tmpDummy.rotation.set(0, 0, 0);
+      tmpDummy.scale.set(scale, scale, scale);
+      tmpDummy.updateMatrix();
+      treeTrunkInst.setMatrixAt(idx, tmpDummy.matrix);
 
       for (let t = 0; t < treeCanopyInsts.length; t++) {
         if (t === type) {
           const yOff = t === 0 ? 3.2 : t === 1 ? 2.6 : t === 2 ? 2.9 : 2.0;
-          dummy.position.set(x, yOff * scale, z);
-          dummy.scale.set(scale, scale * (t === 3 ? 0.72 : 1.0), scale);
+          tmpDummy.position.set(x, yOff * scale, z);
+          tmpDummy.scale.set(scale, scale * (t === 3 ? 0.72 : 1.0), scale);
         } else {
-          dummy.position.set(0, -50, 0);
-          dummy.scale.set(0.001, 0.001, 0.001);
+          tmpDummy.position.set(0, -60, 0);
+          tmpDummy.scale.set(0.001, 0.001, 0.001);
         }
-        dummy.updateMatrix();
-        treeCanopyInsts[t].setMatrixAt(idx, dummy.matrix);
+        tmpDummy.updateMatrix();
+        treeCanopyInsts[t].setMatrixAt(idx, tmpDummy.matrix);
       }
       idx++;
     }
@@ -642,54 +674,48 @@ function randomizeBuildingItem(item, zPos) {
   }
 }
 
-function applyBuildingMatrices(item, dummy, col) {
-  dummy.position.set(item.x, item.h * 0.5 - 0.02, item.z);
-  dummy.rotation.set(0, 0, 0);
-  dummy.scale.set(item.w, item.h, item.d);
-  dummy.updateMatrix();
-  buildingInst.setMatrixAt(item.idx, dummy.matrix);
+function applyBuildingMatrices(item) {
+  tmpDummy.position.set(item.x, item.h * 0.5 - 0.02, item.z);
+  tmpDummy.rotation.set(0, 0, 0);
+  tmpDummy.scale.set(item.w, item.h, item.d);
+  tmpDummy.updateMatrix();
+  buildingInst.setMatrixAt(item.idx, tmpDummy.matrix);
 
-  col.setHex(item.colorHex);
-  buildingInst.setColorAt(item.idx, col);
+  tmpColor.setHex(item.colorHex);
+  buildingInst.setColorAt(item.idx, tmpColor);
 
   if (shopGlowInst) {
     if (item.kind === 0) {
       const faceX = item.x - item.side * (item.w * 0.5 + 0.04);
-      dummy.position.set(faceX, 1.35, item.z);
-      dummy.scale.set(0.12, 1.25, item.d * 0.72);
+      tmpDummy.position.set(faceX, 1.35, item.z);
+      tmpDummy.scale.set(0.12, 1.25, item.d * 0.72);
     } else {
-      dummy.position.set(0, -60, 0);
-      dummy.scale.set(0.001, 0.001, 0.001);
+      tmpDummy.position.set(0, -60, 0);
+      tmpDummy.scale.set(0.001, 0.001, 0.001);
     }
-    dummy.updateMatrix();
-    shopGlowInst.setMatrixAt(item.idx, dummy.matrix);
+    tmpDummy.updateMatrix();
+    shopGlowInst.setMatrixAt(item.idx, tmpDummy.matrix);
   }
 }
 
 function buildRoadBuildings() {
   const winTex = createBuildingWindowTexture();
   buildingMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 0.85,
-    metalness: 0.08,
-    emissive: new THREE.Color(0xffdfa0),
-    emissiveMap: winTex,
-    emissiveIntensity: 0.0,
-    fog: true
+    color: 0xffffff, roughness: 0.85, metalness: 0.08,
+    emissive: new THREE.Color(0xffdfa0), emissiveMap: winTex, emissiveIntensity: 0.0, fog: true
   });
 
   const geo = new THREE.BoxGeometry(1, 1, 1);
   buildingInst = new THREE.InstancedMesh(geo, buildingMat, BLD_COUNT);
   buildingInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  buildingInst.frustumCulled = false;
   roadGroup.add(buildingInst);
 
   shopGlowMat = new THREE.MeshBasicMaterial({ color: 0xffd27d, transparent: true, opacity: 0.0, toneMapped: false, fog: true });
   shopGlowInst = new THREE.InstancedMesh(geo, shopGlowMat, BLD_COUNT);
   shopGlowInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  shopGlowInst.frustumCulled = false;
   roadGroup.add(shopGlowInst);
-
-  const dummy = new THREE.Object3D();
-  const col = new THREE.Color();
 
   for (let i = 0; i < BLD_COUNT; i++) {
     const side = i % 2 === 0 ? 1 : -1;
@@ -698,7 +724,7 @@ function buildRoadBuildings() {
     const item = { idx: i, side, x: 0, z, w: 7, h: 10, d: 7, kind: 2, colorHex: 0x475569 };
     randomizeBuildingItem(item, z);
     buildingItems.push(item);
-    applyBuildingMatrices(item, dummy, col);
+    applyBuildingMatrices(item);
   }
 
   buildingInst.instanceMatrix.needsUpdate = true;
@@ -709,20 +735,17 @@ function buildRoadBuildings() {
 function randomizeTrafficCar(car, laneIndex, zPos) {
   const s = spawnCounter++ * 19.3;
   const profileIndex = Math.floor(randRange(s, 1.7, 0, TRAFFIC_PROFILES.length));
-  const profile = TRAFFIC_PROFILES[profileIndex];
 
   car.laneIndex = laneIndex;
   car.x = TRAFFIC_LANES[laneIndex];
   car.z = zPos;
   car.profileIndex = profileIndex;
-  car.speedMps = (profile.speedKmh + randRange(s, 6.1, -6, 9)) / 3.6;
+  car.passFactor = laneIndex === 0 ? randRange(s, 6.1, 0.58, 0.78) : randRange(s, 6.1, 0.34, 0.54);
   car.colorHex = TRAFFIC_COLORS[Math.floor(randRange(s, 3.9, 0, TRAFFIC_COLORS.length))];
   car.wheelRot = randRange(s, 8.2, 0, Math.PI * 2);
 }
 
 function updateTrafficInstancedMatrices() {
-  const dummy = new THREE.Object3D();
-  const col = new THREE.Color();
   const totalSlots = TRAFFIC_LANES.length * TRAFFIC_PER_LANE;
 
   for (let p = 0; p < TRAFFIC_PROFILES.length; p++) {
@@ -738,44 +761,48 @@ function updateTrafficInstancedMatrices() {
     for (let i = 0; i < trafficCars.length && bIdx < totalSlots; i++) {
       const car = trafficCars[i];
       if (car.profileIndex !== p) {
-        dummy.position.set(0, -60, 0);
-        dummy.scale.set(0.001, 0.001, 0.001);
-        dummy.updateMatrix();
-        bodyInst.setMatrixAt(bIdx, dummy.matrix);
-        cabInst.setMatrixAt(bIdx, dummy.matrix);
+        tmpDummy.position.set(0, -60, 0);
+        tmpDummy.rotation.set(0, 0, 0);
+        tmpDummy.scale.set(0.001, 0.001, 0.001);
+        tmpDummy.updateMatrix();
+        bodyInst.setMatrixAt(bIdx, tmpDummy.matrix);
+        cabInst.setMatrixAt(bIdx, tmpDummy.matrix);
         bIdx++;
 
         for (let k = 0; k < 4 && wIdx < totalSlots * 4; k++) {
-          wheelInst.setMatrixAt(wIdx++, dummy.matrix);
+          wheelInst.setMatrixAt(wIdx++, tmpDummy.matrix);
         }
         continue;
       }
 
-      const yBase = 0.34;
-      dummy.position.set(car.x, yBase + prof.hBody * 0.5, car.z);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(prof.w, prof.hBody, prof.lBody);
-      dummy.updateMatrix();
-      bodyInst.setMatrixAt(bIdx, dummy.matrix);
+      const laneX = TRAFFIC_LANES[car.laneIndex];
+      const yBase = 0.30;
 
-      col.setHex(car.colorHex);
-      bodyInst.setColorAt(bIdx, col);
+      tmpDummy.position.set(laneX, yBase + prof.hBody * 0.5, car.z);
+      tmpDummy.rotation.set(0, 0, 0);
+      tmpDummy.scale.set(prof.w, prof.hBody, prof.lBody);
+      tmpDummy.updateMatrix();
+      bodyInst.setMatrixAt(bIdx, tmpDummy.matrix);
 
-      dummy.position.set(car.x, yBase + prof.hBody + prof.hCab * 0.45, car.z + prof.cabZ);
-      dummy.scale.set(prof.wCab, prof.hCab, prof.lCab);
-      dummy.updateMatrix();
-      cabInst.setMatrixAt(bIdx, dummy.matrix);
+      tmpColor.setHex(car.colorHex);
+      bodyInst.setColorAt(bIdx, tmpColor);
+
+      tmpDummy.position.set(laneX, yBase + prof.hBody + prof.hCab * 0.45, car.z + prof.cabZ);
+      tmpDummy.rotation.set(0, 0, 0);
+      tmpDummy.scale.set(prof.wCab, prof.hCab, prof.lCab);
+      tmpDummy.updateMatrix();
+      cabInst.setMatrixAt(bIdx, tmpDummy.matrix);
       bIdx++;
 
-      const halfW = prof.w * 0.51;
+      const halfW = prof.w * 0.5 - 0.08;
       const halfL = prof.lBody * 0.32;
       const offsets = [[-halfW, halfL], [halfW, halfL], [-halfW, -halfL], [halfW, -halfL]];
       for (let k = 0; k < 4 && wIdx < totalSlots * 4; k++) {
-        dummy.position.set(car.x + offsets[k][0], 0.34, car.z + offsets[k][1]);
-        dummy.rotation.set(car.wheelRot, 0, Math.PI / 2);
-        dummy.scale.set(1, 1, 1);
-        dummy.updateMatrix();
-        wheelInst.setMatrixAt(wIdx++, dummy.matrix);
+        tmpDummy.position.set(laneX + offsets[k][0], 0.32, car.z + offsets[k][1]);
+        tmpDummy.rotation.set(car.wheelRot, 0, Math.PI / 2);
+        tmpDummy.scale.set(1, 1, 1);
+        tmpDummy.updateMatrix();
+        wheelInst.setMatrixAt(wIdx++, tmpDummy.matrix);
       }
     }
 
@@ -784,37 +811,83 @@ function updateTrafficInstancedMatrices() {
     cabInst.instanceMatrix.needsUpdate = true;
     wheelInst.instanceMatrix.needsUpdate = true;
   }
+
+  if (trafficTailInst && trafficHeadInst) {
+    for (let i = 0; i < trafficCars.length; i++) {
+      const car = trafficCars[i];
+      const prof = TRAFFIC_PROFILES[car.profileIndex];
+      const laneX = TRAFFIC_LANES[car.laneIndex];
+      const lampXOff = prof.w * 0.34;
+      const lampY = 0.30 + prof.hBody * 0.58;
+      const rearZ = car.z - prof.lBody * 0.5 - 0.025;
+      const frontZ = car.z + prof.lBody * 0.5 + 0.025;
+
+      for (let s = 0; s < 2; s++) {
+        const sign = s === 0 ? -1 : 1;
+        tmpDummy.rotation.set(0, 0, 0);
+        tmpDummy.scale.set(0.42, 0.14, 0.05);
+
+        tmpDummy.position.set(laneX + sign * lampXOff, lampY, rearZ);
+        tmpDummy.updateMatrix();
+        trafficTailInst.setMatrixAt(i * 2 + s, tmpDummy.matrix);
+
+        tmpDummy.position.set(laneX + sign * lampXOff, lampY, frontZ);
+        tmpDummy.updateMatrix();
+        trafficHeadInst.setMatrixAt(i * 2 + s, tmpDummy.matrix);
+      }
+    }
+    trafficTailInst.instanceMatrix.needsUpdate = true;
+    trafficHeadInst.instanceMatrix.needsUpdate = true;
+  }
 }
 
 function buildTrafficPool() {
   const totalSlots = TRAFFIC_LANES.length * TRAFFIC_PER_LANE;
   const boxGeo = new THREE.BoxGeometry(1, 1, 1);
-  const wheelGeo = new THREE.CylinderGeometry(0.34, 0.34, 0.24, 12);
+  const wheelGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.22, 12);
   const cabMat = new THREE.MeshStandardMaterial({ color: 0x101824, roughness: 0.14, metalness: 0.5, fog: true });
   const wheelMat = new THREE.MeshStandardMaterial({ color: 0x14171c, roughness: 0.85, metalness: 0.15, fog: true });
+  const initCol = new THREE.Color(0xffffff);
 
   for (let p = 0; p < TRAFFIC_PROFILES.length; p++) {
     const bodyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.28, metalness: 0.35, fog: true });
     const bodyInst = new THREE.InstancedMesh(boxGeo, bodyMat, totalSlots);
     bodyInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    bodyInst.frustumCulled = false;
+    for (let k = 0; k < totalSlots; k++) bodyInst.setColorAt(k, initCol);
+    if (bodyInst.instanceColor) bodyInst.instanceColor.needsUpdate = true;
     roadGroup.add(bodyInst);
     trafficBodyInsts.push(bodyInst);
 
     const cabInst = new THREE.InstancedMesh(boxGeo, cabMat, totalSlots);
     cabInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    cabInst.frustumCulled = false;
     roadGroup.add(cabInst);
     trafficCabInsts.push(cabInst);
 
     const wheelInst = new THREE.InstancedMesh(wheelGeo, wheelMat, totalSlots * 4);
     wheelInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    wheelInst.frustumCulled = false;
     roadGroup.add(wheelInst);
     trafficWheelInsts.push(wheelInst);
   }
 
+  trafficTailMat = new THREE.MeshBasicMaterial({ color: 0xff2222, toneMapped: false, fog: true });
+  trafficTailInst = new THREE.InstancedMesh(boxGeo, trafficTailMat, totalSlots * 2);
+  trafficTailInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  trafficTailInst.frustumCulled = false;
+  roadGroup.add(trafficTailInst);
+
+  trafficHeadMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, fog: true });
+  trafficHeadInst = new THREE.InstancedMesh(boxGeo, trafficHeadMat, totalSlots * 2);
+  trafficHeadInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  trafficHeadInst.frustumCulled = false;
+  roadGroup.add(trafficHeadInst);
+
   for (let l = 0; l < TRAFFIC_LANES.length; l++) {
     for (let i = 0; i < TRAFFIC_PER_LANE; i++) {
-      const z = TRAFFIC_MIN_Z + 12 + i * TRAFFIC_GAP_Z + l * 9;
-      const car = { laneIndex: l, x: TRAFFIC_LANES[l], z, profileIndex: 0, speedMps: 16, colorHex: 0xdbeafe, wheelRot: 0 };
+      const z = 12 + l * 12 + i * TRAFFIC_GAP_Z;
+      const car = { laneIndex: l, x: TRAFFIC_LANES[l], z, profileIndex: 0, passFactor: 0.5, colorHex: 0xdbeafe, wheelRot: 0 };
       randomizeTrafficCar(car, l, z);
       trafficCars.push(car);
     }
@@ -935,8 +1008,7 @@ function buildEnvironments() {
 
   shadowMat = new THREE.MeshBasicMaterial({
     map: createSoftGlowTexture('rgba(0, 0, 0, 0.68)', 'rgba(0, 0, 0, 0.25)', 'rgba(0, 0, 0, 0)'),
-    transparent: true,
-    depthWrite: false
+    transparent: true, depthWrite: false
   });
   const shadow = new THREE.Mesh(new THREE.PlaneGeometry(2.42, 4.95), shadowMat);
   shadow.rotation.x = -Math.PI / 2;
@@ -1035,10 +1107,13 @@ function applyTheme() {
 
   if (buildingMat) buildingMat.emissiveIntensity = dark ? 0.75 : 0.0;
   if (shopGlowMat) shopGlowMat.opacity = dark ? 0.72 : 0.0;
-  if (treeCanopyMat) {
-    treeCanopyMat.emissive.setHex(dark ? 0x07130a : 0x000000);
-    treeCanopyMat.emissiveIntensity = dark ? 0.25 : 0.0;
-  }
+  if (trafficTailMat) trafficTailMat.color.setHex(dark ? 0xff2222 : 0xaa1818);
+  if (trafficHeadMat) trafficHeadMat.color.setHex(dark ? 0xffffff : 0xe2e8f0);
+
+  treeCanopyMats.forEach((mat) => {
+    mat.emissive.setHex(dark ? 0x07130a : 0x000000);
+    mat.emissiveIntensity = dark ? 0.25 : 0.0;
+  });
 
   drlMaterials.forEach((mat) => {
     if (mat.emissive) { mat.emissive.setHex(dark ? 0xffffff : 0xdde5ef); mat.emissiveIntensity = dark ? 3.2 : 0.22; }
@@ -1059,6 +1134,13 @@ function applyTheme() {
   updateNightLightingVisibility();
   applyCarColor(currentColorId);
 }
+
+window.__setTheme = (mode) => {
+  if (mode === 'dark' || mode === 'light' || mode === 'auto') {
+    themeMode = mode;
+    applyTheme();
+  }
+};
 
 function applyEffectiveGear(gear, instantCam = false) {
   const isDrive = gear === 'drive';
@@ -1163,6 +1245,7 @@ function initFallbackGeolocation() {
 
 function initCarScene() {
   try {
+    enhanceSeatButtons();
     buildColorUI();
     applyCarColor(currentColorId);
 
@@ -1461,7 +1544,6 @@ function setupArticulatedParts(stage, modelRoot) {
   stage.updateMatrixWorld(true);
   const wheelEntries = { FL: [], FR: [], RL: [], RR: [] };
   const wheelBoxes = { FL: new THREE.Box3(), FR: new THREE.Box3(), RL: new THREE.Box3(), RR: new THREE.Box3() };
-  const usedWheelMeshes = new Set();
 
   stage.traverse((obj) => {
     if (!obj.isMesh || !obj.geometry || !obj.geometry.attributes?.position) return;
@@ -1489,7 +1571,6 @@ function setupArticulatedParts(stage, modelRoot) {
     const key = (center.z >= 0 ? 'F' : 'R') + (center.x >= 0 ? 'L' : 'R');
     wheelEntries[key].push({ node: obj, box });
     wheelBoxes[key].union(box);
-    usedWheelMeshes.add(obj);
   });
 
   WHEEL_CORNERS.forEach((key) => {
@@ -1530,7 +1611,6 @@ function updateDynamicRoadWorld(speedMps, dt) {
   }
 
   if (treeTrunkInst && treeCanopyInsts.length) {
-    const dummy = new THREE.Object3D();
     for (let i = 0; i < treeItems.length; i++) {
       const item = treeItems[i];
       item.z -= dz;
@@ -1540,23 +1620,23 @@ function updateDynamicRoadWorld(speedMps, dt) {
         item.type = Math.floor(randRange(s, 1.4, 0, 4));
         item.scale = randRange(s, 2.8, 0.82, 1.38);
       }
-      dummy.position.set(item.x, 0.9 * item.scale, item.z);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(item.scale, item.scale, item.scale);
-      dummy.updateMatrix();
-      treeTrunkInst.setMatrixAt(item.idx, dummy.matrix);
+      tmpDummy.position.set(item.x, 0.9 * item.scale, item.z);
+      tmpDummy.rotation.set(0, 0, 0);
+      tmpDummy.scale.set(item.scale, item.scale, item.scale);
+      tmpDummy.updateMatrix();
+      treeTrunkInst.setMatrixAt(item.idx, tmpDummy.matrix);
 
       for (let t = 0; t < treeCanopyInsts.length; t++) {
         if (t === item.type) {
           const yOff = t === 0 ? 3.2 : t === 1 ? 2.6 : t === 2 ? 2.9 : 2.0;
-          dummy.position.set(item.x, yOff * item.scale, item.z);
-          dummy.scale.set(item.scale, item.scale * (t === 3 ? 0.72 : 1.0), item.scale);
+          tmpDummy.position.set(item.x, yOff * item.scale, item.z);
+          tmpDummy.scale.set(item.scale, item.scale * (t === 3 ? 0.72 : 1.0), item.scale);
         } else {
-          dummy.position.set(0, -50, 0);
-          dummy.scale.set(0.001, 0.001, 0.001);
+          tmpDummy.position.set(0, -60, 0);
+          tmpDummy.scale.set(0.001, 0.001, 0.001);
         }
-        dummy.updateMatrix();
-        treeCanopyInsts[t].setMatrixAt(item.idx, dummy.matrix);
+        tmpDummy.updateMatrix();
+        treeCanopyInsts[t].setMatrixAt(item.idx, tmpDummy.matrix);
       }
     }
     treeTrunkInst.instanceMatrix.needsUpdate = true;
@@ -1564,14 +1644,15 @@ function updateDynamicRoadWorld(speedMps, dt) {
   }
 
   if (buildingInst && buildingItems.length) {
-    const dummy = new THREE.Object3D();
-    const col = new THREE.Color();
     let bldDirty = false;
     for (let i = 0; i < buildingItems.length; i++) {
       const item = buildingItems[i];
       item.z -= dz;
-      if (item.z < BLD_MIN_Z) { randomizeBuildingItem(item, item.z + BLD_SPAN_Z); bldDirty = true; }
-      applyBuildingMatrices(item, dummy, col);
+      if (item.z < BLD_MIN_Z) {
+        randomizeBuildingItem(item, item.z + BLD_SPAN_Z);
+        bldDirty = true;
+      }
+      applyBuildingMatrices(item);
     }
     buildingInst.instanceMatrix.needsUpdate = true;
     if (bldDirty && buildingInst.instanceColor) buildingInst.instanceColor.needsUpdate = true;
@@ -1579,22 +1660,41 @@ function updateDynamicRoadWorld(speedMps, dt) {
   }
 
   if (trafficCars.length) {
-    const laneFrontZ = [-10, -10];
-    for (let i = 0; i < trafficCars.length; i++) {
-      const c = trafficCars[i];
-      if (c.z > laneFrontZ[c.laneIndex]) laneFrontZ[c.laneIndex] = c.z;
-    }
+    const trafficSpan = TRAFFIC_MAX_Z - TRAFFIC_MIN_Z;
+
     for (let i = 0; i < trafficCars.length; i++) {
       const car = trafficCars[i];
-      const relDz = (speedMps - car.speedMps) * dt;
-      car.z -= relDz;
-      car.wheelRot += Math.max(0.2, car.speedMps) * dt * 2.8;
-      if (car.z < TRAFFIC_MIN_Z) {
-        const nextZ = Math.max(TRAFFIC_MAX_Z - 26, laneFrontZ[car.laneIndex] + TRAFFIC_GAP_Z);
-        randomizeTrafficCar(car, car.laneIndex, nextZ);
-        laneFrontZ[car.laneIndex] = nextZ;
+      const relSpeedMps = speedMps * car.passFactor;
+      car.z -= relSpeedMps * dt;
+      const ownSpeedMps = Math.max(0.5, speedMps - relSpeedMps);
+      car.wheelRot += ownSpeedMps * dt * 2.9;
+
+      while (car.z < TRAFFIC_MIN_Z) {
+        car.z += trafficSpan;
+        randomizeTrafficCar(car, car.laneIndex, car.z);
+      }
+      if (car.z > TRAFFIC_MAX_Z + TRAFFIC_GAP_Z) {
+        car.z = TRAFFIC_MIN_Z + ((car.z - TRAFFIC_MIN_Z) % trafficSpan);
       }
     }
+
+    for (let l = 0; l < TRAFFIC_LANES.length; l++) {
+      const laneList = trafficCars
+        .filter((c) => c.laneIndex === l)
+        .sort((a, b) => b.z - a.z);
+
+      for (let k = 1; k < laneList.length; k++) {
+        const front = laneList[k - 1];
+        const rear = laneList[k];
+        if (front.z - rear.z < MIN_SAME_LANE_GAP) {
+          rear.z = front.z - MIN_SAME_LANE_GAP;
+          if (rear.z < TRAFFIC_MIN_Z) {
+            rear.z += trafficSpan;
+          }
+        }
+      }
+    }
+
     updateTrafficInstancedMatrices();
   }
 
