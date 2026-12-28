@@ -66,6 +66,12 @@ const COAST_SIDE_OPTIONS = [
   { id: 'left', label: 'Sol' }
 ];
 
+const XMAS_OPTIONS = [
+  { id: 'off', label: 'Kapalı' },
+  { id: 'on', label: 'Açık' },
+  { id: 'snow', label: 'Açık + Kar' }
+];
+
 const ROAD_LENGTH = 150;
 const ROAD_TEX_REPEAT_Z = 42;
 const ROAD_TILE_M = ROAD_LENGTH / ROAD_TEX_REPEAT_Z;
@@ -154,6 +160,16 @@ let coastDistM = -1;
 
 let weatherOverride = 'auto';
 let wxData = null;
+
+function readSavedXmasMode() {
+  try {
+    const v = localStorage.getItem('polo_xmas_mode');
+    if (v === 'on' || v === 'snow' || v === 'off') return v;
+  } catch (_) {}
+  return 'off';
+}
+
+let xmasMode = readSavedXmasMode();
 
 let gpsKmh = 0;
 let gpsHasFix = false;
@@ -258,6 +274,24 @@ function getEffectiveWeather() {
   if (weatherOverride !== 'auto') return weatherOverride;
   if (wxData && Number.isFinite(wxData.code)) return mapWmoToCondition(wxData.code);
   return 'clear';
+}
+
+function isXmasActive() {
+  return xmasMode !== 'off';
+}
+
+function isXmasSnowForced() {
+  return xmasMode === 'snow';
+}
+
+function getXmasCountdownText() {
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const target = new Date(2027, 0, 1);
+  const days = Math.round((target - today) / 86400000);
+  if (days > 0 && days <= 365) return `2027'ye ${days} gün`;
+  if (days <= 0 && days >= -15) return 'Mutlu Yıllar 2027';
+  return 'Yılbaşı Modu';
 }
 
 function isDarkEffective() {
@@ -368,6 +402,7 @@ let envBadgeEl = null;
 let coastGroupButtons = [];
 let coastSideButtons = [];
 let weatherGroupButtons = [];
+let xmasGroupButtons = [];
 
 let renderer, scene, camera, controls;
 let rafId = null;
@@ -448,6 +483,21 @@ let baseHemiIntensity = 0.42;
 let lightningFlash = 0;
 let nextLightningIn = 8.5;
 let animClockSec = 0;
+let xmasParkGroup = null;
+let xmasCarGroup = null;
+let xmasFireworks = null;
+let xmasFwPosAttr = null;
+let xmasFwColAttr = null;
+const xmasFwBursts = [];
+const xmasLampGroups = [];
+let xmasTreeLights = null;
+let xmasTreeLightPosAttr = null;
+let xmasTreeLightColAttr = null;
+const xmasTwinkleMats = [];
+const xmasPaletteColors = [0xef4444, 0xfbbf24, 0x22c55e];
+const xmasShopGold = new THREE.Color(0xffc857);
+const xmasShopRed = new THREE.Color(0xff3b3b);
+const xmasParkGlowColor = new THREE.Color();
 
 let shadowMat;
 let headlightDriveGroup, headlightParkGroup, headlightLensGlowGroup;
@@ -492,6 +542,10 @@ function updateEnvBadge() {
     }
   }
 
+if (isXmasActive()) {
+    parts.push(`🎄 ${getXmasCountdownText()}`);
+  }
+  
   if (!parts.length) {
     envBadgeEl.classList.add('hidden');
     return;
