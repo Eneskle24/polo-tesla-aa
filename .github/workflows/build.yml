@@ -50,10 +50,26 @@ jobs:
           cp web/index.html web/style.css android/app/src/main/assets/web/
           cp -r assets/* android/app/src/main/assets/assets/
           find android/app/src/main/assets -name ".gitkeep" -delete
-          ls -lh android/app/src/main/assets/web/
-          ls -lh android/app/src/main/assets/assets/models/
-          ls -lh android/app/src/main/assets/assets/video/
-          ls -lh android/app/src/main/assets/assets/sounds/
+
+      - name: Somine videosunu Android uyumlu H.264 formatina cevir
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          echo "=== Orijinal somine.mp4 bilgisi ==="
+          ffprobe -v error -show_entries stream=codec_type,codec_name,profile,pix_fmt,width,height -of default=noprint_wrappers=1 assets/video/somine.mp4 || true
+          ffmpeg -y -i assets/video/somine.mp4 \
+            -map 0:v:0 -map "0:a?" \
+            -vf "scale='min(1280,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2,fps=30" \
+            -c:v libx264 -profile:v main -level 3.1 -pix_fmt yuv420p \
+            -crf 24 -maxrate 3200k -bufsize 6400k \
+            -c:a aac -b:a 128k -ac 2 \
+            -movflags +faststart \
+            android/app/src/main/assets/assets/video/somine.mp4
+          echo "=== Donusturulmus somine.mp4 bilgisi ==="
+          ffprobe -v error -show_entries stream=codec_type,codec_name,profile,pix_fmt,width,height -of default=noprint_wrappers=1 android/app/src/main/assets/assets/video/somine.mp4 || true
+          ls -lh android/app/src/main/assets/assets/video/somine.mp4
 
       - name: Android SDK hazirla
         run: |
@@ -118,8 +134,8 @@ jobs:
                   applicationId 'com.enes.polokokpit'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '1.1'
               }
 
               compileOptions {
@@ -143,12 +159,17 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+              <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
               <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+              <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
               <application
                   android:allowBackup="false"
                   android:hardwareAccelerated="true"
+                  android:usesCleartextTraffic="true"
                   android:icon="@drawable/ic_launcher"
                   android:label="Polo Kokpit"
                   android:theme="@style/AppTheme">
@@ -171,8 +192,8 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
-                  <item name="android:windowBackground">#d6e0ec</item>
-                  <item name="android:statusBarColor">#d6e0ec</item>
+                  <item name="android:windowBackground">#d4dde8</item>
+                  <item name="android:statusBarColor">#d4dde8</item>
                   <item name="android:navigationBarColor">#eef2f7</item>
               </style>
           </resources>
@@ -211,46 +232,104 @@ jobs:
           cat <<'EOF' > android/app/src/main/java/com/enes/polokokpit/MainActivity.java
           package com.enes.polokokpit;
 
+          import android.Manifest;
           import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageInfo;
+          import android.content.pm.PackageManager;
           import android.content.res.AssetFileDescriptor;
           import android.content.res.AssetManager;
           import android.content.res.Configuration;
-          import android.net.Uri;
+          import android.location.Location;
+          import android.location.LocationListener;
+          import android.location.LocationManager;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.util.Log;
           import android.view.View;
           import android.view.WindowInsets;
           import android.view.WindowInsetsController;
           import android.view.WindowManager;
           import android.webkit.ConsoleMessage;
+          import android.webkit.JavascriptInterface;
           import android.webkit.WebChromeClient;
-          import android.webkit.WebResourceRequest;
-          import android.webkit.WebResourceResponse;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
 
-          import java.io.ByteArrayInputStream;
-          import java.io.FileInputStream;
-          import java.io.FilterInputStream;
+          import java.io.BufferedOutputStream;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileOutputStream;
           import java.io.IOException;
           import java.io.InputStream;
-          import java.util.HashMap;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.io.RandomAccessFile;
+          import java.net.InetAddress;
+          import java.net.InetSocketAddress;
+          import java.net.ServerSocket;
+          import java.net.Socket;
+          import java.net.URLDecoder;
+          import java.nio.charset.StandardCharsets;
           import java.util.Locale;
-          import java.util.Map;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
 
-          public class MainActivity extends Activity {
+          public class MainActivity extends Activity implements LocationListener {
               private static final String TAG = "PoloKokpit";
-              private static final String HOST = "appassets.androidplatform.net";
-              private static final String START_URL = "https://" + HOST + "/web/index.html";
+              private static final String PREFS_NAME = "polo_kokpit_prefs";
+              private static final String KEY_COLOR = "car_color_id";
+              private static final String KEY_VIDEO_TIME = "video_apk_update_time";
+              private static final int REQ_LOCATION = 1001;
+              private static final int PREFERRED_PORT = 28461;
 
               private WebView webView;
+              private LocationManager locationManager;
+              private LocalAssetServer localServer;
+              private Handler mainHandler;
+              private SharedPreferences prefs;
+
+              private volatile double lastKmh = 0.0;
+              private volatile float lastAccuracy = 0f;
+              private volatile long lastFixTimeMs = 0L;
+              private boolean gpsListening = false;
+
+              private final Runnable gpsHeartbeat = new Runnable() {
+                  @Override
+                  public void run() {
+                      long age = System.currentTimeMillis() - lastFixTimeMs;
+                      if (lastFixTimeMs > 0 && age > 5500) {
+                          lastKmh = 0.0;
+                          pushGpsToJs(0.0, false, 0f);
+                      } else if (!hasFineLocation()) {
+                          pushGpsToJs(0.0, false, 0f);
+                      }
+                      if (mainHandler != null) {
+                          mainHandler.postDelayed(this, 1500);
+                      }
+                  }
+              };
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                  mainHandler = new Handler(Looper.getMainLooper());
+                  prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                  locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
+
+                  File videoFile = new File(getFilesDir(), "somine.mp4");
+                  localServer = new LocalAssetServer(getAssets(), videoFile, prefs, getApkUpdateTime());
+                  int port = localServer.start();
+                  if (port <= 0) {
+                      Log.e(TAG, "Local server baslatilamadi");
+                  }
 
                   WebView.setWebContentsDebuggingEnabled(true);
                   webView = new WebView(this);
@@ -266,6 +345,8 @@ jobs:
                   settings.setLoadWithOverviewMode(true);
                   settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
+                  webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
+
                   webView.setWebChromeClient(new WebChromeClient() {
                       @Override
                       public boolean onConsoleMessage(ConsoleMessage msg) {
@@ -276,20 +357,182 @@ jobs:
 
                   webView.setWebViewClient(new WebViewClient() {
                       @Override
-                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                          return interceptAssetRequest(request);
+                      public void onPageFinished(WebView view, String url) {
+                          super.onPageFinished(view, url);
+                          pushGpsToJs(lastKmh, lastFixTimeMs > 0, lastAccuracy);
                       }
                   });
 
                   setContentView(webView);
                   hideSystemBars();
-                  webView.loadUrl(START_URL);
+
+                  String startUrl = "http://127.0.0.1:" + port + "/web/index.html";
+                  webView.loadUrl(startUrl);
+
+                  if (hasFineLocation()) {
+                      startGpsUpdates();
+                  } else {
+                      requestLocationPerm();
+                  }
+              }
+
+              private long getApkUpdateTime() {
+                  try {
+                      PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+                      return pi.lastUpdateTime;
+                  } catch (Exception e) {
+                      return 0L;
+                  }
+              }
+
+              private boolean hasFineLocation() {
+                  return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                          == PackageManager.PERMISSION_GRANTED;
+              }
+
+              private void requestLocationPerm() {
+                  if (!hasFineLocation()) {
+                      requestPermissions(
+                              new String[]{
+                                      Manifest.permission.ACCESS_FINE_LOCATION,
+                                      Manifest.permission.ACCESS_COARSE_LOCATION
+                              },
+                              REQ_LOCATION
+                      );
+                  } else {
+                      startGpsUpdates();
+                  }
+              }
+
+              @SuppressWarnings("MissingPermission")
+              private void startGpsUpdates() {
+                  if (gpsListening || locationManager == null || !hasFineLocation()) return;
+                  try {
+                      if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                          locationManager.requestLocationUpdates(
+                                  LocationManager.GPS_PROVIDER,
+                                  500L,
+                                  0f,
+                                  this,
+                                  Looper.getMainLooper()
+                          );
+                          gpsListening = true;
+                          Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                          if (last != null && (System.currentTimeMillis() - last.getTime() < 8000L)) {
+                              handleLocation(last);
+                          }
+                      } else {
+                          pushGpsToJs(0.0, false, 0f);
+                      }
+                  } catch (Exception e) {
+                      Log.e(TAG, "GPS baslatma hatasi: " + e.getMessage());
+                  }
+              }
+
+              private void stopGpsUpdates() {
+                  if (!gpsListening || locationManager == null) return;
+                  try {
+                      locationManager.removeUpdates(this);
+                  } catch (Exception ignored) {
+                  }
+                  gpsListening = false;
+              }
+
+              private void handleLocation(Location loc) {
+                  if (loc == null) return;
+                  float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
+                  if (acc > 35f) return;
+
+                  double kmh = loc.hasSpeed() ? Math.max(0.0, loc.getSpeed() * 3.6) : 0.0;
+                  lastKmh = kmh;
+                  lastAccuracy = acc;
+                  lastFixTimeMs = System.currentTimeMillis();
+                  pushGpsToJs(kmh, true, acc);
+              }
+
+              private void pushGpsToJs(double kmh, boolean hasFix, float acc) {
+                  if (webView == null) return;
+                  final String permState = hasFineLocation() ? "granted" : "denied";
+                  final String js = String.format(
+                          Locale.US,
+                          "if(window.__onGpsUpdate)window.__onGpsUpdate(%.2f,%s,%.1f,'%s');",
+                          kmh,
+                          hasFix ? "true" : "false",
+                          acc,
+                          permState
+                  );
+                  runOnUiThread(() -> {
+                      if (webView != null) {
+                          webView.evaluateJavascript(js, null);
+                      }
+                  });
+              }
+
+              @Override
+              public void onLocationChanged(Location location) {
+                  handleLocation(location);
+              }
+
+              @Override
+              @SuppressWarnings("deprecation")
+              public void onStatusChanged(String provider, int status, Bundle extras) {
+              }
+
+              @Override
+              public void onProviderEnabled(String provider) {
+                  if (LocationManager.GPS_PROVIDER.equals(provider)) {
+                      startGpsUpdates();
+                  }
+              }
+
+              @Override
+              public void onProviderDisabled(String provider) {
+                  if (LocationManager.GPS_PROVIDER.equals(provider)) {
+                      lastKmh = 0.0;
+                      lastFixTimeMs = 0L;
+                      pushGpsToJs(0.0, false, 0f);
+                  }
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == REQ_LOCATION) {
+                      if (hasFineLocation()) {
+                          startGpsUpdates();
+                      }
+                      pushGpsToJs(lastKmh, lastFixTimeMs > 0, lastAccuracy);
+                  }
+              }
+
+              private class AndroidBridge {
+                  @JavascriptInterface
+                  public void requestLocationPermission() {
+                      runOnUiThread(MainActivity.this::requestLocationPerm);
+                  }
+
+                  @JavascriptInterface
+                  public boolean hasLocationPermission() {
+                      return hasFineLocation();
+                  }
+
+                  @JavascriptInterface
+                  public void saveColor(String colorId) {
+                      if (colorId != null && !colorId.isEmpty()) {
+                          prefs.edit().putString(KEY_COLOR, colorId).apply();
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String getSavedColor() {
+                      return prefs.getString(KEY_COLOR, "beyaz");
+                  }
               }
 
               private void applyWebViewBackground(Configuration config) {
                   if (webView == null) return;
                   boolean isNight = (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-                  webView.setBackgroundColor(isNight ? 0xFF080B10 : 0xFFD6E0EC);
+                  webView.setBackgroundColor(isNight ? 0xFF080B10 : 0xFFD4DDE8);
               }
 
               @Override
@@ -308,17 +551,30 @@ jobs:
               protected void onResume() {
                   super.onResume();
                   if (webView != null) webView.onResume();
+                  if (hasFineLocation()) startGpsUpdates();
+                  if (mainHandler != null) {
+                      mainHandler.removeCallbacks(gpsHeartbeat);
+                      mainHandler.postDelayed(gpsHeartbeat, 1500);
+                  }
                   hideSystemBars();
               }
 
               @Override
               protected void onPause() {
+                  if (mainHandler != null) mainHandler.removeCallbacks(gpsHeartbeat);
+                  stopGpsUpdates();
                   if (webView != null) webView.onPause();
                   super.onPause();
               }
 
               @Override
               protected void onDestroy() {
+                  if (mainHandler != null) mainHandler.removeCallbacks(gpsHeartbeat);
+                  stopGpsUpdates();
+                  if (localServer != null) {
+                      localServer.stop();
+                      localServer = null;
+                  }
                   if (webView != null) {
                       webView.destroy();
                       webView = null;
@@ -347,44 +603,162 @@ jobs:
                   }
               }
 
-              private WebResourceResponse interceptAssetRequest(WebResourceRequest request) {
-                  Uri uri = request.getUrl();
-                  if (uri == null || !HOST.equals(uri.getHost())) {
-                      return null;
+              private static final class LocalAssetServer {
+                  private final AssetManager assets;
+                  private final File videoFile;
+                  private final SharedPreferences prefs;
+                  private final long apkUpdateTime;
+                  private final CountDownLatch videoReadyLatch = new CountDownLatch(1);
+                  private final ExecutorService executor = Executors.newCachedThreadPool();
+
+                  private ServerSocket serverSocket;
+                  private volatile boolean running = false;
+
+                  LocalAssetServer(AssetManager assets, File videoFile, SharedPreferences prefs, long apkUpdateTime) {
+                      this.assets = assets;
+                      this.videoFile = videoFile;
+                      this.prefs = prefs;
+                      this.apkUpdateTime = apkUpdateTime;
                   }
 
-                  String path = uri.getPath();
-                  if (path == null || path.isEmpty() || "/".equals(path)) {
-                      path = "/web/index.html";
+                  int start() {
+                      executor.execute(this::ensureVideoExtracted);
+                      try {
+                          serverSocket = new ServerSocket();
+                          serverSocket.setReuseAddress(true);
+                          try {
+                              serverSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PREFERRED_PORT));
+                          } catch (IOException busy) {
+                              serverSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+                          }
+                          running = true;
+                          executor.execute(this::acceptLoop);
+                          return serverSocket.getLocalPort();
+                      } catch (IOException e) {
+                          Log.e(TAG, "ServerSocket hatasi: " + e.getMessage());
+                          return -1;
+                      }
                   }
-                  String assetPath = path.startsWith("/") ? path.substring(1) : path;
-                  if (assetPath.contains("..")) {
-                      return emptyResponse(403, "Forbidden", null);
+
+                  void stop() {
+                      running = false;
+                      if (serverSocket != null) {
+                          try {
+                              serverSocket.close();
+                          } catch (IOException ignored) {
+                          }
+                      }
+                      executor.shutdownNow();
                   }
 
-                  String mime = guessMimeType(assetPath);
-                  String encoding = isTextMime(mime) ? "utf-8" : null;
-                  AssetManager am = getAssets();
+                  private void ensureVideoExtracted() {
+                      try {
+                          long savedTime = prefs.getLong(KEY_VIDEO_TIME, -1L);
+                          if (videoFile.exists() && videoFile.length() > 1024L && savedTime == apkUpdateTime) {
+                              return;
+                          }
+                          File tmp = new File(videoFile.getParentFile(), "somine.mp4.tmp");
+                          try (InputStream in = assets.open("assets/video/somine.mp4");
+                               FileOutputStream out = new FileOutputStream(tmp)) {
+                              byte[] buf = new byte[65536];
+                              int n;
+                              while ((n = in.read(buf)) != -1) {
+                                  out.write(buf, 0, n);
+                              }
+                              out.flush();
+                          }
+                          if (videoFile.exists()) videoFile.delete();
+                          if (tmp.renameTo(videoFile)) {
+                              prefs.edit().putLong(KEY_VIDEO_TIME, apkUpdateTime).apply();
+                          }
+                      } catch (IOException e) {
+                          Log.e(TAG, "Video cikarma hatasi: " + e.getMessage());
+                      } finally {
+                          videoReadyLatch.countDown();
+                      }
+                  }
 
-                  Map<String, String> headers = new HashMap<>();
-                  headers.put("Access-Control-Allow-Origin", "*");
-                  headers.put("Cache-Control", "no-cache");
-
-                  String rangeHeader = null;
-                  Map<String, String> reqHeaders = request.getRequestHeaders();
-                  if (reqHeaders != null) {
-                      for (Map.Entry<String, String> entry : reqHeaders.entrySet()) {
-                          if ("range".equalsIgnoreCase(entry.getKey())) {
-                              rangeHeader = entry.getValue();
-                              break;
+                  private void acceptLoop() {
+                      while (running && serverSocket != null && !serverSocket.isClosed()) {
+                          try {
+                              Socket socket = serverSocket.accept();
+                              executor.execute(() -> handleClient(socket));
+                          } catch (IOException e) {
+                              if (running) Log.w(TAG, "Accept hatasi: " + e.getMessage());
                           }
                       }
                   }
 
-                  try {
-                      AssetFileDescriptor afd = am.openFd(assetPath);
-                      long total = afd.getLength();
-                      headers.put("Accept-Ranges", "bytes");
+                  private void handleClient(Socket socket) {
+                      try (Socket s = socket;
+                           BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
+                           BufferedOutputStream out = new BufferedOutputStream(s.getOutputStream(), 32768)) {
+
+                          s.setTcpNoDelay(true);
+                          String reqLine = reader.readLine();
+                          if (reqLine == null || reqLine.isEmpty()) return;
+
+                          String[] parts = reqLine.split(" ");
+                          if (parts.length < 2) return;
+                          String method = parts[0].toUpperCase(Locale.ROOT);
+                          String rawTarget = parts[1];
+
+                          String rangeHeader = null;
+                          String line;
+                          while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                              int colon = line.indexOf(':');
+                              if (colon > 0) {
+                                  String key = line.substring(0, colon).trim();
+                                  if ("range".equalsIgnoreCase(key)) {
+                                      rangeHeader = line.substring(colon + 1).trim();
+                                  }
+                              }
+                          }
+
+                          if ("OPTIONS".equals(method)) {
+                              writeSimpleHeaders(out, 204, "No Content", "text/plain", 0, false);
+                              return;
+                          }
+
+                          int qIdx = rawTarget.indexOf('?');
+                          String path = qIdx >= 0 ? rawTarget.substring(0, qIdx) : rawTarget;
+                          path = URLDecoder.decode(path, "UTF-8");
+                          if (path.isEmpty() || "/".equals(path)) path = "/web/index.html";
+                          if (path.contains("..")) {
+                              writeSimpleHeaders(out, 403, "Forbidden", "text/plain", 0, false);
+                              return;
+                          }
+
+                          String assetPath = path.startsWith("/") ? path.substring(1) : path;
+                          boolean headOnly = "HEAD".equals(method);
+
+                          if ("assets/video/somine.mp4".equals(assetPath)) {
+                              try {
+                                  videoReadyLatch.await(15, TimeUnit.SECONDS);
+                              } catch (InterruptedException ignored) {
+                              }
+                              if (videoFile.exists() && videoFile.length() > 0) {
+                                  serveFileWithRange(out, videoFile, "video/mp4", rangeHeader, headOnly);
+                                  return;
+                              }
+                          }
+
+                          serveAsset(out, assetPath, guessMimeType(assetPath), headOnly);
+                      } catch (IOException ignored) {
+                      }
+                  }
+
+                  private void serveFileWithRange(
+                          OutputStream out,
+                          File file,
+                          String mime,
+                          String rangeHeader,
+                          boolean headOnly
+                  ) throws IOException {
+                      long total = file.length();
+                      long start = 0;
+                      long end = total - 1;
+                      boolean isPartial = false;
 
                       if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
                           try {
@@ -393,8 +767,6 @@ jobs:
                               if (comma >= 0) spec = spec.substring(0, comma).trim();
                               int dash = spec.indexOf('-');
                               if (dash >= 0) {
-                                  long start;
-                                  long end;
                                   if (dash == 0) {
                                       long suffix = Long.parseLong(spec.substring(1).trim());
                                       start = Math.max(0, total - suffix);
@@ -406,147 +778,126 @@ jobs:
                                               : total - 1;
                                   }
                                   end = Math.min(end, total - 1);
-                                  if (start < 0 || start >= total || start > end) {
-                                      afd.close();
-                                      Map<String, String> errHeaders = new HashMap<>();
-                                      errHeaders.put("Content-Range", "bytes */" + total);
-                                      return emptyResponse(416, "Range Not Satisfiable", errHeaders);
-                                  }
-                                  long len = end - start + 1;
-                                  FileInputStream fis = afd.createInputStream();
-                                  skipFully(fis, start);
-                                  headers.put("Content-Range", "bytes " + start + "-" + end + "/" + total);
-                                  headers.put("Content-Length", String.valueOf(len));
-                                  return new WebResourceResponse(
-                                          mime,
-                                          encoding,
-                                          206,
-                                          "Partial Content",
-                                          headers,
-                                          new BoundedAssetStream(fis, afd, len)
-                                  );
+                                  isPartial = true;
                               }
                           } catch (NumberFormatException ignored) {
+                              isPartial = false;
                           }
                       }
 
-                      headers.put("Content-Length", String.valueOf(total));
-                      return new WebResourceResponse(
-                              mime,
-                              encoding,
-                              200,
-                              "OK",
-                              headers,
-                              new BoundedAssetStream(afd.createInputStream(), afd, total)
-                      );
-                  } catch (IOException notUncompressedOrMissing) {
-                      try {
-                          InputStream is = am.open(assetPath);
-                          return new WebResourceResponse(mime, encoding, 200, "OK", headers, is);
-                      } catch (IOException ex) {
-                          return emptyResponse(404, "Not Found", null);
+                      if (isPartial && (start < 0 || start >= total || start > end)) {
+                          String hdr = "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                                  + "Content-Range: bytes */" + total + "\r\n"
+                                  + "Connection: close\r\n\r\n";
+                          out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                          out.flush();
+                          return;
                       }
-                  }
-              }
 
-              private static WebResourceResponse emptyResponse(int code, String reason, Map<String, String> headers) {
-                  return new WebResourceResponse(
-                          "text/plain",
-                          "utf-8",
-                          code,
-                          reason,
-                          headers,
-                          new ByteArrayInputStream(new byte[0])
-                  );
-              }
-
-              private static void skipFully(InputStream in, long bytes) throws IOException {
-                  long left = bytes;
-                  while (left > 0) {
-                      long skipped = in.skip(left);
-                      if (skipped > 0) {
-                          left -= skipped;
+                      long len = end - start + 1;
+                      StringBuilder sb = new StringBuilder();
+                      if (isPartial) {
+                          sb.append("HTTP/1.1 206 Partial Content\r\n");
+                          sb.append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(total).append("\r\n");
                       } else {
-                          if (in.read() == -1) break;
-                          left--;
+                          sb.append("HTTP/1.1 200 OK\r\n");
                       }
-                  }
-              }
+                      sb.append("Content-Type: ").append(mime).append("\r\n");
+                      sb.append("Accept-Ranges: bytes\r\n");
+                      sb.append("Content-Length: ").append(len).append("\r\n");
+                      sb.append("Cache-Control: no-cache\r\n");
+                      sb.append("Access-Control-Allow-Origin: *\r\n");
+                      sb.append("Connection: close\r\n\r\n");
+                      out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
 
-              private static String guessMimeType(String path) {
-                  String p = path.toLowerCase(Locale.ROOT);
-                  if (p.endsWith(".html") || p.endsWith(".htm")) return "text/html";
-                  if (p.endsWith(".css")) return "text/css";
-                  if (p.endsWith(".js") || p.endsWith(".mjs")) return "application/javascript";
-                  if (p.endsWith(".glb")) return "model/gltf-binary";
-                  if (p.endsWith(".gltf")) return "model/gltf+json";
-                  if (p.endsWith(".mp4")) return "video/mp4";
-                  if (p.endsWith(".mp3")) return "audio/mpeg";
-                  if (p.endsWith(".wav")) return "audio/wav";
-                  if (p.endsWith(".png")) return "image/png";
-                  if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
-                  if (p.endsWith(".svg")) return "image/svg+xml";
-                  if (p.endsWith(".json")) return "application/json";
-                  return "application/octet-stream";
-              }
-
-              private static boolean isTextMime(String mime) {
-                  return mime.startsWith("text/")
-                          || mime.equals("application/javascript")
-                          || mime.equals("application/json")
-                          || mime.equals("image/svg+xml");
-              }
-
-              private static final class BoundedAssetStream extends FilterInputStream {
-                  private final AssetFileDescriptor afd;
-                  private long remaining;
-
-                  BoundedAssetStream(InputStream in, AssetFileDescriptor afd, long length) {
-                      super(in);
-                      this.afd = afd;
-                      this.remaining = length;
-                  }
-
-                  @Override
-                  public int read() throws IOException {
-                      if (remaining <= 0) return -1;
-                      int b = super.read();
-                      if (b != -1) remaining--;
-                      return b;
-                  }
-
-                  @Override
-                  public int read(byte[] b, int off, int len) throws IOException {
-                      if (remaining <= 0) return -1;
-                      int toRead = (int) Math.min(len, remaining);
-                      int n = super.read(b, off, toRead);
-                      if (n > 0) remaining -= n;
-                      return n;
-                  }
-
-                  @Override
-                  public long skip(long n) throws IOException {
-                      if (remaining <= 0) return 0;
-                      long skipped = super.skip(Math.min(n, remaining));
-                      if (skipped > 0) remaining -= skipped;
-                      return skipped;
-                  }
-
-                  @Override
-                  public int available() throws IOException {
-                      return (int) Math.min(remaining, Math.max(0, super.available()));
-                  }
-
-                  @Override
-                  public void close() throws IOException {
-                      try {
-                          super.close();
-                      } finally {
-                          try {
-                              afd.close();
-                          } catch (IOException ignored) {
+                      if (!headOnly) {
+                          try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+                              raf.seek(start);
+                              byte[] buf = new byte[32768];
+                              long remaining = len;
+                              while (remaining > 0) {
+                                  int toRead = (int) Math.min(buf.length, remaining);
+                                  int n = raf.read(buf, 0, toRead);
+                                  if (n == -1) break;
+                                  out.write(buf, 0, n);
+                                  remaining -= n;
+                              }
                           }
                       }
+                      out.flush();
+                  }
+
+                  private void serveAsset(OutputStream out, String assetPath, String mime, boolean headOnly) throws IOException {
+                      long len = -1L;
+                      try (AssetFileDescriptor afd = assets.openFd(assetPath)) {
+                          len = afd.getLength();
+                      } catch (IOException ignored) {
+                      }
+
+                      InputStream in;
+                      try {
+                          in = assets.open(assetPath);
+                      } catch (IOException notFound) {
+                          writeSimpleHeaders(out, 404, "Not Found", "text/plain", 0, false);
+                          return;
+                      }
+
+                      try (InputStream stream = in) {
+                          StringBuilder sb = new StringBuilder();
+                          sb.append("HTTP/1.1 200 OK\r\n");
+                          sb.append("Content-Type: ").append(mime).append("\r\n");
+                          if (len >= 0) {
+                              sb.append("Content-Length: ").append(len).append("\r\n");
+                          }
+                          sb.append("Cache-Control: no-cache\r\n");
+                          sb.append("Access-Control-Allow-Origin: *\r\n");
+                          sb.append("Connection: close\r\n\r\n");
+                          out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+
+                          if (!headOnly) {
+                              byte[] buf = new byte[32768];
+                              int n;
+                              while ((n = stream.read(buf)) != -1) {
+                                  out.write(buf, 0, n);
+                              }
+                          }
+                          out.flush();
+                      }
+                  }
+
+                  private static void writeSimpleHeaders(
+                          OutputStream out,
+                          int code,
+                          String reason,
+                          String mime,
+                          long len,
+                          boolean acceptRanges
+                  ) throws IOException {
+                      StringBuilder sb = new StringBuilder();
+                      sb.append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n");
+                      sb.append("Content-Type: ").append(mime).append("\r\n");
+                      if (acceptRanges) sb.append("Accept-Ranges: bytes\r\n");
+                      sb.append("Content-Length: ").append(len).append("\r\n");
+                      sb.append("Connection: close\r\n\r\n");
+                      out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+                      out.flush();
+                  }
+
+                  private static String guessMimeType(String path) {
+                      String p = path.toLowerCase(Locale.ROOT);
+                      if (p.endsWith(".html") || p.endsWith(".htm")) return "text/html; charset=utf-8";
+                      if (p.endsWith(".css")) return "text/css; charset=utf-8";
+                      if (p.endsWith(".js") || p.endsWith(".mjs")) return "application/javascript; charset=utf-8";
+                      if (p.endsWith(".glb")) return "model/gltf-binary";
+                      if (p.endsWith(".gltf")) return "model/gltf+json";
+                      if (p.endsWith(".mp4")) return "video/mp4";
+                      if (p.endsWith(".mp3")) return "audio/mpeg";
+                      if (p.endsWith(".wav")) return "audio/wav";
+                      if (p.endsWith(".png")) return "image/png";
+                      if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
+                      if (p.endsWith(".svg")) return "image/svg+xml";
+                      if (p.endsWith(".json")) return "application/json; charset=utf-8";
+                      return "application/octet-stream";
                   }
               }
           }
