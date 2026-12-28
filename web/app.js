@@ -106,6 +106,34 @@ const LAMP_COUNT = 7;
 const LAMP_SPACING = 15.0;
 const LAMP_MIN_Z = -14;
 
+// Trafik, ağaç ve bina/dükkan/ev havuz ayarları
+const TRAFFIC_LANES = [-1.75, 1.75];
+const TRAFFIC_PER_LANE = 5;
+const TRAFFIC_MIN_Z = -16;
+const TRAFFIC_MAX_Z = 112;
+const TRAFFIC_GAP_Z = 22;
+const TRAFFIC_COLORS = [
+  0xdbeafe, 0x94a3b8, 0x1e293b, 0xb91c1c, 0x1d4ed8,
+  0xe2e8f0, 0x475569, 0xd97706, 0x0f766e, 0x334155
+];
+const TRAFFIC_PROFILES = [
+  { name: 'Sedan', w: 1.78, hBody: 0.62, lBody: 4.35, wCab: 1.54, hCab: 0.54, lCab: 2.15, cabZ: -0.18, speedKmh: 62 },
+  { name: 'Hatchback', w: 1.76, hBody: 0.64, lBody: 3.95, wCab: 1.55, hCab: 0.58, lCab: 2.28, cabZ: -0.26, speedKmh: 56 },
+  { name: 'SUV', w: 1.9, hBody: 0.76, lBody: 4.5, wCab: 1.68, hCab: 0.68, lCab: 2.55, cabZ: -0.15, speedKmh: 52 },
+  { name: 'Coupe', w: 1.82, hBody: 0.56, lBody: 4.25, wCab: 1.5, hCab: 0.46, lCab: 1.95, cabZ: -0.22, speedKmh: 76 },
+  { name: 'Van', w: 1.95, hBody: 0.88, lBody: 4.9, wCab: 1.82, hCab: 0.92, lCab: 3.45, cabZ: -0.25, speedKmh: 44 }
+];
+
+const TREE_SLOTS_PER_SIDE = 12;
+const TREE_SPACING = 11.5;
+const TREE_MIN_Z = -18;
+
+const BLD_COUNT = 36;
+const BLD_MIN_Z = -20;
+const BLD_SPAN_Z = 148;
+const BLD_SHOP_COLORS = [0x334155, 0x475569, 0x57534e, 0x3f3f46, 0x1e3a5f, 0x4c1d95];
+const BLD_HOUSE_COLORS = [0x64748b, 0x78716c, 0x4b5563, 0x374151, 0x52525b, 0x292524];
+
 // 10 kollu jantta 60 FPS stroboskopik sabit görünme etkisini önlemek için ~32 km/s
 const MANUAL_PREVIEW_SPEED_MPS = 9.0;
 
@@ -185,6 +213,10 @@ function smoothstep(edge0, edge1, x) {
 function hashNoise(x, y) {
   const s = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
   return s - Math.floor(s);
+}
+
+function randRange(seedA, seedB, min, max) {
+  return min + hashNoise(seedA, seedB) * (max - min);
 }
 
 function normalizeName(str) {
@@ -302,6 +334,29 @@ const lampNightGroups = [];
 let lampPoleMat;
 let lampHeadMat;
 let lampBulbMat;
+
+// Trafik havuzu (5 profil x InstancedMesh)
+const trafficCars = [];
+const trafficBodyInsts = [];
+const trafficCabInsts = [];
+const trafficWheelInsts = [];
+let trafficTailMat = null;
+let trafficHeadMat = null;
+
+// 4 farklı ağaç tipi (InstancedMesh)
+const treeItems = [];
+let treeTrunkInst = null;
+let treeTrunkMat = null;
+const treeCanopyInsts = [];
+let treeCanopyMat = null;
+
+// Binalar, dükkanlar ve evler (InstancedMesh)
+const buildingItems = [];
+let buildingInst = null;
+let buildingMat = null;
+let shopGlowInst = null;
+let shopGlowMat = null;
+let spawnCounter = 1;
 
 let shadowMat;
 let headlightDriveGroup;
@@ -478,6 +533,31 @@ function createLampConeTexture() {
   return tex;
 }
 
+function createBuildingWindowTexture() {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#0f1724';
+  ctx.fillRect(0, 0, c.width, c.height);
+
+  for (let y = 10; y < c.height - 10; y += 22) {
+    for (let x = 10; x < c.width - 10; x += 18) {
+      const r = hashNoise(x * 1.7, y * 3.1);
+      if (r > 0.58) {
+        ctx.fillStyle = r > 0.86 ? '#fff0c2' : r > 0.72 ? '#fde68a' : '#93c5fd';
+        ctx.fillRect(x, y, 10, 12);
+      }
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2, 3);
+  return tex;
+}
+
 function createHeadlightGroundTexture(planeW, planeL, zStart, isDrive) {
   const W = 256;
   const H = 384;
@@ -559,19 +639,9 @@ function createHeadlightGroundTexture(planeW, planeL, zStart, isDrive) {
 }
 
 function buildStreetLamps() {
-  lampPoleMat = new THREE.MeshBasicMaterial({
-    color: 0x7c8694,
-    fog: true
-  });
-  lampHeadMat = new THREE.MeshBasicMaterial({
-    color: 0x626b78,
-    fog: true
-  });
-  lampBulbMat = new THREE.MeshBasicMaterial({
-    color: 0x9099a6,
-    toneMapped: false,
-    fog: true
-  });
+  lampPoleMat = new THREE.MeshBasicMaterial({ color: 0x7c8694, fog: true });
+  lampHeadMat = new THREE.MeshBasicMaterial({ color: 0x626b78, fog: true });
+  lampBulbMat = new THREE.MeshBasicMaterial({ color: 0x9099a6, toneMapped: false, fog: true });
 
   const baseGeo = new THREE.CylinderGeometry(0.125, 0.16, 0.28, 10);
   const poleGeo = new THREE.CylinderGeometry(0.055, 0.088, 4.18, 10);
@@ -688,6 +758,335 @@ function buildStreetLamps() {
   }
 }
 
+function buildRoadTrees() {
+  const totalSlots = TREE_SLOTS_PER_SIDE * 2;
+  treeTrunkMat = new THREE.MeshStandardMaterial({ color: 0x4b3626, roughness: 0.92, fog: true });
+  treeCanopyMat = new THREE.MeshStandardMaterial({ color: 0x24472c, roughness: 0.85, fog: true });
+
+  const trunkGeo = new THREE.CylinderGeometry(0.11, 0.18, 1.8, 7);
+  treeTrunkInst = new THREE.InstancedMesh(trunkGeo, treeTrunkMat, totalSlots);
+  treeTrunkInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  roadGroup.add(treeTrunkInst);
+
+  // 4 farklı ağaç tipi: 0=Servi, 1=Yuvarlak, 2=Çam, 3=Çalı-Ağaç
+  const canopyGeos = [
+    new THREE.ConeGeometry(0.75, 4.6, 8),
+    new THREE.DodecahedronGeometry(1.45, 1),
+    new THREE.ConeGeometry(1.55, 3.8, 7),
+    new THREE.SphereGeometry(1.25, 8, 6)
+  ];
+
+  canopyGeos.forEach((geo) => {
+    const inst = new THREE.InstancedMesh(geo, treeCanopyMat, totalSlots);
+    inst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    roadGroup.add(inst);
+    treeCanopyInsts.push(inst);
+  });
+
+  const dummy = new THREE.Object3D();
+  const col = new THREE.Color();
+  let idx = 0;
+
+  [1, -1].forEach((side) => {
+    for (let i = 0; i < TREE_SLOTS_PER_SIDE; i++) {
+      const seed = (idx + 1) * 7.3;
+      const type = Math.floor(randRange(seed, 1.1, 0, 4));
+      const z = TREE_MIN_Z + i * TREE_SPACING + randRange(seed, 2.2, -1.6, 1.6);
+      const x = side * randRange(seed, 3.3, 6.2, 8.2);
+      const scale = randRange(seed, 4.4, 0.85, 1.35);
+
+      treeItems.push({ idx, side, x, z, type, scale });
+
+      dummy.position.set(x, 0.9 * scale, z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(scale, scale, scale);
+      dummy.updateMatrix();
+      treeTrunkInst.setMatrixAt(idx, dummy.matrix);
+
+      for (let t = 0; t < treeCanopyInsts.length; t++) {
+        if (t === type) {
+          const yOff = t === 0 ? 3.2 : t === 1 ? 2.6 : t === 2 ? 2.9 : 2.0;
+          dummy.position.set(x, yOff * scale, z);
+          dummy.scale.set(scale, scale * (t === 3 ? 0.72 : 1.0), scale);
+        } else {
+          dummy.position.set(0, -50, 0);
+          dummy.scale.set(0.001, 0.001, 0.001);
+        }
+        dummy.updateMatrix();
+        treeCanopyInsts[t].setMatrixAt(idx, dummy.matrix);
+      }
+
+      col.setHex(type === 0 ? 0x1d3b27 : type === 1 ? 0x2d5a36 : type === 2 ? 0x1b4332 : 0x3b6e3c);
+      treeCanopyInsts[type].setColorAt(idx, col);
+      idx++;
+    }
+  });
+
+  treeTrunkInst.instanceMatrix.needsUpdate = true;
+  treeCanopyInsts.forEach((inst) => {
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+  });
+}
+
+function randomizeBuildingItem(item, zPos) {
+  const s = spawnCounter++ * 13.7;
+  const kindRoll = hashNoise(s, 1.3);
+  // 0: Dükkan (alçak/geniş), 1: Müstakil Ev, 2: Apartman/Bina
+  const kind = kindRoll < 0.34 ? 0 : kindRoll < 0.62 ? 1 : 2;
+  const row = kind === 0 ? 0 : randNoiseRow(s);
+
+  item.kind = kind;
+  item.z = zPos;
+
+  if (kind === 0) {
+    item.w = randRange(s, 2.1, 6.2, 10.5);
+    item.d = randRange(s, 3.1, 5.2, 7.6);
+    item.h = randRange(s, 4.1, 3.6, 5.4);
+    item.x = item.side * (10.5 + item.w * 0.45);
+    const hex = BLD_SHOP_COLORS[Math.floor(randRange(s, 5.1, 0, BLD_SHOP_COLORS.length))];
+    item.colorHex = hex;
+  } else if (kind === 1) {
+    item.w = randRange(s, 2.2, 5.2, 8.2);
+    item.d = randRange(s, 3.2, 5.4, 7.8);
+    item.h = randRange(s, 4.2, 4.8, 7.8);
+    item.x = item.side * (row === 0 ? 11.4 + item.w * 0.45 : 18.0 + item.w * 0.5);
+    const hex = BLD_HOUSE_COLORS[Math.floor(randRange(s, 5.2, 0, BLD_HOUSE_COLORS.length))];
+    item.colorHex = hex;
+  } else {
+    item.w = randRange(s, 2.3, 6.8, 12.2);
+    item.d = randRange(s, 3.3, 6.8, 11.0);
+    item.h = randRange(s, 4.3, 11.5, 25.0);
+    item.x = item.side * (row === 0 ? 13.8 + item.w * 0.5 : 20.5 + item.w * 0.55);
+    const hex = BLD_HOUSE_COLORS[Math.floor(randRange(s, 5.3, 0, BLD_HOUSE_COLORS.length))];
+    item.colorHex = hex;
+  }
+}
+
+function randNoiseRow(seed) {
+  return hashNoise(seed, 9.9) > 0.55 ? 1 : 0;
+}
+
+function applyBuildingMatrices(item, dummy, col) {
+  dummy.position.set(item.x, item.h * 0.5 - 0.02, item.z);
+  dummy.rotation.set(0, 0, 0);
+  dummy.scale.set(item.w, item.h, item.d);
+  dummy.updateMatrix();
+  buildingInst.setMatrixAt(item.idx, dummy.matrix);
+
+  col.setHex(item.colorHex);
+  buildingInst.setColorAt(item.idx, col);
+
+  // Dükkanlarda vitrin/tabela ışık şeridi
+  if (item.kind === 0 && shopGlowInst) {
+    const faceX = item.x - item.side * (item.w * 0.5 + 0.04);
+    dummy.position.set(faceX, 1.35, item.z);
+    dummy.scale.set(0.12, 1.25, item.d * 0.72);
+    dummy.updateMatrix();
+    shopGlowInst.setMatrixAt(item.idx, dummy.matrix);
+  } else if (shopGlowInst) {
+    dummy.position.set(0, -60, 0);
+    dummy.scale.set(0.001, 0.001, 0.001);
+    dummy.updateMatrix();
+    shopGlowInst.setMatrixAt(item.idx, dummy.matrix);
+  }
+}
+
+function buildRoadBuildings() {
+  const winTex = createBuildingWindowTexture();
+  buildingMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.85,
+    metalness: 0.08,
+    emissive: new THREE.Color(0xffdfa0),
+    emissiveMap: winTex,
+    emissiveIntensity: 0.0,
+    fog: true
+  });
+
+  const geo = new THREE.BoxGeometry(1, 1, 1);
+  buildingInst = new THREE.InstancedMesh(geo, buildingMat, BLD_COUNT);
+  buildingInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  roadGroup.add(buildingInst);
+
+  shopGlowMat = new THREE.MeshBasicMaterial({
+    color: 0xffd27d,
+    transparent: true,
+    opacity: 0.0,
+    toneMapped: false,
+    fog: true
+  });
+  shopGlowInst = new THREE.InstancedMesh(geo, shopGlowMat, BLD_COUNT);
+  shopGlowInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  roadGroup.add(shopGlowInst);
+
+  const dummy = new THREE.Object3D();
+  const col = new THREE.Color();
+
+  for (let i = 0; i < BLD_COUNT; i++) {
+    const side = i % 2 === 0 ? 1 : -1;
+    const slot = Math.floor(i / 2);
+    const z = BLD_MIN_Z + slot * (BLD_SPAN_Z / (BLD_COUNT / 2));
+    const item = { idx: i, side, x: 0, z, w: 7, h: 10, d: 7, kind: 2, colorHex: 0x475569 };
+    randomizeBuildingItem(item, z);
+    buildingItems.push(item);
+    applyBuildingMatrices(item, dummy, col);
+  }
+
+  buildingInst.instanceMatrix.needsUpdate = true;
+  if (buildingInst.instanceColor) buildingInst.instanceColor.needsUpdate = true;
+  shopGlowInst.instanceMatrix.needsUpdate = true;
+}
+
+function randomizeTrafficCar(car, laneIndex, zPos) {
+  const s = spawnCounter++ * 19.3;
+  const profileIndex = Math.floor(randRange(s, 1.7, 0, TRAFFIC_PROFILES.length));
+  const profile = TRAFFIC_PROFILES[profileIndex];
+  const colorHex = TRAFFIC_COLORS[Math.floor(randRange(s, 3.9, 0, TRAFFIC_COLORS.length))];
+
+  car.laneIndex = laneIndex;
+  car.x = TRAFFIC_LANES[laneIndex];
+  car.z = zPos;
+  car.profileIndex = profileIndex;
+  car.speedMps = (profile.speedKmh + randRange(s, 6.1, -6, 9)) / 3.6;
+  car.colorHex = colorHex;
+  car.wheelRot = randRange(s, 8.2, 0, Math.PI * 2);
+}
+
+function updateTrafficInstancedMatrices() {
+  const dummy = new THREE.Object3D();
+  const col = new THREE.Color();
+
+  for (let p = 0; p < TRAFFIC_PROFILES.length; p++) {
+    const prof = TRAFFIC_PROFILES[p];
+    const bodyInst = trafficBodyInsts[p];
+    const cabInst = trafficCabInsts[p];
+    const wheelInst = trafficWheelInsts[p];
+    const total = TRAFFIC_LANES.length * TRAFFIC_PER_LANE;
+
+    let bIdx = 0;
+    let wIdx = 0;
+    for (let i = 0; i < trafficCars.length; i++) {
+      const car = trafficCars[i];
+      if (car.profileIndex !== p) {
+        dummy.position.set(0, -60, 0);
+        dummy.scale.set(0.001, 0.001, 0.001);
+        dummy.updateMatrix();
+        bodyInst.setMatrixAt(bIdx, dummy.matrix);
+        cabInst.setMatrixAt(bIdx, dummy.matrix);
+        bIdx++;
+
+        for (let k = 0; k < 4; k++) {
+          wheelInst.setMatrixAt(wIdx++, dummy.matrix);
+        }
+        continue;
+      }
+
+      const yBase = 0.34;
+      dummy.position.set(car.x, yBase + prof.hBody * 0.5, car.z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(prof.w, prof.hBody, prof.lBody);
+      dummy.updateMatrix();
+      bodyInst.setMatrixAt(bIdx, dummy.matrix);
+
+      col.setHex(car.colorHex);
+      bodyInst.setColorAt(bIdx, col);
+
+      dummy.position.set(car.x, yBase + prof.hBody + prof.hCab * 0.45, car.z + prof.cabZ);
+      dummy.scale.set(prof.wCab, prof.hCab, prof.lCab);
+      dummy.updateMatrix();
+      cabInst.setMatrixAt(bIdx, dummy.matrix);
+      bIdx++;
+
+      const halfW = prof.w * 0.51;
+      const halfL = prof.lBody * 0.32;
+      const offsets = [
+        [-halfW, halfL],
+        [halfW, halfL],
+        [-halfW, -halfL],
+        [halfW, -halfL]
+      ];
+      for (let k = 0; k < 4; k++) {
+        dummy.position.set(car.x + offsets[k][0], 0.34, car.z + offsets[k][1]);
+        dummy.rotation.set(car.wheelRot, 0, Math.PI / 2);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        wheelInst.setMatrixAt(wIdx++, dummy.matrix);
+      }
+    }
+
+    bodyInst.instanceMatrix.needsUpdate = true;
+    if (bodyInst.instanceColor) bodyInst.instanceColor.needsUpdate = true;
+    cabInst.instanceMatrix.needsUpdate = true;
+    wheelInst.instanceMatrix.needsUpdate = true;
+  }
+
+  void total;
+}
+
+function buildTrafficPool() {
+  const totalSlots = TRAFFIC_LANES.length * TRAFFIC_PER_LANE;
+  const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const wheelGeo = new THREE.CylinderGeometry(0.34, 0.34, 0.24, 12);
+
+  const cabMat = new THREE.MeshStandardMaterial({
+    color: 0x101824,
+    roughness: 0.14,
+    metalness: 0.5,
+    fog: true
+  });
+  const wheelMat = new THREE.MeshStandardMaterial({
+    color: 0x14171c,
+    roughness: 0.85,
+    metalness: 0.15,
+    fog: true
+  });
+  trafficTailMat = new THREE.MeshBasicMaterial({ color: 0xff2424, toneMapped: false, fog: true });
+  trafficHeadMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, fog: true });
+
+  for (let p = 0; p < TRAFFIC_PROFILES.length; p++) {
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.28,
+      metalness: 0.35,
+      fog: true
+    });
+    const bodyInst = new THREE.InstancedMesh(boxGeo, bodyMat, totalSlots);
+    bodyInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    roadGroup.add(bodyInst);
+    trafficBodyInsts.push(bodyInst);
+
+    const cabInst = new THREE.InstancedMesh(boxGeo, cabMat, totalSlots);
+    cabInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    roadGroup.add(cabInst);
+    trafficCabInsts.push(cabInst);
+
+    const wheelInst = new THREE.InstancedMesh(wheelGeo, wheelMat, totalSlots * 4);
+    wheelInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    roadGroup.add(wheelInst);
+    trafficWheelInsts.push(wheelInst);
+  }
+
+  for (let l = 0; l < TRAFFIC_LANES.length; l++) {
+    for (let i = 0; i < TRAFFIC_PER_LANE; i++) {
+      const z = TRAFFIC_MIN_Z + 12 + i * TRAFFIC_GAP_Z + l * 9;
+      const car = {
+        laneIndex: l,
+        x: TRAFFIC_LANES[l],
+        z,
+        profileIndex: 0,
+        speedMps: 16,
+        colorHex: 0xdbeafe,
+        wheelRot: 0
+      };
+      randomizeTrafficCar(car, l, z);
+      trafficCars.push(car);
+    }
+  }
+
+  updateTrafficInstancedMatrices();
+}
+
 function buildColorUI() {
   colorGrid.innerHTML = '';
   CAR_COLORS.forEach((cfg) => {
@@ -780,7 +1179,7 @@ function buildEnvironments() {
     color: 0x090d12,
     toneMapped: false
   });
-  const shoulder = new THREE.Mesh(new THREE.PlaneGeometry(70, ROAD_LENGTH), shoulderMat);
+  const shoulder = new THREE.Mesh(new THREE.PlaneGeometry(110, ROAD_LENGTH), shoulderMat);
   shoulder.rotation.x = -Math.PI / 2;
   shoulder.position.set(0, -0.02, 40);
   roadGroup.add(shoulder);
@@ -836,6 +1235,10 @@ function buildEnvironments() {
   }
 
   buildStreetLamps();
+  buildRoadTrees();
+  buildRoadBuildings();
+  buildTrafficPool();
+
   roadGroup.visible = false;
   scene.add(roadGroup);
 
@@ -967,7 +1370,7 @@ function applyTheme() {
 
   const bgHex = dark ? 0x080b10 : 0xd4dde8;
   scene.background = new THREE.Color(bgHex);
-  scene.fog = new THREE.Fog(bgHex, 24, 72);
+  scene.fog = new THREE.Fog(bgHex, 26, 86);
 
   if (nightEnvTex && dayEnvTex) {
     scene.environment = dark ? nightEnvTex : dayEnvTex;
@@ -993,6 +1396,17 @@ function applyTheme() {
   if (lampPoleMat) lampPoleMat.color.setHex(dark ? 0x222a36 : 0x7c8694);
   if (lampHeadMat) lampHeadMat.color.setHex(dark ? 0x2a3444 : 0x626b78);
   if (lampBulbMat) lampBulbMat.color.setHex(dark ? 0xffdf70 : 0x9099a6);
+
+  if (buildingMat) {
+    buildingMat.emissiveIntensity = dark ? 0.75 : 0.0;
+  }
+  if (shopGlowMat) {
+    shopGlowMat.opacity = dark ? 0.72 : 0.0;
+  }
+  if (treeCanopyMat) {
+    treeCanopyMat.emissive.setHex(dark ? 0x07130a : 0x000000);
+    treeCanopyMat.emissiveIntensity = dark ? 0.25 : 0.0;
+  }
 
   drlMaterials.forEach((mat) => {
     if (mat.emissive) {
@@ -1177,7 +1591,7 @@ function initCarScene() {
     39,
     Math.max(1, carWrap.clientWidth) / Math.max(1, carWrap.clientHeight),
     0.1,
-    120
+    140
   );
   camera.position.set(...VIEW_PRESETS.park.pos);
 
@@ -1848,7 +2262,6 @@ function setupArticulatedParts(stage, modelRoot) {
     return c.size.y >= 0.2 && c.size.z >= 0.2;
   };
 
-  // Tier 1: Genişletilmiş isim/materyal eşleşmesi (konuma göre doğru köşeye atanır)
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i];
     if (!c.hasWheelName && !c.hasWheelMat) continue;
@@ -1862,7 +2275,6 @@ function setupArticulatedParts(stage, modelRoot) {
     usedWheelMeshes.add(c.mesh);
   }
 
-  // Tier 2: İsimsiz ayrı tekerlek mesh'leri için geometrik tespit
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i];
     if (usedWheelMeshes.has(c.mesh)) continue;
@@ -1879,7 +2291,6 @@ function setupArticulatedParts(stage, modelRoot) {
     usedWheelMeshes.add(c.mesh);
   }
 
-  // Tier 3: Birleşik (4 tekerlek tek mesh) lastik/jant ayırma
   const mergedCandidates = candidates
     .filter((c) => {
       if (usedWheelMeshes.has(c.mesh)) return false;
@@ -1897,7 +2308,6 @@ function setupArticulatedParts(stage, modelRoot) {
     }
   }
 
-  // Eş merkezli iç tekerlek parçalarını (göbek kapağı, VW logosu, bijon) dahil et
   const wcTmp = new THREE.Vector3();
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i];
@@ -1971,11 +2381,135 @@ function setupArticulatedParts(stage, modelRoot) {
   console.log('[PoloKokpit] Tekerlek pivot sayısı:', wheelPivots.length);
 }
 
+function updateDynamicRoadWorld(speedMps, dt) {
+  const dz = speedMps * dt;
+  const dashSpan = DASH_COUNT * DASH_SPACING;
+  const lampSpan = LAMP_COUNT * LAMP_SPACING;
+  const treeSpan = TREE_SLOTS_PER_SIDE * TREE_SPACING;
+
+  if (roadTex) {
+    roadTex.offset.y = (roadTex.offset.y - dz / ROAD_TILE_M) % 1;
+  }
+
+  for (let i = 0; i < laneDashes.length; i++) {
+    const dash = laneDashes[i];
+    dash.position.z -= dz;
+    if (dash.position.z < DASH_MIN_Z) {
+      dash.position.z += dashSpan;
+    }
+  }
+
+  for (let i = 0; i < lampPairs.length; i++) {
+    const pair = lampPairs[i];
+    pair.position.z -= dz;
+    if (pair.position.z < LAMP_MIN_Z) {
+      pair.position.z += lampSpan;
+    }
+  }
+
+  if (treeTrunkInst && treeCanopyInsts.length) {
+    const dummy = new THREE.Object3D();
+    const col = new THREE.Color();
+    let dirty = false;
+
+    for (let i = 0; i < treeItems.length; i++) {
+      const item = treeItems[i];
+      item.z -= dz;
+      if (item.z < TREE_MIN_Z) {
+        item.z += treeSpan;
+        const s = spawnCounter++ * 5.9;
+        item.type = Math.floor(randRange(s, 1.4, 0, 4));
+        item.scale = randRange(s, 2.8, 0.82, 1.38);
+        dirty = true;
+      }
+
+      dummy.position.set(item.x, 0.9 * item.scale, item.z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(item.scale, item.scale, item.scale);
+      dummy.updateMatrix();
+      treeTrunkInst.setMatrixAt(item.idx, dummy.matrix);
+
+      for (let t = 0; t < treeCanopyInsts.length; t++) {
+        if (t === item.type) {
+          const yOff = t === 0 ? 3.2 : t === 1 ? 2.6 : t === 2 ? 2.9 : 2.0;
+          dummy.position.set(item.x, yOff * item.scale, item.z);
+          dummy.scale.set(item.scale, item.scale * (t === 3 ? 0.72 : 1.0), item.scale);
+        } else {
+          dummy.position.set(0, -50, 0);
+          dummy.scale.set(0.001, 0.001, 0.001);
+        }
+        dummy.updateMatrix();
+        treeCanopyInsts[t].setMatrixAt(item.idx, dummy.matrix);
+      }
+
+      if (dirty) {
+        col.setHex(
+          item.type === 0 ? 0x1d3b27 : item.type === 1 ? 0x2d5a36 : item.type === 2 ? 0x1b4332 : 0x3b6e3c
+        );
+        treeCanopyInsts[item.type].setColorAt(item.idx, col);
+      }
+    }
+
+    treeTrunkInst.instanceMatrix.needsUpdate = true;
+    treeCanopyInsts.forEach((inst) => {
+      inst.instanceMatrix.needsUpdate = true;
+      if (dirty && inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    });
+  }
+
+  if (buildingInst && buildingItems.length) {
+    const dummy = new THREE.Object3D();
+    const col = new THREE.Color();
+    let bldDirty = false;
+
+    for (let i = 0; i < buildingItems.length; i++) {
+      const item = buildingItems[i];
+      item.z -= dz;
+      if (item.z < BLD_MIN_Z) {
+        randomizeBuildingItem(item, item.z + BLD_SPAN_Z);
+        bldDirty = true;
+      }
+      applyBuildingMatrices(item, dummy, col);
+    }
+
+    buildingInst.instanceMatrix.needsUpdate = true;
+    if (bldDirty && buildingInst.instanceColor) buildingInst.instanceColor.needsUpdate = true;
+    if (shopGlowInst) shopGlowInst.instanceMatrix.needsUpdate = true;
+  }
+
+  if (trafficCars.length) {
+    const laneFrontZ = [-10, -10];
+    for (let i = 0; i < trafficCars.length; i++) {
+      const c = trafficCars[i];
+      if (c.z > laneFrontZ[c.laneIndex]) laneFrontZ[c.laneIndex] = c.z;
+    }
+
+    for (let i = 0; i < trafficCars.length; i++) {
+      const car = trafficCars[i];
+      // Bağıl hız: kendi hızın (speedMps) - trafik aracının hızı (car.speedMps)
+      const relDz = (speedMps - car.speedMps) * dt;
+      car.z -= relDz;
+      car.wheelRot += Math.max(0.2, car.speedMps) * dt * 2.8;
+
+      if (car.z < TRAFFIC_MIN_Z) {
+        const nextZ = Math.max(TRAFFIC_MAX_Z - 26, laneFrontZ[car.laneIndex] + TRAFFIC_GAP_Z);
+        randomizeTrafficCar(car, car.laneIndex, nextZ);
+        laneFrontZ[car.laneIndex] = nextZ;
+      }
+    }
+
+    updateTrafficInstancedMatrices();
+  }
+
+  for (let i = 0; i < wheelPivots.length; i++) {
+    const wp = wheelPivots[i];
+    wp.pivot.rotation.x += dz / wp.radius;
+  }
+}
+
 function startCarLoop() {
   if (rafId !== null || !renderer) return;
   lastTime = performance.now();
-  const dashSpan = DASH_COUNT * DASH_SPACING;
-  const lampSpan = LAMP_COUNT * LAMP_SPACING;
 
   const loop = (now) => {
     rafId = requestAnimationFrame(loop);
@@ -2010,32 +2544,7 @@ function startCarLoop() {
             : 0;
 
       if (speedMps > 0) {
-        const dz = speedMps * dt;
-
-        if (roadTex) {
-          roadTex.offset.y = (roadTex.offset.y - dz / ROAD_TILE_M) % 1;
-        }
-
-        for (let i = 0; i < laneDashes.length; i++) {
-          const dash = laneDashes[i];
-          dash.position.z -= dz;
-          if (dash.position.z < DASH_MIN_Z) {
-            dash.position.z += dashSpan;
-          }
-        }
-
-        for (let i = 0; i < lampPairs.length; i++) {
-          const pair = lampPairs[i];
-          pair.position.z -= dz;
-          if (pair.position.z < LAMP_MIN_Z) {
-            pair.position.z += lampSpan;
-          }
-        }
-
-        for (let i = 0; i < wheelPivots.length; i++) {
-          const wp = wheelPivots[i];
-          wp.pivot.rotation.x += dz / wp.radius;
-        }
+        updateDynamicRoadWorld(speedMps, dt);
       }
     }
 
