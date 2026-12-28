@@ -116,6 +116,9 @@ const PARK_TRIGGER_KMH = 1.5;
 const PARK_HOLD_MS = 3000;
 const GPS_STALE_MS = 6000;
 
+// Şömine otomatik tam ekran bekleme süresi
+const FP_IDLE_MS = 3500;
+
 const WHEEL_CORNERS = ['FL', 'FR', 'RL', 'RR'];
 const WHEEL_EXCLUDE_RE =
   /\b(brake|caliper|kalyper|pad|fren|disc|rotor|fender|bumper|chassis|underbody|floor|hood|bonnet|roof|trunk|tailgate|door|glass|window|windshield|lamp|light|headlight|taillight|drl|mirror|exhaust|muffler|pipe|plate|grill|grille|spoiler|wing|antenna|wiper|seat|dash|steering|steer|interior|pedal|console|suspension|strut|spring|shock|wishbone|control\s+arm|liner|arch|mudflap|panel|skirt|diffuser|seal|gasket)\b/i;
@@ -210,10 +213,7 @@ function switchTab(tab) {
   dockButtons.forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tab));
   Object.entries(views).forEach(([key, el]) => el.classList.toggle('active', key === tab));
 
-  document.body.classList.remove('zen-mode');
-
   if (tab === 'car') {
-    pauseFireplace();
     onCarResize();
     startCarLoop();
   } else {
@@ -223,6 +223,8 @@ function switchTab(tab) {
   if (tab === 'fireplace') {
     playFireplaceFromGesture();
   } else {
+    clearTimeout(fpIdleTimer);
+    setFireplaceFullscreen(false);
     pauseFireplace();
   }
 
@@ -1299,6 +1301,18 @@ function getLocalHierarchyName(obj, stopAt) {
   return parts.join(' ');
 }
 
+function isInsideInteriorBranch(obj, stopAt) {
+  let curr = obj;
+  while (curr && curr !== stopAt) {
+    const own = (curr.name || '').trim();
+    if (/^interior$/i.test(own) || /^int#/i.test(own) || /^int\s+steering/i.test(own)) {
+      return true;
+    }
+    curr = curr.parent;
+  }
+  return false;
+}
+
 function getMeshMaterialNames(mesh) {
   if (!mesh.material) return '';
   if (Array.isArray(mesh.material)) return mesh.material.map((m) => m?.name || '').join(' ');
@@ -1370,18 +1384,9 @@ function loadPoloModel() {
       });
 
       model.traverse((obj) => {
-        const ownName = (obj.name || '').trim();
-        if (
-          /^interior$/i.test(ownName) ||
-          /^int#/i.test(ownName) ||
-          /^int\s+steering/i.test(ownName)
-        ) {
-          obj.visible = false;
-          return;
-        }
-
         if (!obj.isMesh || !obj.material) return;
 
+        const ownName = (obj.name || '').trim();
         const fullName = getFullName(obj).toLowerCase();
         const meshName = ownName.toLowerCase();
         const isLampLens = /headlight|taillight|lamp|fog|lens|drl/.test(fullName);
@@ -1776,7 +1781,7 @@ function setupArticulatedParts(stage, modelRoot) {
     }
   }
 
-  // 2) Tekerlek tespiti (Tier 1: isim, Tier 2: geometri, İç parça: eş merkezli, Tier 3: birleşik mesh bölme)
+  // 2) Tekerlek tespiti (iç mekan düğümleri koruma altında hariç tutulur)
   stage.updateMatrixWorld(true);
   const wheelEntries = { FL: [], FR: [], RL: [], RR: [] };
   const wheelBoxes = {
@@ -1791,6 +1796,7 @@ function setupArticulatedParts(stage, modelRoot) {
   stage.traverse((obj) => {
     if (!obj.isMesh || !obj.geometry || !obj.geometry.attributes?.position) return;
     if (!isObjectChainVisible(obj) || claimedNonWheel.has(obj)) return;
+    if (isInsideInteriorBranch(obj, modelRoot)) return;
     if (
       meshUsesAnyMaterial(obj, carPaintMaterials) ||
       meshUsesAnyMaterial(obj, drlMaterials) ||
@@ -1913,7 +1919,6 @@ function setupArticulatedParts(stage, modelRoot) {
     const entries = wheelEntries[key];
     if (!entries.length) return;
 
-    // Pivot merkezini en büyük (dış lastik/jant) parçaya göre belirle ki yalpalama olmasın
     let refBox = null;
     let bestArea = -1;
     const sTmp = new THREE.Vector3();
@@ -2124,10 +2129,37 @@ function hideFpError() {
   fpErrorEl.classList.add('hidden');
 }
 
+function setFireplaceFullscreen(enable) {
+  if (enable) {
+    if (activeTab !== 'fireplace') return;
+    fpOverlay.classList.add('is-idle');
+    document.body.classList.add('zen-mode');
+    btnFpZen.classList.add('active');
+  } else {
+    fpOverlay.classList.remove('is-idle');
+    document.body.classList.remove('zen-mode');
+    btnFpZen.classList.remove('active');
+  }
+}
+
+function resetFpIdle() {
+  setFireplaceFullscreen(false);
+  clearTimeout(fpIdleTimer);
+  if (activeTab !== 'fireplace') return;
+  fpIdleTimer = setTimeout(() => {
+    if (activeTab === 'fireplace' && !fpVideo.paused) {
+      setFireplaceFullscreen(true);
+    }
+  }, FP_IDLE_MS);
+}
+
 fpVideo.addEventListener('playing', () => {
   hideFpError();
   btnFpPlay.textContent = 'Duraklat';
   btnFpPlay.classList.add('active');
+  if (activeTab === 'fireplace' && !document.body.classList.contains('zen-mode')) {
+    resetFpIdle();
+  }
 });
 
 fpVideo.addEventListener('error', () => {
@@ -2141,16 +2173,6 @@ fpVideo.addEventListener('error', () => {
   };
   showFpError(`Şömine açılamadı (Kod ${code}): ${labels[code] || 'Bilinmeyen hata'}`);
 });
-
-function resetFpIdle() {
-  fpOverlay.classList.remove('is-idle');
-  clearTimeout(fpIdleTimer);
-  fpIdleTimer = setTimeout(() => {
-    if (activeTab === 'fireplace' && !fpVideo.paused) {
-      fpOverlay.classList.add('is-idle');
-    }
-  }, 4000);
-}
 
 function playFireplaceFromGesture() {
   resetFpIdle();
@@ -2217,6 +2239,20 @@ btnFpMute.addEventListener('click', (e) => {
   resetFpIdle();
 });
 
+fpVolume.addEventListener('pointerdown', (e) => {
+  e.stopPropagation();
+  resetFpIdle();
+});
+
+fpVolume.addEventListener(
+  'touchstart',
+  (e) => {
+    e.stopPropagation();
+    resetFpIdle();
+  },
+  { passive: true }
+);
+
 fpVolume.addEventListener('input', () => {
   const val = parseFloat(fpVolume.value);
   fpSavedVol = val;
@@ -2231,17 +2267,16 @@ fpVolume.addEventListener('input', () => {
 
 btnFpZen.addEventListener('click', (e) => {
   e.stopPropagation();
-  const zen = document.body.classList.toggle('zen-mode');
-  btnFpZen.classList.toggle('active', zen);
-  if (zen) fpOverlay.classList.add('is-idle');
-  else resetFpIdle();
+  clearTimeout(fpIdleTimer);
+  const enteringZen = !document.body.classList.contains('zen-mode');
+  if (enteringZen) {
+    setFireplaceFullscreen(true);
+  } else {
+    resetFpIdle();
+  }
 });
 
 views.fireplace.addEventListener('click', () => {
-  if (document.body.classList.contains('zen-mode')) {
-    document.body.classList.remove('zen-mode');
-    btnFpZen.classList.remove('active');
-  }
   resetFpIdle();
 });
 
