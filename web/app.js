@@ -54,7 +54,16 @@ const WEATHER_OPTIONS = [
 const COAST_OPTIONS = [
   { id: 'auto', label: 'Oto' },
   { id: 'city', label: 'Şehir' },
-  { id: 'coast', label: 'Sahil' }
+  { id: 'Boğaz', label: 'Boğaz' },
+  { id: 'Marmara', label: 'Marmara' },
+  { id: 'Haliç', label: 'Haliç' },
+  { id: 'Karadeniz', label: 'Karadeniz' }
+];
+
+const COAST_SIDE_OPTIONS = [
+  { id: 'auto', label: 'Oto (GPS)' },
+  { id: 'right', label: 'Sağ' },
+  { id: 'left', label: 'Sol' }
 ];
 
 const ROAD_LENGTH = 150;
@@ -135,9 +144,12 @@ let themeMode = 'auto';
 let carDarkMode = null;
 const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
-let coastOverride = 'auto';
+let coastOverride = 'auto';      // 'auto' | 'city' | 'Boğaz' | 'Marmara' | 'Haliç' | 'Karadeniz'
+let coastSideOverride = 'auto';  // 'auto' | 'right' | 'left'
 let coastActive = false;
 let coastSpot = '';
+let coastRegion = 'Boğaz';
+let coastSide = -1;              // -1 = sağ (-X), 1 = sol (+X)
 let coastDistM = -1;
 
 let weatherOverride = 'auto';
@@ -200,6 +212,10 @@ function randRange(seedA, seedB, min, max) {
   return min + hashNoise(seedA, seedB) * (max - min);
 }
 
+function safeMod1(v) {
+  return ((v % 1) + 1) % 1;
+}
+
 function normalizeName(str) {
   return (str || '')
     .replace(/([a-z])([A-Z])/g, '$1 $2')
@@ -218,10 +234,24 @@ function mapWmoToCondition(code) {
   return 'clear';
 }
 
+function getEffectiveCoastRegion() {
+  if (coastOverride === 'city') return null;
+  if (coastOverride !== 'auto') return coastOverride;
+  return coastActive ? (coastRegion || 'Boğaz') : null;
+}
+
 function isCoastEffective() {
-  if (coastOverride === 'coast') return true;
-  if (coastOverride === 'city') return false;
-  return coastActive;
+  return getEffectiveCoastRegion() !== null;
+}
+
+function getEffectiveCoastSide() {
+  if (coastSideOverride === 'right') return -1;
+  if (coastSideOverride === 'left') return 1;
+  return coastSide === 1 ? 1 : -1;
+}
+
+function regionHasOppositeShore(region) {
+  return region === 'Boğaz' || region === 'Haliç';
 }
 
 function getEffectiveWeather() {
@@ -336,6 +366,7 @@ const svgCarBody = document.getElementById('svg-car-body');
 
 let envBadgeEl = null;
 let coastGroupButtons = [];
+let coastSideButtons = [];
 let weatherGroupButtons = [];
 
 let renderer, scene, camera, controls;
@@ -354,6 +385,7 @@ let headlightBeam = null;
 
 let parkGroup, parkFloorMat, parkRingMat;
 let roadGroup, shoulderMat, roadMat, roadTex = null, laneDashMat, outerLineMat;
+let leftShoulderMesh = null;
 let rightShoulderMesh = null;
 const laneDashes = [];
 
@@ -384,6 +416,10 @@ let shopGlowMat = null;
 let spawnCounter = 1;
 
 let coastGroup = null;
+let promMesh = null;
+let seawallMesh = null;
+let railBarMesh = null;
+let seaMesh = null;
 let seaTex = null;
 let seaMat = null;
 let promenadeMat = null;
@@ -391,6 +427,7 @@ let seawallMat = null;
 let railMat = null;
 let coastRailInst = null;
 const coastRailZs = [];
+let farShoreGroup = null;
 let farHillInst = null;
 let farHillMat = null;
 const farHills = [];
@@ -434,14 +471,17 @@ const tmpColor = new THREE.Color();
 
 function updateEnvBadge() {
   if (!envBadgeEl) return;
-  const coastOn = isCoastEffective();
+  const effRegion = getEffectiveCoastRegion();
+  const coastOn = effRegion !== null;
+  const effSide = getEffectiveCoastSide();
   const weather = getEffectiveWeather();
   const hasWx = Boolean(wxData) || weatherOverride !== 'auto';
   const parts = [];
 
   if (coastOn) {
-    const labelSpot = coastOverride === 'coast' && !coastActive ? 'Bebek–Sarıyer' : (coastSpot || 'Bebek–Sarıyer');
-    parts.push(`Boğaz • ${labelSpot}`);
+    const showSpot = coastOverride === 'auto' && coastActive && coastSpot;
+    const baseText = showSpot ? `${effRegion} • ${coastSpot}` : effRegion;
+    parts.push(effSide === 1 ? `← ${baseText}` : `${baseText} →`);
   }
   if (hasWx) {
     const condLabel = WEATHER_LABELS[weather] || 'Açık';
@@ -487,7 +527,7 @@ function buildEnvUI() {
         user-select: none;
         white-space: nowrap;
         width: fit-content;
-        max-width: 60vw;
+        max-width: 66vw;
         overflow: hidden;
         text-overflow: ellipsis;
       }
@@ -569,6 +609,7 @@ function buildEnvUI() {
     const host = colorGrid.parentElement;
     host.style.maxHeight = '84vh';
     host.style.overflowY = 'auto';
+    host.style.webkitOverflowScrolling = 'touch';
 
     const sec = document.createElement('div');
     sec.id = 'env-config-section';
@@ -576,7 +617,7 @@ function buildEnvUI() {
 
     const coastTitle = document.createElement('div');
     coastTitle.className = 'env-config-title';
-    coastTitle.textContent = 'Çevre (Bebek–Sarıyer Sahil)';
+    coastTitle.textContent = 'Çevre (İstanbul Sahil)';
     sec.appendChild(coastTitle);
 
     const coastRow = document.createElement('div');
@@ -592,6 +633,25 @@ function buildEnvUI() {
       return btn;
     });
     sec.appendChild(coastRow);
+
+    const sideTitle = document.createElement('div');
+    sideTitle.className = 'env-config-title';
+    sideTitle.textContent = 'Deniz Tarafı';
+    sec.appendChild(sideTitle);
+
+    const sideRow = document.createElement('div');
+    sideRow.className = 'env-pill-row';
+    coastSideButtons = COAST_SIDE_OPTIONS.map((opt) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'env-pill-btn' + (coastSideOverride === opt.id ? ' active' : '');
+      btn.textContent = opt.label;
+      btn.dataset.envSide = opt.id;
+      btn.addEventListener('click', () => setCoastSideOverride(opt.id));
+      sideRow.appendChild(btn);
+      return btn;
+    });
+    sec.appendChild(sideRow);
 
     const wxTitle = document.createElement('div');
     wxTitle.className = 'env-config-title';
@@ -623,6 +683,13 @@ function setCoastOverride(mode) {
   coastGroupButtons.forEach((b) => b.classList.toggle('active', b.dataset.envCoast === mode));
   refreshRoadSceneryLayout();
   applyTheme();
+  updateEnvBadge();
+}
+
+function setCoastSideOverride(mode) {
+  coastSideOverride = mode;
+  coastSideButtons.forEach((b) => b.classList.toggle('active', b.dataset.envSide === mode));
+  refreshRoadSceneryLayout();
   updateEnvBadge();
 }
 
@@ -740,10 +807,10 @@ function createWaterTexture() {
   const ctx = c.getContext('2d');
   ctx.fillStyle = '#d4e6f5';
   ctx.fillRect(0, 0, w, h);
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 64; i++) {
     const x = hashNoise(i, 1.3) * w;
     const y = hashNoise(i, 7.9) * h;
-    const len = 14 + hashNoise(i, 3.1) * 30;
+    const len = 12 + hashNoise(i, 3.1) * 28;
     const alpha = 0.14 + hashNoise(i, 5.2) * 0.22;
     ctx.fillStyle = i % 2 === 0 ? `rgba(255,255,255,${alpha})` : `rgba(120,165,205,${alpha})`;
     ctx.fillRect(x, y, len, 2.2);
@@ -752,7 +819,7 @@ function createWaterTexture() {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(6, 20);
+  tex.repeat.set(14, 24);
   return tex;
 }
 
@@ -908,8 +975,8 @@ function buildStreetLamps() {
   }
 }
 
-function applyTreeMatrices(item, coastOn) {
-  const hideOnSea = coastOn && item.side === -1;
+function applyTreeMatrices(item, coastOn, effSide) {
+  const hideOnSea = coastOn && item.side === effSide;
   if (hideOnSea) {
     tmpDummy.position.set(0, -60, 0);
     tmpDummy.rotation.set(0, 0, 0);
@@ -979,7 +1046,7 @@ function buildRoadTrees() {
 
       const item = { idx, side, x, z, type, scale };
       treeItems.push(item);
-      applyTreeMatrices(item, false);
+      applyTreeMatrices(item, false, -1);
       idx++;
     }
   });
@@ -1018,8 +1085,8 @@ function randomizeBuildingItem(item, zPos) {
   }
 }
 
-function applyBuildingMatrices(item, coastOn) {
-  const hideOnSea = coastOn && item.side === -1;
+function applyBuildingMatrices(item, coastOn, effSide) {
+  const hideOnSea = coastOn && item.side === effSide;
   if (hideOnSea) {
     tmpDummy.position.set(0, -60, 0);
     tmpDummy.rotation.set(0, 0, 0);
@@ -1079,7 +1146,7 @@ function buildRoadBuildings() {
     const item = { idx: i, side, x: 0, z, w: 7, h: 10, d: 7, kind: 2, colorHex: 0x475569 };
     randomizeBuildingItem(item, z);
     buildingItems.push(item);
-    applyBuildingMatrices(item, false);
+    applyBuildingMatrices(item, false, -1);
   }
 
   buildingInst.instanceMatrix.needsUpdate = true;
@@ -1087,48 +1154,90 @@ function buildRoadBuildings() {
   shopGlowInst.instanceMatrix.needsUpdate = true;
 }
 
-function buildCoastalScenery() {
-  coastGroup = new THREE.Group();
-
-  promenadeMat = new THREE.MeshStandardMaterial({ color: 0x3b4452, roughness: 0.9, metalness: 0.02, fog: true });
-  const prom = new THREE.Mesh(new THREE.PlaneGeometry(2.65, ROAD_LENGTH), promenadeMat);
-  prom.rotation.x = -Math.PI / 2;
-  prom.position.set(-7.05, 0.005, 40);
-  coastGroup.add(prom);
-
-  seawallMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.88, metalness: 0.05, fog: true });
-  const wall = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.68, ROAD_LENGTH), seawallMat);
-  wall.position.set(-8.28, 0.32, 40);
-  coastGroup.add(wall);
-
-  railMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.42, metalness: 0.68, fog: true });
-  const railBar = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, ROAD_LENGTH), railMat);
-  railBar.position.set(-8.28, 0.98, 40);
-  coastGroup.add(railBar);
-
-  coastRailInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.09, 0.36, 0.09), railMat, COAST_RAIL_COUNT);
-  coastRailInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  coastRailInst.frustumCulled = false;
-  for (let i = 0; i < COAST_RAIL_COUNT; i++) {
-    const z = COAST_RAIL_MIN_Z + i * COAST_RAIL_SPACING;
-    coastRailZs.push(z);
-    tmpDummy.position.set(-8.28, 0.8, z);
+function updateCoastRailMatrices(effSide) {
+  if (!coastRailInst) return;
+  const sideSign = effSide === 1 ? 1 : -1;
+  for (let i = 0; i < coastRailZs.length; i++) {
+    tmpDummy.position.set(sideSign * 8.28, 0.8, coastRailZs[i]);
     tmpDummy.rotation.set(0, 0, 0);
     tmpDummy.scale.set(1, 1, 1);
     tmpDummy.updateMatrix();
     coastRailInst.setMatrixAt(i, tmpDummy.matrix);
   }
   coastRailInst.instanceMatrix.needsUpdate = true;
+}
+
+function updateFarShoreMatrices(effSide, effRegion) {
+  const showShore = regionHasOppositeShore(effRegion);
+  if (farShoreGroup) farShoreGroup.visible = showShore;
+  if (!showShore) return;
+
+  const sideSign = effSide === 1 ? 1 : -1;
+  const farOffset = effRegion === 'Haliç' ? -24.0 : 0.0;
+
+  if (farHillInst) {
+    for (let i = 0; i < farHills.length; i++) {
+      const hItem = farHills[i];
+      tmpDummy.position.set(sideSign * (hItem.baseDist + farOffset), hItem.h * 0.5 - 0.3, hItem.z);
+      tmpDummy.rotation.set(0, 0, 0);
+      tmpDummy.scale.set(hItem.w, hItem.h, hItem.d);
+      tmpDummy.updateMatrix();
+      farHillInst.setMatrixAt(i, tmpDummy.matrix);
+    }
+    farHillInst.instanceMatrix.needsUpdate = true;
+  }
+
+  if (farLightInst) {
+    for (let i = 0; i < farLights.length; i++) {
+      const lItem = farLights[i];
+      tmpDummy.position.set(sideSign * (lItem.baseDist + farOffset), lItem.y, lItem.z);
+      tmpDummy.rotation.set(0, 0, 0);
+      tmpDummy.scale.set(1, 1, 1);
+      tmpDummy.updateMatrix();
+      farLightInst.setMatrixAt(i, tmpDummy.matrix);
+    }
+    farLightInst.instanceMatrix.needsUpdate = true;
+  }
+}
+
+function buildCoastalScenery() {
+  coastGroup = new THREE.Group();
+
+  promenadeMat = new THREE.MeshStandardMaterial({ color: 0x3b4452, roughness: 0.9, metalness: 0.02, side: THREE.DoubleSide, fog: true });
+  promMesh = new THREE.Mesh(new THREE.PlaneGeometry(2.65, ROAD_LENGTH), promenadeMat);
+  promMesh.rotation.x = -Math.PI / 2;
+  promMesh.position.set(-7.05, 0.005, 40);
+  coastGroup.add(promMesh);
+
+  seawallMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.88, metalness: 0.05, fog: true });
+  seawallMesh = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.68, ROAD_LENGTH), seawallMat);
+  seawallMesh.position.set(-8.28, 0.32, 40);
+  coastGroup.add(seawallMesh);
+
+  railMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.42, metalness: 0.68, fog: true });
+  railBarMesh = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, ROAD_LENGTH), railMat);
+  railBarMesh.position.set(-8.28, 0.98, 40);
+  coastGroup.add(railBarMesh);
+
+  coastRailInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.09, 0.36, 0.09), railMat, COAST_RAIL_COUNT);
+  coastRailInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  coastRailInst.frustumCulled = false;
+  for (let i = 0; i < COAST_RAIL_COUNT; i++) {
+    coastRailZs.push(COAST_RAIL_MIN_Z + i * COAST_RAIL_SPACING);
+  }
+  updateCoastRailMatrices(-1);
   coastGroup.add(coastRailInst);
 
   seaTex = createWaterTexture();
   seaMat = new THREE.MeshStandardMaterial({
-    color: 0x0a2540, map: seaTex, roughness: 0.24, metalness: 0.38, envMapIntensity: 0.8, fog: true
+    color: 0x0a2540, map: seaTex, roughness: 0.24, metalness: 0.38, envMapIntensity: 0.8, side: THREE.DoubleSide, fog: true
   });
-  const seaMesh = new THREE.Mesh(new THREE.PlaneGeometry(54, ROAD_LENGTH + 20), seaMat);
+  seaMesh = new THREE.Mesh(new THREE.PlaneGeometry(120, ROAD_LENGTH + 40), seaMat);
   seaMesh.rotation.x = -Math.PI / 2;
-  seaMesh.position.set(-35.4, -0.18, 42);
+  seaMesh.position.set(-68.4, -0.18, 42);
   coastGroup.add(seaMesh);
+
+  farShoreGroup = new THREE.Group();
 
   farHillMat = new THREE.MeshStandardMaterial({ color: 0x162230, roughness: 0.96, metalness: 0.0, fog: true });
   farHillInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), farHillMat, FAR_HILL_COUNT);
@@ -1138,18 +1247,11 @@ function buildCoastalScenery() {
     const z = FAR_HILL_MIN_Z + i * FAR_HILL_SPACING;
     const h = randRange(i * 4.3, 1.2, 4.2, 11.5);
     const d = randRange(i * 4.3, 2.2, 9.5, 16.0);
-    const w = randRange(i * 4.3, 3.2, 8.0, 14.0);
-    const x = -56.0 - randRange(i * 4.3, 4.2, 0.0, 4.5);
-    const item = { x, z, w, h, d };
-    farHills.push(item);
-    tmpDummy.position.set(x, h * 0.5 - 0.3, z);
-    tmpDummy.rotation.set(0, 0, 0);
-    tmpDummy.scale.set(w, h, d);
-    tmpDummy.updateMatrix();
-    farHillInst.setMatrixAt(i, tmpDummy.matrix);
+    const w = randRange(i * 4.3, 3.2, 7.5, 12.0);
+    const baseDist = 58.0 + randRange(i * 4.3, 4.2, 0.0, 5.0);
+    farHills.push({ baseDist, z, w, h, d });
   }
-  farHillInst.instanceMatrix.needsUpdate = true;
-  coastGroup.add(farHillInst);
+  farShoreGroup.add(farHillInst);
 
   farLightMat = new THREE.MeshBasicMaterial({ color: 0xffd580, toneMapped: false, fog: true });
   farLightInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.45, 0.32, 0.45), farLightMat, FAR_LIGHT_COUNT);
@@ -1158,17 +1260,13 @@ function buildCoastalScenery() {
   for (let i = 0; i < FAR_LIGHT_COUNT; i++) {
     const z = FAR_LIGHT_MIN_Z + i * FAR_LIGHT_SPACING;
     const y = randRange(i * 6.7, 1.1, 0.4, 3.6);
-    const x = -50.2 - randRange(i * 6.7, 2.1, 0.0, 3.8);
-    const item = { x, y, z };
-    farLights.push(item);
-    tmpDummy.position.set(x, y, z);
-    tmpDummy.rotation.set(0, 0, 0);
-    tmpDummy.scale.set(1, 1, 1);
-    tmpDummy.updateMatrix();
-    farLightInst.setMatrixAt(i, tmpDummy.matrix);
+    const baseDist = 49.0 + randRange(i * 6.7, 2.1, 0.0, 2.5);
+    farLights.push({ baseDist, y, z });
   }
-  farLightInst.instanceMatrix.needsUpdate = true;
-  coastGroup.add(farLightInst);
+  farShoreGroup.add(farLightInst);
+
+  updateFarShoreMatrices(-1, 'Boğaz');
+  coastGroup.add(farShoreGroup);
 
   coastGroup.visible = false;
   roadGroup.add(coastGroup);
@@ -1221,18 +1319,34 @@ function buildWeatherEffects() {
 }
 
 function refreshRoadSceneryLayout() {
-  const coastOn = isCoastEffective();
-  if (coastGroup) coastGroup.visible = coastOn;
-  if (rightShoulderMesh) rightShoulderMesh.visible = !coastOn;
+  const effRegion = getEffectiveCoastRegion();
+  const coastOn = effRegion !== null;
+  const effSide = getEffectiveCoastSide();
+  const sideSign = effSide === 1 ? 1 : -1;
+
+  if (coastGroup) {
+    coastGroup.visible = coastOn;
+    if (coastOn) {
+      if (promMesh) promMesh.position.x = sideSign * 7.05;
+      if (seawallMesh) seawallMesh.position.x = sideSign * 8.28;
+      if (railBarMesh) railBarMesh.position.x = sideSign * 8.28;
+      if (seaMesh) seaMesh.position.x = sideSign * 68.4;
+      updateCoastRailMatrices(effSide);
+      updateFarShoreMatrices(effSide, effRegion);
+    }
+  }
+
+  if (rightShoulderMesh) rightShoulderMesh.visible = !(coastOn && effSide === -1);
+  if (leftShoulderMesh) leftShoulderMesh.visible = !(coastOn && effSide === 1);
 
   if (treeTrunkInst && treeCanopyInsts.length) {
-    for (let i = 0; i < treeItems.length; i++) applyTreeMatrices(treeItems[i], coastOn);
+    for (let i = 0; i < treeItems.length; i++) applyTreeMatrices(treeItems[i], coastOn, effSide);
     treeTrunkInst.instanceMatrix.needsUpdate = true;
     treeCanopyInsts.forEach((inst) => { inst.instanceMatrix.needsUpdate = true; });
   }
 
   if (buildingInst && buildingItems.length) {
-    for (let i = 0; i < buildingItems.length; i++) applyBuildingMatrices(buildingItems[i], coastOn);
+    for (let i = 0; i < buildingItems.length; i++) applyBuildingMatrices(buildingItems[i], coastOn, effSide);
     buildingInst.instanceMatrix.needsUpdate = true;
     if (buildingInst.instanceColor) buildingInst.instanceColor.needsUpdate = true;
     if (shopGlowInst) shopGlowInst.instanceMatrix.needsUpdate = true;
@@ -1473,10 +1587,10 @@ function buildEnvironments() {
 
   roadGroup = new THREE.Group();
   shoulderMat = new THREE.MeshBasicMaterial({ color: 0x090d12, toneMapped: false });
-  const leftShoulder = new THREE.Mesh(new THREE.PlaneGeometry(54, ROAD_LENGTH), shoulderMat);
-  leftShoulder.rotation.x = -Math.PI / 2;
-  leftShoulder.position.set(32.8, -0.02, 40);
-  roadGroup.add(leftShoulder);
+  leftShoulderMesh = new THREE.Mesh(new THREE.PlaneGeometry(54, ROAD_LENGTH), shoulderMat);
+  leftShoulderMesh.rotation.x = -Math.PI / 2;
+  leftShoulderMesh.position.set(32.8, -0.02, 40);
+  roadGroup.add(leftShoulderMesh);
 
   rightShoulderMesh = new THREE.Mesh(new THREE.PlaneGeometry(54, ROAD_LENGTH), shoulderMat);
   rightShoulderMesh.rotation.x = -Math.PI / 2;
@@ -1594,7 +1708,8 @@ function updateNightLightingVisibility() {
 function applyTheme() {
   const dark = isDarkEffective();
   const weather = getEffectiveWeather();
-  const coastOn = isCoastEffective();
+  const effRegion = getEffectiveCoastRegion();
+  const coastOn = effRegion !== null;
 
   document.documentElement.classList.toggle('theme-light', !dark);
 
@@ -1669,8 +1784,12 @@ function applyTheme() {
 
   baseBgColor.setHex(bgHex);
   if (coastOn && (weather === 'clear' || weather === 'cloudy')) {
-    tmpColor.setHex(dark ? 0x071526 : 0xbad2eb);
-    baseBgColor.lerp(tmpColor, 0.38);
+    let tintHex = dark ? 0x071526 : 0xbad2eb;
+    if (effRegion === 'Karadeniz') tintHex = dark ? 0x06161d : 0xaec8d6;
+    else if (effRegion === 'Marmara') tintHex = dark ? 0x07172b : 0xb5d0ed;
+    else if (effRegion === 'Haliç') tintHex = dark ? 0x0c1722 : 0xc2d1e0;
+    tmpColor.setHex(tintHex);
+    baseBgColor.lerp(tmpColor, 0.4);
   }
 
   scene.background = baseBgColor.clone();
@@ -1705,7 +1824,11 @@ function applyTheme() {
   if (lampHeadMat) lampHeadMat.color.setHex(dark ? 0x2a3444 : 0x626b78);
 
   if (seaMat) {
-    let seaHex = dark ? 0x07182b : 0x1f6291;
+    let seaHex = dark ? 0x07182b : 0x1a6894;
+    if (effRegion === 'Karadeniz') seaHex = dark ? 0x05151e : 0x164f68;
+    else if (effRegion === 'Marmara') seaHex = dark ? 0x06192f : 0x1b5f94;
+    else if (effRegion === 'Haliç') seaHex = dark ? 0x0a1c28 : 0x2c5d78;
+
     if (weather === 'rain' || weather === 'storm') seaHex = dark ? 0x071320 : 0x274c66;
     else if (weather === 'fog' || weather === 'snow') seaHex = dark ? 0x152536 : 0x5c7c96;
     seaMat.color.setHex(seaHex);
@@ -1772,16 +1895,28 @@ window.__setTheme = (mode) => {
   }
 };
 
-window.__onCoastUpdate = (active, spot, distM) => {
+window.__onCoastUpdate = (active, spot, distM, side, region) => {
   const nextActive = Boolean(active);
   const nextSpot = typeof spot === 'string' ? spot : '';
-  const changed = nextActive !== coastActive || nextSpot !== coastSpot;
+  const nextDist = Number.isFinite(distM) ? distM : -1;
+  const nextSide = side === 1 ? 1 : (side === -1 ? -1 : coastSide);
+  const nextRegion = (typeof region === 'string' && region) ? region : coastRegion;
+
+  const stateChanged = nextActive !== coastActive || nextRegion !== coastRegion;
+  const sideChanged = nextSide !== coastSide;
+
   coastActive = nextActive;
   coastSpot = nextSpot;
-  coastDistM = Number.isFinite(distM) ? distM : -1;
-  if (changed && coastOverride === 'auto' && scene) {
-    refreshRoadSceneryLayout();
-    applyTheme();
+  coastDistM = nextDist;
+  coastSide = nextSide;
+  coastRegion = nextRegion;
+
+  if (scene) {
+    if (stateChanged && coastOverride === 'auto') {
+      applyTheme();
+    } else if (sideChanged && coastSideOverride === 'auto' && isCoastEffective()) {
+      refreshRoadSceneryLayout();
+    }
   }
   updateEnvBadge();
 };
@@ -2254,12 +2389,14 @@ function setupArticulatedParts(stage, modelRoot) {
 
 function updateDynamicRoadWorld(speedMps, dt) {
   const dz = speedMps * dt;
-  const coastOn = isCoastEffective();
+  const effRegion = getEffectiveCoastRegion();
+  const coastOn = effRegion !== null;
+  const effSide = getEffectiveCoastSide();
   const dashSpan = DASH_COUNT * DASH_SPACING;
   const lampSpan = LAMP_COUNT * LAMP_SPACING;
   const treeSpan = TREE_SLOTS_PER_SIDE * TREE_SPACING;
 
-  if (roadTex) roadTex.offset.y = (roadTex.offset.y - dz / ROAD_TILE_M) % 1;
+  if (roadTex) roadTex.offset.y = safeMod1(roadTex.offset.y - dz / ROAD_TILE_M);
 
   for (let i = 0; i < laneDashes.length; i++) {
     const dash = laneDashes[i];
@@ -2273,47 +2410,27 @@ function updateDynamicRoadWorld(speedMps, dt) {
     if (pair.position.z < LAMP_MIN_Z) pair.position.z += lampSpan;
   }
 
-  if (coastOn && coastRailInst) {
+  if (coastOn) {
     const railSpan = COAST_RAIL_COUNT * COAST_RAIL_SPACING;
     for (let i = 0; i < coastRailZs.length; i++) {
       coastRailZs[i] -= dz;
       if (coastRailZs[i] < COAST_RAIL_MIN_Z) coastRailZs[i] += railSpan;
-      tmpDummy.position.set(-8.28, 0.8, coastRailZs[i]);
-      tmpDummy.rotation.set(0, 0, 0);
-      tmpDummy.scale.set(1, 1, 1);
-      tmpDummy.updateMatrix();
-      coastRailInst.setMatrixAt(i, tmpDummy.matrix);
     }
-    coastRailInst.instanceMatrix.needsUpdate = true;
+    updateCoastRailMatrices(effSide);
 
-    const farDz = dz * 0.14;
-    if (farHillInst) {
+    if (regionHasOppositeShore(effRegion)) {
+      const farDz = dz * (effRegion === 'Haliç' ? 0.22 : 0.14);
       const hillSpan = FAR_HILL_COUNT * FAR_HILL_SPACING;
       for (let i = 0; i < farHills.length; i++) {
-        const hItem = farHills[i];
-        hItem.z -= farDz;
-        if (hItem.z < FAR_HILL_MIN_Z) hItem.z += hillSpan;
-        tmpDummy.position.set(hItem.x, hItem.h * 0.5 - 0.3, hItem.z);
-        tmpDummy.rotation.set(0, 0, 0);
-        tmpDummy.scale.set(hItem.w, hItem.h, hItem.d);
-        tmpDummy.updateMatrix();
-        farHillInst.setMatrixAt(i, tmpDummy.matrix);
+        farHills[i].z -= farDz;
+        if (farHills[i].z < FAR_HILL_MIN_Z) farHills[i].z += hillSpan;
       }
-      farHillInst.instanceMatrix.needsUpdate = true;
-    }
-    if (farLightInst) {
       const lightSpan = FAR_LIGHT_COUNT * FAR_LIGHT_SPACING;
       for (let i = 0; i < farLights.length; i++) {
-        const lItem = farLights[i];
-        lItem.z -= farDz;
-        if (lItem.z < FAR_LIGHT_MIN_Z) lItem.z += lightSpan;
-        tmpDummy.position.set(lItem.x, lItem.y, lItem.z);
-        tmpDummy.rotation.set(0, 0, 0);
-        tmpDummy.scale.set(1, 1, 1);
-        tmpDummy.updateMatrix();
-        farLightInst.setMatrixAt(i, tmpDummy.matrix);
+        farLights[i].z -= farDz;
+        if (farLights[i].z < FAR_LIGHT_MIN_Z) farLights[i].z += lightSpan;
       }
-      farLightInst.instanceMatrix.needsUpdate = true;
+      updateFarShoreMatrices(effSide, effRegion);
     }
   }
 
@@ -2327,7 +2444,7 @@ function updateDynamicRoadWorld(speedMps, dt) {
         item.type = Math.floor(randRange(s, 1.4, 0, 4));
         item.scale = randRange(s, 2.8, 0.82, 1.38);
       }
-      applyTreeMatrices(item, coastOn);
+      applyTreeMatrices(item, coastOn, effSide);
     }
     treeTrunkInst.instanceMatrix.needsUpdate = true;
     treeCanopyInsts.forEach((inst) => { inst.instanceMatrix.needsUpdate = true; });
@@ -2342,7 +2459,7 @@ function updateDynamicRoadWorld(speedMps, dt) {
         randomizeBuildingItem(item, item.z + BLD_SPAN_Z);
         bldDirty = true;
       }
-      applyBuildingMatrices(item, coastOn);
+      applyBuildingMatrices(item, coastOn, effSide);
     }
     buildingInst.instanceMatrix.needsUpdate = true;
     if (bldDirty && buildingInst.instanceColor) buildingInst.instanceColor.needsUpdate = true;
@@ -2394,13 +2511,16 @@ function updateDynamicRoadWorld(speedMps, dt) {
 function updateAmbientWeather(dt, driveSpeedMps) {
   animClockSec += dt;
   const weather = getEffectiveWeather();
-  const coastOn = isCoastEffective();
+  const effRegion = getEffectiveCoastRegion();
+  const coastOn = effRegion !== null;
   const windKmh = wxData && Number.isFinite(wxData.windKmh) ? wxData.windKmh : (weather === 'storm' ? 32 : 8);
   const windTilt = Math.min(2.4, windKmh * 0.045);
 
   if (coastOn && seaTex) {
-    seaTex.offset.x = (seaTex.offset.x + dt * (0.04 + windKmh * 0.002)) % 1;
-    seaTex.offset.y = (seaTex.offset.y - dt * (0.06 + driveSpeedMps * 0.025)) % 1;
+    const waveDir = getEffectiveCoastSide() === 1 ? -1 : 1;
+    const regionSpeed = effRegion === 'Karadeniz' ? 0.065 : (effRegion === 'Haliç' ? 0.022 : 0.04);
+    seaTex.offset.x = safeMod1(seaTex.offset.x + waveDir * dt * (regionSpeed + windKmh * 0.002));
+    seaTex.offset.y = safeMod1(seaTex.offset.y - dt * (0.06 + driveSpeedMps * 0.025));
   }
 
   if (rainLines && rainLines.visible && rainPosAttr) {
