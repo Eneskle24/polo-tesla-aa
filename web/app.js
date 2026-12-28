@@ -168,7 +168,6 @@ function readSavedXmasMode() {
   } catch (_) {}
   return 'off';
 }
-
 let xmasMode = readSavedXmasMode();
 
 let gpsKmh = 0;
@@ -279,11 +278,9 @@ function getEffectiveWeather() {
 function isXmasActive() {
   return xmasMode !== 'off';
 }
-
 function isXmasSnowForced() {
   return xmasMode === 'snow';
 }
-
 function getXmasCountdownText() {
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -302,7 +299,7 @@ function isDarkEffective() {
 }
 
 /* =========================
-   1. SEKME YÖNETİMİ
+1. SEKME YÖNETİMİ
 ========================= */
 const dockButtons = document.querySelectorAll('.dock-btn');
 const views = {
@@ -372,7 +369,7 @@ dockButtons.forEach((btn) => {
 });
 
 /* =========================
-   2. 3D VW POLO SAHNESİ
+2. 3D VW POLO SAHNESİ
 ========================= */
 const carWrap = document.getElementById('car-canvas-wrap');
 const loaderOverlay = document.getElementById('car-loader');
@@ -483,6 +480,7 @@ let baseHemiIntensity = 0.42;
 let lightningFlash = 0;
 let nextLightningIn = 8.5;
 let animClockSec = 0;
+
 let xmasParkGroup = null;
 let xmasCarGroup = null;
 let xmasFireworks = null;
@@ -541,11 +539,10 @@ function updateEnvBadge() {
       parts.push(condLabel);
     }
   }
-
-if (isXmasActive()) {
+  if (isXmasActive()) {
     parts.push(`🎄 ${getXmasCountdownText()}`);
   }
-  
+
   if (!parts.length) {
     envBadgeEl.classList.add('hidden');
     return;
@@ -554,6 +551,7 @@ if (isXmasActive()) {
   envBadgeEl.textContent = parts.join('  |  ');
   envBadgeEl.classList.remove('hidden');
   envBadgeEl.classList.toggle('is-coast', coastOn);
+  envBadgeEl.classList.toggle('is-xmas', isXmasActive());
 }
 
 function buildEnvUI() {
@@ -599,6 +597,9 @@ function buildEnvUI() {
         color: #0c4a6e;
         background: rgba(224, 242, 254, 0.88);
         border-color: rgba(2, 132, 199, 0.42);
+      }
+      .env-badge.is-xmas {
+        border-color: rgba(251, 191, 36, 0.62);
       }
       .env-badge.hidden {
         display: none !important;
@@ -726,6 +727,25 @@ function buildEnvUI() {
     });
     sec.appendChild(wxRow);
 
+    const xmasTitle = document.createElement('div');
+    xmasTitle.className = 'env-config-title';
+    xmasTitle.textContent = 'Yılbaşı Teması';
+    sec.appendChild(xmasTitle);
+
+    const xmasRow = document.createElement('div');
+    xmasRow.className = 'env-pill-row';
+    xmasGroupButtons = XMAS_OPTIONS.map((opt) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'env-pill-btn' + (xmasMode === opt.id ? ' active' : '');
+      btn.textContent = opt.label;
+      btn.dataset.envXmas = opt.id;
+      btn.addEventListener('click', () => setXmasMode(opt.id));
+      xmasRow.appendChild(btn);
+      return btn;
+    });
+    sec.appendChild(xmasRow);
+
     host.appendChild(sec);
   }
 
@@ -752,6 +772,17 @@ function setWeatherOverride(mode) {
   weatherGroupButtons.forEach((b) => b.classList.toggle('active', b.dataset.envWeather === mode));
   applyTheme();
   updateEnvBadge();
+}
+
+function setXmasMode(mode) {
+  xmasMode = mode;
+  try { localStorage.setItem('polo_xmas_mode', mode); } catch (_) {}
+  xmasGroupButtons.forEach((b) => b.classList.toggle('active', b.dataset.envXmas === mode));
+  syncXmasVisibility();
+  applyTheme();
+  updateEnvBadge();
+  const msg = mode === 'off' ? 'Yılbaşı teması kapalı' : (mode === 'snow' ? 'Yılbaşı + Kar açıldı' : 'Yılbaşı teması açıldı');
+  showToast(msg, 1600);
 }
 
 function buildStudioEnvironment(pmrem, isDark) {
@@ -871,8 +902,7 @@ function createWaterTexture() {
   }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
+  tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(14, 24);
   return tex;
 }
@@ -1372,6 +1402,507 @@ function buildWeatherEffects() {
   scene.add(snowPoints);
 }
 
+function makeTwinkleMat(hex, speed, phase) {
+  const baseColor = new THREE.Color(hex);
+  const mat = new THREE.MeshBasicMaterial({ color: baseColor.clone(), toneMapped: false, fog: true });
+  xmasTwinkleMats.push({ mat, baseColor, speed, phase });
+  return mat;
+}
+function resetFireworkBurst(burst, initialDelay) {
+  const centers = [
+    [-10.5, 3.3, -5.2],
+    [-4.8, 3.4, -10.8],
+    [-8.2, 3.6, -9.2]
+  ];
+  const pick = centers[Math.floor(Math.random() * centers.length)];
+  burst.cx = pick[0] + (Math.random() - 0.5) * 1.4;
+  burst.cy = pick[1] + (Math.random() - 0.5) * 0.6;
+  burst.cz = pick[2] + (Math.random() - 0.5) * 1.4;
+  burst.age = 0;
+  burst.duration = 1.65 + Math.random() * 0.6;
+  burst.wait = initialDelay ? Math.random() * 1.8 : (0.7 + Math.random() * 1.7);
+  burst.color.setHex(xmasPaletteColors[Math.floor(Math.random() * xmasPaletteColors.length)]);
+  if (Math.random() > 0.72) burst.color.setHex(0x60a5fa);
+
+  for (let k = 0; k < burst.count; k++) {
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(2 * Math.random() - 1);
+    const spd = 0.85 + Math.random() * 1.35;
+    burst.vels[k].set(
+      Math.sin(phi) * Math.cos(theta) * spd,
+      Math.cos(phi) * spd + 0.35,
+      Math.sin(phi) * Math.sin(theta) * spd
+    );
+  }
+}
+function syncXmasTreeLights() {
+  if (!xmasTreeLights || !xmasTreeLightPosAttr || !xmasTreeLightColAttr) return;
+  const effRegion = getEffectiveCoastRegion();
+  const coastOn = effRegion !== null;
+  const effSide = getEffectiveCoastSide();
+  const posArr = xmasTreeLightPosAttr.array;
+
+  for (let i = 0; i < treeItems.length; i++) {
+    const item = treeItems[i];
+    const hide = coastOn && item.side === effSide;
+    const yBase = item.type === 0 ? 2.4 : item.type === 1 ? 2.2 : item.type === 2 ? 2.3 : 1.7;
+
+    for (let k = 0; k < 4; k++) {
+      const idx = (i * 4 + k) * 3;
+      if (hide) {
+        posArr[idx] = 0; posArr[idx + 1] = -60; posArr[idx + 2] = 0;
+        continue;
+      }
+      const ang = item.idx * 1.7 + k * 1.57;
+      const rad = (0.72 + (k % 2) * 0.28) * item.scale;
+      posArr[idx] = item.x + Math.cos(ang) * rad;
+      posArr[idx + 1] = (yBase + (k - 1.5) * 0.36) * item.scale;
+      posArr[idx + 2] = item.z + Math.sin(ang) * rad;
+    }
+  }
+  xmasTreeLightPosAttr.needsUpdate = true;
+}
+function buildXmasScenery() {
+  const redTwinkle = makeTwinkleMat(0xff3b3b, 3.2, 0.0);
+  const goldTwinkle = makeTwinkleMat(0xfbbf24, 2.7, 1.4);
+  const greenTwinkle = makeTwinkleMat(0x22c55e, 3.5, 2.6);
+  const blueTwinkle = makeTwinkleMat(0x38bdf8, 2.9, 4.1);
+  const starMat = new THREE.MeshBasicMaterial({ color: 0xfde047, toneMapped: false });
+
+  // P modu: yıldızlı ve renkli toplu çam ağacı + 4 hediye kutusu
+  xmasParkGroup = new THREE.Group();
+  const treeBase = new THREE.Group();
+  treeBase.position.set(-2.85, 0, -0.35);
+
+  const glowDisc = new THREE.Mesh(
+    new THREE.CircleGeometry(1.45, 24),
+    new THREE.MeshBasicMaterial({
+      map: createSoftGlowTexture('rgba(255,214,120,0.34)', 'rgba(220,48,48,0.12)', 'rgba(0,0,0,0)'),
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false
+    })
+  );
+  glowDisc.rotation.x = -Math.PI / 2;
+  glowDisc.position.y = 0.015;
+  treeBase.add(glowDisc);
+
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.11, 0.16, 0.5, 8),
+    new THREE.MeshStandardMaterial({ color: 0x4b3626, roughness: 0.92 })
+  );
+  trunk.position.y = 0.25;
+  treeBase.add(trunk);
+
+  const tiers = [
+    { r: 0.82, h: 1.05, y: 0.88, c: 0x16532c },
+    { r: 0.62, h: 0.92, y: 1.48, c: 0x1b6134 },
+    { r: 0.42, h: 0.78, y: 2.02, c: 0x22703d }
+  ];
+  tiers.forEach((t) => {
+    const cone = new THREE.Mesh(
+      new THREE.ConeGeometry(t.r, t.h, 10),
+      new THREE.MeshStandardMaterial({ color: t.c, roughness: 0.86 })
+    );
+    cone.position.y = t.y;
+    treeBase.add(cone);
+  });
+
+  const star1 = new THREE.Mesh(new THREE.OctahedronGeometry(0.135, 0), starMat);
+  star1.position.y = 2.48;
+  const star2 = star1.clone();
+  star2.rotation.set(Math.PI / 4, Math.PI / 4, 0);
+  treeBase.add(star1, star2);
+
+  const orbGeo = new THREE.SphereGeometry(0.055, 8, 8);
+  const orbMats = [redTwinkle, goldTwinkle, blueTwinkle, greenTwinkle];
+  for (let i = 0; i < 18; i++) {
+    const frac = i / 17;
+    const y = 0.58 + frac * 1.62;
+    const r = (1 - frac * 0.72) * 0.72;
+    const ang = i * 2.15;
+    const orb = new THREE.Mesh(orbGeo, orbMats[i % orbMats.length]);
+    orb.position.set(Math.cos(ang) * r, y, Math.sin(ang) * r);
+    treeBase.add(orb);
+  }
+
+  const gifts = [
+    { x: 0.52, z: 0.42, w: 0.34, h: 0.28, d: 0.34, box: 0xdc2626, rib: 0xfbbf24, ry: 0.3 },
+    { x: -0.46, z: 0.48, w: 0.30, h: 0.24, d: 0.28, box: 0x15803d, rib: 0xef4444, ry: -0.4 },
+    { x: 0.14, z: 0.66, w: 0.24, h: 0.20, d: 0.24, box: 0xd97706, rib: 0xfef3c7, ry: 0.15 },
+    { x: 0.62, z: -0.18, w: 0.28, h: 0.26, d: 0.26, box: 0x1d4ed8, rib: 0xe2e8f0, ry: -0.25 }
+  ];
+  gifts.forEach((g) => {
+    const grp = new THREE.Group();
+    grp.position.set(g.x, g.h * 0.5, g.z);
+    grp.rotation.y = g.ry;
+    grp.add(new THREE.Mesh(new THREE.BoxGeometry(g.w, g.h, g.d), new THREE.MeshStandardMaterial({ color: g.box, roughness: 0.55 })));
+    const ribMat = new THREE.MeshStandardMaterial({ color: g.rib, roughness: 0.32, metalness: 0.28 });
+    grp.add(new THREE.Mesh(new THREE.BoxGeometry(g.w + 0.02, g.h + 0.02, 0.045), ribMat));
+    grp.add(new THREE.Mesh(new THREE.BoxGeometry(0.045, g.h + 0.02, g.d + 0.02), ribMat));
+    treeBase.add(grp);
+  });
+
+  xmasParkGroup.add(treeBase);
+  xmasParkGroup.visible = false;
+  scene.add(xmasParkGroup);
+
+  // P modu: hafif havai fişek (tek draw call)
+  const burstCount = 2;
+  const perBurst = 48;
+  const totalFw = burstCount * perBurst;
+  const fwPos = new Float32Array(totalFw * 3);
+  const fwCol = new Float32Array(totalFw * 3);
+  for (let i = 0; i < totalFw; i++) fwPos[i * 3 + 1] = -80;
+  xmasFwPosAttr = new THREE.BufferAttribute(fwPos, 3);
+  xmasFwColAttr = new THREE.BufferAttribute(fwCol, 3);
+  const fwGeo = new THREE.BufferGeometry();
+  fwGeo.setAttribute('position', xmasFwPosAttr);
+  fwGeo.setAttribute('color', xmasFwColAttr);
+  const fwTex = createSoftGlowTexture('rgba(255,255,255,1)', 'rgba(255,255,255,0.45)', 'rgba(255,255,255,0)');
+  xmasFireworks = new THREE.Points(fwGeo, new THREE.PointsMaterial({
+    map: fwTex, size: 0.28, vertexColors: true, transparent: true,
+    blending: THREE.AdditiveBlending, depthWrite: false
+  }));
+  xmasFireworks.frustumCulled = false;
+  xmasFireworks.visible = false;
+  scene.add(xmasFireworks);
+
+  for (let b = 0; b < burstCount; b++) {
+    const vels = Array.from({ length: perBurst }, () => new THREE.Vector3());
+    const burst = { offset: b * perBurst, count: perBurst, vels, color: new THREE.Color(), cx: 0, cy: 3.4, cz: -9, age: 0, duration: 2, wait: 0 };
+    resetFireworkBurst(burst, true);
+    xmasFwBursts.push(burst);
+  }
+
+  // D modu: sokak lambası direklerinde kırmızı/yeşil/altın süs kemerleri
+  const wireMat = new THREE.MeshBasicMaterial({ color: 0x1e293b, fog: true });
+  const archCurve = new THREE.QuadraticBezierCurve3(
+    new THREE.Vector3(-4.62, 4.48, 0),
+    new THREE.Vector3(0, 3.82, 0),
+    new THREE.Vector3(4.62, 4.48, 0)
+  );
+  const archWireGeo = new THREE.TubeGeometry(archCurve, 14, 0.024, 5, false);
+  const archBulbGeo = new THREE.SphereGeometry(0.085, 6, 6);
+  const collarGeo = new THREE.TorusGeometry(0.115, 0.032, 6, 12);
+  const archBulbMats = [redTwinkle, goldTwinkle, greenTwinkle];
+
+  lampPairs.forEach((pair) => {
+    const grp = new THREE.Group();
+    grp.add(new THREE.Mesh(archWireGeo, wireMat));
+    for (let i = 0; i < 9; i++) {
+      const p = archCurve.getPoint(0.08 + i * (0.84 / 8));
+      const bulb = new THREE.Mesh(archBulbGeo, archBulbMats[i % 3]);
+      bulb.position.copy(p);
+      bulb.position.y -= 0.06;
+      grp.add(bulb);
+    }
+    [1, -1].forEach((side) => {
+      const c1 = new THREE.Mesh(collarGeo, redTwinkle);
+      c1.rotation.x = Math.PI / 2;
+      c1.position.set(side * 6.05, 2.55, 0);
+      const c2 = new THREE.Mesh(collarGeo, greenTwinkle);
+      c2.rotation.x = Math.PI / 2;
+      c2.position.set(side * 6.05, 2.9, 0);
+      grp.add(c1, c2);
+    });
+    grp.visible = false;
+    pair.add(grp);
+    xmasLampGroups.push(grp);
+  });
+
+  // D modu: yol kenarı ağaçlarda renkli ışık noktaları (tek draw call)
+  const lightCount = treeItems.length * 4;
+  const tlPos = new Float32Array(lightCount * 3);
+  const tlCol = new Float32Array(lightCount * 3);
+  const palette = [0xff3b3b, 0xfbbf24, 0x22c55e, 0x38bdf8];
+  for (let i = 0; i < lightCount; i++) {
+    tmpColor.setHex(palette[i % palette.length]);
+    tlCol[i * 3] = tmpColor.r;
+    tlCol[i * 3 + 1] = tmpColor.g;
+    tlCol[i * 3 + 2] = tmpColor.b;
+  }
+  xmasTreeLightPosAttr = new THREE.BufferAttribute(tlPos, 3);
+  xmasTreeLightColAttr = new THREE.BufferAttribute(tlCol, 3);
+  const tlGeo = new THREE.BufferGeometry();
+  tlGeo.setAttribute('position', xmasTreeLightPosAttr);
+  tlGeo.setAttribute('color', xmasTreeLightColAttr);
+  xmasTreeLights = new THREE.Points(tlGeo, new THREE.PointsMaterial({
+    map: fwTex, size: 0.25, vertexColors: true, transparent: true,
+    blending: THREE.AdditiveBlending, depthWrite: false, fog: true
+  }));
+  xmasTreeLights.frustumCulled = false;
+  xmasTreeLights.visible = false;
+  roadGroup.add(xmasTreeLights);
+  syncXmasTreeLights();
+}
+function detectCarAnchors(stage) {
+  stage.updateMatrixWorld(true);
+  const v = new THREE.Vector3();
+  let hoodFrontY = -Infinity, hoodBackY = -Infinity;
+  let hoodSumY = 0, hoodCnt = 0;
+  let roofMaxY = -Infinity;
+  let grilleMaxZ = -Infinity, grilleSumY = 0, grilleCnt = 0;
+
+  stage.traverse((obj) => {
+    if (!obj.isMesh || !isObjectChainVisible(obj)) return;
+    const pos = obj.geometry && obj.geometry.attributes && obj.geometry.attributes.position;
+    if (!pos) return;
+    const step = pos.count > 4000 ? Math.ceil(pos.count / 1200) : 1;
+    for (let i = 0; i < pos.count; i += step) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(obj.matrixWorld);
+      const ax = Math.abs(v.x);
+      if (ax < 0.28 && v.y > 0.62 && v.y < 1.15 && v.z >= 1.08 && v.z <= 1.58) {
+        hoodSumY += v.y; hoodCnt++;
+        if (v.z >= 1.44) hoodFrontY = Math.max(hoodFrontY, v.y);
+        if (v.z <= 1.22) hoodBackY = Math.max(hoodBackY, v.y);
+      }
+      if (ax < 0.42 && v.z >= -0.65 && v.z <= 0.32 && v.y > 1.2 && v.y < 1.85) {
+        if (v.y > roofMaxY) roofMaxY = v.y;
+      }
+      if (ax < 0.22 && v.y > 0.42 && v.y < 0.82 && v.z > 1.72) {
+        if (v.z > grilleMaxZ) grilleMaxZ = v.z;
+        if (v.z > 1.86) { grilleSumY += v.y; grilleCnt++; }
+      }
+    }
+  });
+
+  const hFront = Number.isFinite(hoodFrontY) ? hoodFrontY : 0.80;
+  const hBack = Number.isFinite(hoodBackY) ? hoodBackY : 0.90;
+  const hoodY = Number.isFinite(hoodFrontY) && Number.isFinite(hoodBackY)
+    ? (hFront * 0.52 + hBack * 0.48) - 0.015
+    : (hoodCnt ? hoodSumY / hoodCnt : 0.85);
+  const hoodSlope = Math.max(0.0, Math.min(0.32, Math.atan2(hBack - hFront, 0.40)));
+  const roofY = Number.isFinite(roofMaxY) ? roofMaxY : 1.45;
+  const grilleZ = Number.isFinite(grilleMaxZ) ? grilleMaxZ : 1.98;
+  const grilleY = grilleCnt ? Math.max(0.50, Math.min(0.76, grilleSumY / grilleCnt)) : 0.63;
+
+  return {
+    hood: new THREE.Vector3(0, hoodY, 1.33),
+    hoodSlope,
+    roof: new THREE.Vector3(0, roofY, -0.18),
+    grille: new THREE.Vector3(0, grilleY, grilleZ)
+  };
+}
+function createSantaHatMesh() {
+  const hat = new THREE.Group();
+  const brimMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.94, metalness: 0.0 });
+  const redMat = new THREE.MeshStandardMaterial({ color: 0xc81e1e, roughness: 0.78, metalness: 0.02, side: THREE.DoubleSide });
+
+  const brim = new THREE.Mesh(new THREE.TorusGeometry(0.285, 0.072, 12, 24), brimMat);
+  brim.rotation.x = Math.PI / 2;
+  brim.position.set(0, 0.036, 0.01);
+  brim.scale.set(1.06, 0.96, 0.95);
+  hat.add(brim);
+
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0.0, 0.03, 0.01),
+    new THREE.Vector3(0.015, 0.17, -0.02),
+    new THREE.Vector3(0.075, 0.30, -0.14),
+    new THREE.Vector3(0.17, 0.33, -0.32),
+    new THREE.Vector3(0.24, 0.22, -0.46)
+  ]);
+
+  const segs = 20, radial = 16;
+  const positions = [], indices = [];
+  const ref = new THREE.Vector3(1, 0, 0);
+  const tangent = new THREE.Vector3(), normal = new THREE.Vector3(), binormal = new THREE.Vector3(), pt = new THREE.Vector3();
+
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    curve.getPoint(t, pt);
+    curve.getTangent(t, tangent).normalize();
+    binormal.crossVectors(tangent, ref).normalize();
+    normal.crossVectors(binormal, tangent).normalize();
+    const r = Math.max(0.018, 0.275 * Math.pow(1 - t, 0.92));
+    for (let j = 0; j <= radial; j++) {
+      const ang = (j / radial) * Math.PI * 2;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      positions.push(
+        pt.x + (normal.x * ca + binormal.x * sa) * r,
+        pt.y + (normal.y * ca + binormal.y * sa) * r,
+        pt.z + (normal.z * ca + binormal.z * sa) * r
+      );
+    }
+  }
+  for (let i = 0; i < segs; i++) {
+    for (let j = 0; j < radial; j++) {
+      const a = i * (radial + 1) + j;
+      const b = a + radial + 1;
+      indices.push(a, b, a + 1, b, b + 1, a + 1);
+    }
+  }
+  const coneGeo = new THREE.BufferGeometry();
+  coneGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  coneGeo.setIndex(indices);
+  coneGeo.computeVertexNormals();
+  hat.add(new THREE.Mesh(coneGeo, redMat));
+
+  const pom = new THREE.Mesh(new THREE.SphereGeometry(0.072, 12, 10), brimMat);
+  pom.position.set(0.24, 0.22, -0.46);
+  hat.add(pom);
+
+  return hat;
+}
+function buildXmasCarDecor(stage) {
+  const anchors = detectCarAnchors(stage);
+  xmasCarGroup = new THREE.Group();
+
+  // 1. Kaputa Noel şapkası
+  const santaHat = createSantaHatMesh();
+  santaHat.position.copy(anchors.hood);
+  santaHat.rotation.x = anchors.hoodSlope;
+  xmasCarGroup.add(santaHat);
+
+  // 2. Tavanda halatla bağlı minik ışıklı çam ağacı
+  const roofTree = new THREE.Group();
+  roofTree.position.copy(anchors.roof);
+
+  const pad = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.03, 0.42), new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.9 }));
+  pad.position.y = 0.015;
+  roofTree.add(pad);
+
+  const mCones = [
+    { r: 0.26, h: 0.32, y: 0.20, c: 0x16532c },
+    { r: 0.20, h: 0.28, y: 0.38, c: 0x1b6134 },
+    { r: 0.14, h: 0.24, y: 0.54, c: 0x22703d }
+  ];
+  mCones.forEach((c) => {
+    const m = new THREE.Mesh(new THREE.ConeGeometry(c.r, c.h, 8), new THREE.MeshStandardMaterial({ color: c.c, roughness: 0.85 }));
+    m.position.y = c.y;
+    roofTree.add(m);
+  });
+
+  const miniStar = new THREE.Mesh(new THREE.OctahedronGeometry(0.055, 0), new THREE.MeshBasicMaterial({ color: 0xfde047, toneMapped: false }));
+  miniStar.position.y = 0.69;
+  roofTree.add(miniStar);
+
+  const miniOrbGeo = new THREE.SphereGeometry(0.025, 6, 6);
+  const miniCols = [0xff3b3b, 0xfbbf24, 0x38bdf8];
+  for (let i = 0; i < 9; i++) {
+    const frac = i / 8;
+    const ang = i * 2.3;
+    const rad = (1 - frac * 0.68) * 0.23;
+    const bulb = new THREE.Mesh(miniOrbGeo, new THREE.MeshBasicMaterial({ color: miniCols[i % 3], toneMapped: false }));
+    bulb.position.set(Math.cos(ang) * rad, 0.14 + frac * 0.44, Math.sin(ang) * rad);
+    roofTree.add(bulb);
+  }
+
+  const ropeMat = new THREE.MeshBasicMaterial({ color: 0xd6d3d1 });
+  const ropeGeo = new THREE.CylinderGeometry(0.008, 0.008, 0.68, 6);
+  [1, -1].forEach((side) => {
+    const rope = new THREE.Mesh(ropeGeo, ropeMat);
+    rope.position.set(side * 0.28, 0.16, 0);
+    rope.rotation.z = side * 0.96;
+    roofTree.add(rope);
+  });
+  xmasCarGroup.add(roofTree);
+
+  // 3. Ön panjurda kırmızı kurdeleli yılbaşı çelengi
+  const wreath = new THREE.Group();
+  wreath.position.set(anchors.grille.x, anchors.grille.y, anchors.grille.z + 0.045);
+
+  const wRing = new THREE.Mesh(
+    new THREE.TorusGeometry(0.135, 0.036, 8, 18),
+    new THREE.MeshStandardMaterial({ color: 0x166534, roughness: 0.85 })
+  );
+  wreath.add(wRing);
+
+  const bowMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45 });
+  const bowL = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.045, 0.03), bowMat);
+  bowL.position.set(-0.04, 0.13, 0.03);
+  bowL.rotation.z = 0.35;
+  const bowR = bowL.clone();
+  bowR.position.x = 0.04;
+  bowR.rotation.z = -0.35;
+  const bowC = new THREE.Mesh(new THREE.SphereGeometry(0.028, 8, 6), bowMat);
+  bowC.position.set(0, 0.13, 0.035);
+  wreath.add(bowL, bowR, bowC);
+
+  xmasCarGroup.add(wreath);
+  xmasCarGroup.visible = isXmasActive();
+  stage.add(xmasCarGroup);
+}
+function syncXmasVisibility() {
+  const active = isXmasActive();
+  const isDrive = effectiveGear === 'drive';
+  if (xmasParkGroup) xmasParkGroup.visible = active && !isDrive;
+  if (xmasFireworks) xmasFireworks.visible = active && !isDrive;
+  if (xmasCarGroup) xmasCarGroup.visible = active;
+  if (xmasTreeLights) xmasTreeLights.visible = active;
+  for (let i = 0; i < xmasLampGroups.length; i++) {
+    xmasLampGroups[i].visible = active;
+  }
+  if (!active) {
+    if (parkRingMat) parkRingMat.color.setHex(isDarkEffective() ? 0x3b82f6 : 0x2563eb);
+    if (shopGlowMat) shopGlowMat.color.setHex(0xffd27d);
+  }
+}
+function updateXmasAnimations(dt) {
+  if (!isXmasActive()) return;
+  const dark = isDarkEffective();
+  const isDrive = effectiveGear === 'drive';
+
+  for (let i = 0; i < xmasTwinkleMats.length; i++) {
+    const entry = xmasTwinkleMats[i];
+    const wave = 0.68 + 0.32 * Math.sin(animClockSec * entry.speed + entry.phase);
+    entry.mat.color.copy(entry.baseColor).multiplyScalar(dark ? wave * 1.15 : wave * 0.95);
+  }
+
+  if (!isDrive && parkRingMat) {
+    const cyc = (animClockSec * 0.35) % 3;
+    const idxA = Math.floor(cyc);
+    const idxB = (idxA + 1) % 3;
+    xmasParkGlowColor.setHex(xmasPaletteColors[idxA]);
+    tmpColor.setHex(xmasPaletteColors[idxB]);
+    parkRingMat.color.copy(xmasParkGlowColor).lerp(tmpColor, cyc - idxA);
+    parkRingMat.opacity = dark ? 0.56 : 0.48;
+  }
+
+  if (isDrive && shopGlowMat && (dark || getEffectiveWeather() === 'fog' || getEffectiveWeather() === 'storm')) {
+    const mix = 0.5 + 0.5 * Math.sin(animClockSec * 1.1);
+    shopGlowMat.color.copy(xmasShopGold).lerp(xmasShopRed, mix * 0.65);
+  } else if (shopGlowMat) {
+    shopGlowMat.color.setHex(0xffd27d);
+  }
+
+  if (!isDrive && xmasFireworks && xmasFwPosAttr && xmasFwColAttr) {
+    const posArr = xmasFwPosAttr.array;
+    const colArr = xmasFwColAttr.array;
+    const colBoost = dark ? 1.0 : 0.65;
+
+    for (let b = 0; b < xmasFwBursts.length; b++) {
+      const burst = xmasFwBursts[b];
+      if (burst.wait > 0) {
+        burst.wait -= dt;
+        for (let k = 0; k < burst.count; k++) {
+          const idx = (burst.offset + k) * 3;
+          posArr[idx + 1] = -80;
+          colArr[idx] = 0; colArr[idx + 1] = 0; colArr[idx + 2] = 0;
+        }
+        continue;
+      }
+      burst.age += dt;
+      if (burst.age >= burst.duration) {
+        resetFireworkBurst(burst, false);
+        continue;
+      }
+      const fade = Math.pow(1 - burst.age / burst.duration, 1.45) * colBoost;
+      const gravityDrop = 0.5 * 1.25 * burst.age * burst.age;
+      for (let k = 0; k < burst.count; k++) {
+        const vel = burst.vels[k];
+        const idx = (burst.offset + k) * 3;
+        posArr[idx] = burst.cx + vel.x * burst.age;
+        posArr[idx + 1] = burst.cy + vel.y * burst.age - gravityDrop;
+        posArr[idx + 2] = burst.cz + vel.z * burst.age;
+        colArr[idx] = burst.color.r * fade;
+        colArr[idx + 1] = burst.color.g * fade;
+        colArr[idx + 2] = burst.color.b * fade;
+      }
+    }
+    xmasFwPosAttr.needsUpdate = true;
+    xmasFwColAttr.needsUpdate = true;
+  }
+}
+
 function refreshRoadSceneryLayout() {
   const effRegion = getEffectiveCoastRegion();
   const coastOn = effRegion !== null;
@@ -1405,6 +1936,8 @@ function refreshRoadSceneryLayout() {
     if (buildingInst.instanceColor) buildingInst.instanceColor.needsUpdate = true;
     if (shopGlowInst) shopGlowInst.instanceMatrix.needsUpdate = true;
   }
+
+  syncXmasTreeLights();
 }
 
 function randomizeTrafficCar(car, laneIndex, zPos) {
@@ -1896,13 +2429,18 @@ function applyTheme() {
   if (farLightInst) farLightInst.visible = dark || weather === 'fog' || weather === 'storm';
 
   if (rainLines && rainMat) {
-    rainLines.visible = weather === 'rain' || weather === 'storm';
+    rainLines.visible = !isXmasSnowForced() && (weather === 'rain' || weather === 'storm');
     rainMat.color.setHex(dark ? 0xbfd8f5 : 0xe2edf8);
     rainMat.opacity = weather === 'storm' ? (dark ? 0.46 : 0.38) : (dark ? 0.36 : 0.28);
   }
   if (snowPoints && snowMat) {
-    snowPoints.visible = weather === 'snow';
+    snowPoints.visible = weather === 'snow' || isXmasSnowForced();
     snowMat.opacity = dark ? 0.86 : 0.92;
+  }
+  if (isXmasActive() && (weather === 'clear' || weather === 'cloudy' || isXmasSnowForced())) {
+    shoulderMat.color.setHex(dark ? 0x263242 : 0xdfe8f2);
+    if (promenadeMat) promenadeMat.color.setHex(dark ? 0x2a3648 : 0xdde7f2);
+    parkFloorMat.color.setHex(dark ? 0x16202e : 0xcad6e4);
   }
 
   if (buildingMat) buildingMat.emissiveIntensity = dark || weather === 'fog' || weather === 'storm' ? 0.75 : 0.0;
@@ -1934,6 +2472,7 @@ function applyTheme() {
 
   refreshRoadSceneryLayout();
   updateNightLightingVisibility();
+  syncXmasVisibility();
   applyCarColor(currentColorId);
 }
 
@@ -2000,6 +2539,7 @@ function applyEffectiveGear(gear, instantCam = false) {
 
   if (parkGroup) parkGroup.visible = !isDrive;
   if (roadGroup) roadGroup.visible = isDrive;
+  syncXmasVisibility();
   updateNightLightingVisibility();
   speedHud.classList.toggle('hidden', !isDrive);
 
@@ -2127,6 +2667,7 @@ function initCarScene() {
 
     buildEnvironments();
     buildWeatherEffects();
+    buildXmasScenery();
 
     controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true; controls.dampingFactor = 0.07; controls.enablePan = false;
@@ -2314,6 +2855,7 @@ function loadPoloModel() {
 
         anchorHeadlightSprites(stage);
         setupArticulatedParts(stage, model);
+        buildXmasCarDecor(stage);
         modelLoaded = true;
         applyTheme();
       } catch (err) {
@@ -2502,6 +3044,7 @@ function updateDynamicRoadWorld(speedMps, dt) {
     }
     treeTrunkInst.instanceMatrix.needsUpdate = true;
     treeCanopyInsts.forEach((inst) => { inst.instanceMatrix.needsUpdate = true; });
+    if (isXmasActive()) syncXmasTreeLights();
   }
 
   if (buildingInst && buildingItems.length) {
@@ -2643,6 +3186,8 @@ function updateAmbientWeather(dt, driveSpeedMps) {
     hemiLight.intensity = baseHemiIntensity;
     scene.background.copy(baseBgColor);
   }
+
+  updateXmasAnimations(dt);
 }
 
 function startCarLoop() {
@@ -2721,7 +3266,7 @@ btnTheme.addEventListener('click', () => {
 });
 
 /* =========================
-   3. ŞÖMİNE MODU
+3. ŞÖMİNE MODU
 ========================= */
 const fpVideo = document.getElementById('fireplace-video');
 const fpErrorEl = document.getElementById('fp-error');
@@ -2792,7 +3337,7 @@ btnFpZen.addEventListener('click', (e) => { e.stopPropagation(); clearTimeout(fp
 views.fireplace.addEventListener('click', () => resetFpIdle());
 
 /* =========================
-   4. OSURUK MODU (WEB AUDIO)
+4. OSURUK MODU (WEB AUDIO)
 ========================= */
 let audioCtx = null;
 const soundBuffers = [];
