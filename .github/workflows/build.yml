@@ -72,14 +72,21 @@ jobs:
           ffprobe -v error -show_entries stream=codec_type,codec_name,profile,pix_fmt,width,height -of default=noprint_wrappers=1 android/app/src/main/assets/assets/video/somine.mp4 || true
           ls -lh android/app/src/main/assets/assets/video/somine.mp4
 
-      - name: aauto-sdk kutuphanesini kontrol et
+      - name: aauto-sdk kutuphanesini kontrol et veya indir
         run: |
           mkdir -p android/app/libs
           if [ -d libs ]; then
             cp -f libs/*.aar libs/*.jar android/app/libs/ 2>/dev/null || true
           fi
           if ! ls android/app/libs/*.aar android/app/libs/*.jar >/dev/null 2>&1; then
-            echo "::error::Depodaki libs/ klasorunde aauto-sdk.aar (veya .jar) bulunamadi. Lutfen kutuphaneyi libs/ klasorune ekleyip tekrar calistir."
+            rm -rf /tmp/aauto-sdk
+            git clone --depth 1 https://github.com/martoreto/aauto-sdk.git /tmp/aauto-sdk
+            find /tmp/aauto-sdk -type f \( -name "*.aar" -o -name "*.jar" \) ! -path '*/gradle/*' ! -name 'gradle-wrapper*' -exec cp -f {} android/app/libs/ \;
+          fi
+          if ! ls android/app/libs/*.aar android/app/libs/*.jar >/dev/null 2>&1; then
+            echo "=== aauto-sdk iceriginde hazir .aar/.jar bulunamadi; dosya yapisi: ==="
+            find /tmp/aauto-sdk -maxdepth 4 -not -path '*/.git/*' | sort
+            echo "::error::Hazir .aar/.jar yok; yukaridaki dosya listesini paylasirsan kaynak koddan derleme adimini ekleyebiliriz."
             exit 1
           fi
           ls -lh android/app/libs/
