@@ -135,8 +135,8 @@ jobs:
                   applicationId 'com.enes.polokokpit'
                   minSdk 26
                   targetSdk 34
-                  versionCode 7
-                  versionName '1.6'
+                  versionCode 8
+                  versionName '1.7'
               }
 
               compileOptions {
@@ -339,38 +339,175 @@ jobs:
               private static final long WEATHER_REFRESH_MS = 15L * 60L * 1000L;
               private static final long WEATHER_RETRY_MS = 2L * 60L * 1000L;
               private static final float WEATHER_REFRESH_DIST_M = 5000f;
-              private static final double COAST_BUFFER_M = 350.0;
 
-              private static final double[][] COAST_WAYPOINTS = {
-                      {41.0766, 29.0442}, // Bebek
-                      {41.0812, 29.0518}, // Asiyan
-                      {41.0850, 29.0568}, // Rumelihisari
-                      {41.0955, 29.0542}, // Baltalimani
-                      {41.1068, 29.0565}, // Emirgan
-                      {41.1135, 29.0572}, // Istinye
-                      {41.1170, 29.0622}, // Istinye Koyu
-                      {41.1228, 29.0706}, // Yenikoy
-                      {41.1322, 29.0630}, // Kalender
-                      {41.1380, 29.0578}, // Tarabya
-                      {41.1476, 29.0558}, // Kirecburnu
-                      {41.1586, 29.0482}, // Buyukdere
-                      {41.1670, 29.0568}  // Sariyer
-              };
+              private static final class CoastSegment {
+                  final String region;
+                  final double[][] points;
+                  final String[] names;
+                  final double enterM;
+                  final double exitM;
 
-              private static final String[] COAST_NAMES = {
-                      "Bebek",
-                      "Aşiyan",
-                      "Rumelihisarı",
-                      "Baltalimanı",
-                      "Emirgan",
-                      "İstinye",
-                      "İstinye",
-                      "Yeniköy",
-                      "Kalender",
-                      "Tarabya",
-                      "Kireçburnu",
-                      "Büyükdere",
-                      "Sarıyer"
+                  CoastSegment(String region, double[][] points, String[] names, double enterM, double exitM) {
+                      this.region = region;
+                      this.points = points;
+                      this.names = names;
+                      this.enterM = enterM;
+                      this.exitM = exitM;
+                  }
+              }
+
+              // TUM HATLAR "SU SAG TARAFTA KALACAK" YONDE SIRALANMISTIR.
+              // Arac ayni yonde gidiyorsa deniz SAG (-1), ters yonde gidiyorsa deniz SOL (+1) olur.
+              private static final CoastSegment[] COAST_SEGMENTS = {
+                      // 1. Avrupa Bogaz (Guney -> Kuzey, Bogaz doguda = SAG)
+                      new CoastSegment(
+                              "Boğaz",
+                              new double[][]{
+                                      {41.0222, 28.9765}, {41.0265, 28.9835}, {41.0305, 28.9905}, {41.0338, 28.9942},
+                                      {41.0392, 29.0005}, {41.0424, 29.0074}, {41.0477, 29.0266}, {41.0575, 29.0355},
+                                      {41.0677, 29.0434}, {41.0766, 29.0442}, {41.0812, 29.0518}, {41.0850, 29.0568},
+                                      {41.0955, 29.0542}, {41.1068, 29.0565}, {41.1135, 29.0572}, {41.1170, 29.0622},
+                                      {41.1228, 29.0706}, {41.1322, 29.0630}, {41.1380, 29.0578}, {41.1476, 29.0558},
+                                      {41.1586, 29.0482}, {41.1670, 29.0568}, {41.1815, 29.0748}, {41.2116, 29.1095},
+                                      {41.2330, 29.1128}
+                              },
+                              new String[]{
+                                      "Karaköy", "Tophane", "Fındıklı", "Kabataş",
+                                      "Dolmabahçe", "Beşiktaş", "Ortaköy", "Kuruçeşme",
+                                      "Arnavutköy", "Bebek", "Aşiyan", "Rumelihisarı",
+                                      "Baltalimanı", "Emirgan", "İstinye", "İstinye",
+                                      "Yeniköy", "Kalender", "Tarabya", "Kireçburnu",
+                                      "Büyükdere", "Sarıyer", "Rumelikavağı", "Garipçe",
+                                      "Rumelifeneri"
+                              },
+                              350.0, 460.0
+                      ),
+                      // 2. Anadolu Bogaz (Kuzey -> Guney, Bogaz batida = SAG)
+                      new CoastSegment(
+                              "Boğaz",
+                              new double[][]{
+                                      {41.2038, 29.1310}, {41.1743, 29.0885}, {41.1510, 29.0865}, {41.1342, 29.0928},
+                                      {41.1170, 29.0938}, {41.1066, 29.0820}, {41.0998, 29.0660}, {41.0818, 29.0665},
+                                      {41.0745, 29.0585}, {41.0645, 29.0522}, {41.0507, 29.0514}, {41.0427, 29.0398},
+                                      {41.0365, 29.0298}, {41.0268, 29.0152}, {41.0203, 29.0072}, {41.0108, 29.0110}
+                              },
+                              new String[]{
+                                      "Poyrazköy", "Anadolukavağı", "Umuryeri", "Beykoz",
+                                      "Paşabahçe", "Çubuklu", "Kanlıca", "Anadoluhisarı",
+                                      "Kandilli", "Vaniköy", "Çengelköy", "Beylerbeyi",
+                                      "Kuzguncuk", "Üsküdar", "Salacak", "Harem"
+                              },
+                              350.0, 460.0
+                      ),
+                      // 3. Avrupa Marmara (Bati -> Dogu, Marmara guneyde = SAG)
+                      new CoastSegment(
+                              "Marmara",
+                              new double[][]{
+                                      {41.0715, 28.2485}, {41.0545, 28.3680}, {41.0248, 28.4770}, {41.0120, 28.5320},
+                                      {41.0135, 28.5630}, {40.9980, 28.5930}, {40.9780, 28.6100}, {40.9655, 28.6450},
+                                      {40.9665, 28.6720}, {40.9765, 28.7200}, {40.9800, 28.7320}, {40.9800, 28.7650},
+                                      {40.9720, 28.7875}, {40.9562, 28.8260}, {40.9570, 28.8425}, {40.9718, 28.8615},
+                                      {40.9756, 28.8772}, {40.9825, 28.8965}, {40.9895, 28.9125}, {40.9935, 28.9265},
+                                      {40.9980, 28.9405}, {41.0032, 28.9540}, {41.0020, 28.9675}, {41.0038, 28.9835},
+                                      {41.0168, 28.9858}, {41.0176, 28.9725}
+                              },
+                              new String[]{
+                                      "Silivri", "Selimpaşa", "Kumburgaz", "Güzelce",
+                                      "Büyükçekmece", "Albatros", "Gürpınar", "Beylikdüzü",
+                                      "Yakuplu", "Ambarlı", "Avcılar", "Küçükçekmece",
+                                      "Florya", "Yeşilköy", "Yeşilyurt", "Ataköy",
+                                      "Bakırköy", "Zeytinburnu", "Kazlıçeşme", "Yedikule",
+                                      "Samatya", "Yenikapı", "Kumkapı", "Ahırkapı",
+                                      "Sarayburnu", "Eminönü"
+                              },
+                              450.0, 580.0
+                      ),
+                      // 4. Anadolu Marmara (Kuzeybati -> Guneydogu, Marmara guneybatida = SAG)
+                      new CoastSegment(
+                              "Marmara",
+                              new double[][]{
+                                      {41.0108, 29.0110}, {40.9990, 29.0165}, {40.9912, 29.0225}, {40.9795, 29.0235},
+                                      {40.9768, 29.0385}, {40.9662, 29.0372}, {40.9635, 29.0595}, {40.9565, 29.0770},
+                                      {40.9502, 29.0935}, {40.9410, 29.1105}, {40.9355, 29.1195}, {40.9225, 29.1265},
+                                      {40.9140, 29.1325}, {40.9032, 29.1555}, {40.8960, 29.1715}, {40.8880, 29.1865},
+                                      {40.8738, 29.2280}, {40.8615, 29.2610}, {40.8400, 29.2915}, {40.8165, 29.3025},
+                                      {40.8118, 29.3180}
+                              },
+                              new String[]{
+                                      "Harem", "Haydarpaşa", "Kadıköy", "Moda",
+                                      "Kalamış", "Fenerbahçe", "Caddebostan", "Suadiye",
+                                      "Bostancı", "Küçükyalı", "İdealtepe", "Maltepe",
+                                      "Maltepe Sahil", "Dragos", "Atalar", "Kartal",
+                                      "Pendik", "Kaynarca", "İçmeler", "Tuzla Sahil",
+                                      "Tuzla Marina"
+                              },
+                              450.0, 580.0
+                      ),
+                      // 5. Halic Guney (Eminonu -> Eyupsultan, su kuzeydoguda = SAG)
+                      new CoastSegment(
+                              "Haliç",
+                              new double[][]{
+                                      {41.0180, 28.9708}, {41.0238, 28.9615}, {41.0274, 28.9552}, {41.0295, 28.9502},
+                                      {41.0318, 28.9462}, {41.0392, 28.9412}, {41.0468, 28.9382}
+                              },
+                              new String[]{
+                                      "Eminönü", "Unkapanı", "Cibali", "Fener",
+                                      "Balat", "Ayvansaray", "Eyüpsultan"
+                              },
+                              280.0, 380.0
+                      ),
+                      // 6. Halic Kuzey (Sutluce -> Karakoy, su guneybatida = SAG)
+                      new CoastSegment(
+                              "Haliç",
+                              new double[][]{
+                                      {41.0495, 28.9422}, {41.0432, 28.9472}, {41.0390, 28.9518},
+                                      {41.0320, 28.9625}, {41.0268, 28.9685}, {41.0222, 28.9765}
+                              },
+                              new String[]{
+                                      "Sütlüce", "Halıcıoğlu", "Hasköy",
+                                      "Kasımpaşa", "Azapkapı", "Karaköy"
+                              },
+                              280.0, 380.0
+                      ),
+                      // 7. Karadeniz Avrupa - Kilyos / Kumkoy (Dogu -> Bati, su kuzeyde = SAG)
+                      new CoastSegment(
+                              "Karadeniz",
+                              new double[][]{
+                                      {41.2360, 29.1060}, {41.2512, 29.0695}, {41.2508, 29.0355},
+                                      {41.2465, 28.9990}, {41.2528, 28.9765}
+                              },
+                              new String[]{
+                                      "Rumelifeneri", "Demirciköy", "Kilyos",
+                                      "Gümüşdere", "Kısırkaya"
+                              },
+                              480.0, 620.0
+                      ),
+                      // 8. Karadeniz Avrupa - Karaburun (Dogu -> Bati, su kuzeyde = SAG)
+                      new CoastSegment(
+                              "Karadeniz",
+                              new double[][]{
+                                      {41.3340, 28.7320}, {41.3485, 28.6850}, {41.3410, 28.6100}
+                              },
+                              new String[]{
+                                      "Yeniköy", "Karaburun", "Ormanlı"
+                              },
+                              480.0, 620.0
+                      ),
+                      // 9. Karadeniz Anadolu - Agva / Sile / Riva (Dogu -> Bati, su kuzeyde = SAG)
+                      new CoastSegment(
+                              "Karadeniz",
+                              new double[][]{
+                                      {41.1400, 29.8510}, {41.1550, 29.7270}, {41.1630, 29.6870}, {41.1760, 29.6120},
+                                      {41.1750, 29.5920}, {41.1860, 29.5010}, {41.1960, 29.4320}, {41.1980, 29.3920},
+                                      {41.2160, 29.3180}, {41.2240, 29.2180}, {41.2160, 29.1535}
+                              },
+                              new String[]{
+                                      "Ağva", "Akçakese", "Kabakoz", "Şile",
+                                      "Kumbaba", "Sofular", "Sahilköy", "Doğancılı",
+                                      "Karakiraz", "Riva", "Anadolufeneri"
+                              },
+                              480.0, 620.0
+                      )
               };
 
               private final Context uiContext;
@@ -390,9 +527,17 @@ jobs:
               private volatile float lastAccuracy = 0f;
               private volatile long lastFixTimeMs = 0L;
               private boolean gpsListening = false;
+              private boolean netListening = false;
+
+              private boolean hasPrevHeadingLoc = false;
+              private double prevHeadingLat = 0.0;
+              private double prevHeadingLon = 0.0;
+              private volatile double lastHeadingDeg = Double.NaN;
 
               private volatile boolean coastActive = false;
               private volatile String coastSpot = "";
+              private volatile String coastRegion = "Boğaz";
+              private volatile int coastSide = -1; // -1 = sag, 1 = sol
               private volatile double coastDistM = -1.0;
 
               private volatile int wxCode = -1;
@@ -403,6 +548,27 @@ jobs:
               private volatile long wxLastAttemptMs = 0L;
               private volatile double wxLat = Double.NaN;
               private volatile double wxLon = Double.NaN;
+
+              private final LocationListener netEnvListener = new LocationListener() {
+                  @Override
+                  public void onLocationChanged(Location location) {
+                      if (location == null) return;
+                      long gpsAge = System.currentTimeMillis() - lastFixTimeMs;
+                      if (lastFixTimeMs == 0L || gpsAge > 10000L) {
+                          updateEnvFromLocation(location, false);
+                      }
+                  }
+
+                  @Override
+                  @SuppressWarnings("deprecation")
+                  public void onStatusChanged(String provider, int status, Bundle extras) {}
+
+                  @Override
+                  public void onProviderEnabled(String provider) {}
+
+                  @Override
+                  public void onProviderDisabled(String provider) {}
+              };
 
               private final Runnable gpsHeartbeat = new Runnable() {
                   @Override
@@ -452,11 +618,13 @@ jobs:
                   webView = new WebView(uiContext);
                   webView.setFocusable(true);
                   webView.setFocusableInTouchMode(true);
+                  webView.clearCache(true);
                   applyWebViewBackground(uiContext.getResources().getConfiguration());
 
                   WebSettings settings = webView.getSettings();
                   settings.setJavaScriptEnabled(true);
                   settings.setDomStorageEnabled(true);
+                  settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
                   settings.setMediaPlaybackRequiresUserGesture(false);
                   settings.setAllowFileAccess(false);
                   settings.setAllowContentAccess(false);
@@ -555,7 +723,17 @@ jobs:
                   try {
                       Location net = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
                       if (net != null) {
-                          updateEnvFromLocation(net);
+                          updateEnvFromLocation(net, false);
+                      }
+                      if (!netListening && locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                          locationManager.requestLocationUpdates(
+                                  LocationManager.NETWORK_PROVIDER,
+                                  10000L,
+                                  50f,
+                                  netEnvListener,
+                                  Looper.getMainLooper()
+                          );
+                          netListening = true;
                       }
                   } catch (Exception ignored) {
                   }
@@ -568,47 +746,55 @@ jobs:
                       if (hasAnyLocation()) seedEnvFromCoarseLocation();
                       return;
                   }
-                  if (gpsListening) return;
-                  try {
-                      if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                          locationManager.requestLocationUpdates(
-                                  LocationManager.GPS_PROVIDER,
-                                  500L,
-                                  0f,
-                                  this,
-                                  Looper.getMainLooper()
-                          );
-                          gpsListening = true;
-                          Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
-                          if (last != null) {
-                              updateEnvFromLocation(last);
-                              if (System.currentTimeMillis() - last.getTime() < 8000L) {
-                                  handleLocation(last);
+                  if (!gpsListening) {
+                      try {
+                          if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                              locationManager.requestLocationUpdates(
+                                      LocationManager.GPS_PROVIDER,
+                                      500L,
+                                      0f,
+                                      this,
+                                      Looper.getMainLooper()
+                              );
+                              gpsListening = true;
+                              Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                              if (last != null) {
+                                  updateEnvFromLocation(last, true);
+                                  if (System.currentTimeMillis() - last.getTime() < 8000L) {
+                                      handleLocation(last);
+                                  }
                               }
                           } else {
-                              seedEnvFromCoarseLocation();
+                              pushGpsToJs(0.0, false, 0f);
                           }
-                      } else {
-                          seedEnvFromCoarseLocation();
-                          pushGpsToJs(0.0, false, 0f);
+                      } catch (Exception e) {
+                          Log.e(TAG, "GPS baslatma hatasi: " + e.getMessage());
                       }
-                  } catch (Exception e) {
-                      Log.e(TAG, "GPS baslatma hatasi: " + e.getMessage());
                   }
+                  seedEnvFromCoarseLocation();
               }
 
               private void stopGpsUpdates() {
-                  if (!gpsListening || locationManager == null) return;
-                  try {
-                      locationManager.removeUpdates(this);
-                  } catch (Exception ignored) {
+                  if (locationManager == null) return;
+                  if (gpsListening) {
+                      try {
+                          locationManager.removeUpdates(this);
+                      } catch (Exception ignored) {
+                      }
+                      gpsListening = false;
                   }
-                  gpsListening = false;
+                  if (netListening) {
+                      try {
+                          locationManager.removeUpdates(netEnvListener);
+                      } catch (Exception ignored) {
+                      }
+                      netListening = false;
+                  }
               }
 
               private void handleLocation(Location loc) {
                   if (loc == null) return;
-                  updateEnvFromLocation(loc);
+                  updateEnvFromLocation(loc, true);
 
                   float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
                   if (acc > 35f) return;
@@ -620,46 +806,130 @@ jobs:
                   pushGpsToJs(kmh, true, acc);
               }
 
-              private void updateEnvFromLocation(Location loc) {
+              private void updateEnvFromLocation(Location loc, boolean isGpsSource) {
                   if (loc == null) return;
                   float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
                   double lat = loc.getLatitude();
                   double lon = loc.getLongitude();
 
-                  if (acc <= 180f) {
-                      double minDist = Double.MAX_VALUE;
-                      for (int i = 0; i < COAST_WAYPOINTS.length - 1; i++) {
-                          double d = distanceToSegmentMeters(
-                                  lat, lon,
-                                  COAST_WAYPOINTS[i][0], COAST_WAYPOINTS[i][1],
-                                  COAST_WAYPOINTS[i + 1][0], COAST_WAYPOINTS[i + 1][1]
-                          );
-                          if (d < minDist) minDist = d;
+                  if (isGpsSource && acc <= 45f) {
+                      if (loc.hasBearing() && loc.getSpeed() >= 1.2f) {
+                          lastHeadingDeg = normalizeBearing(loc.getBearing());
+                          prevHeadingLat = lat;
+                          prevHeadingLon = lon;
+                          hasPrevHeadingLoc = true;
+                      } else if (hasPrevHeadingLoc) {
+                          double stepM = distanceMeters(prevHeadingLat, prevHeadingLon, lat, lon);
+                          if (stepM >= 12.0) {
+                              lastHeadingDeg = bearingBetween(prevHeadingLat, prevHeadingLon, lat, lon);
+                              prevHeadingLat = lat;
+                              prevHeadingLon = lon;
+                          }
+                      } else {
+                          prevHeadingLat = lat;
+                          prevHeadingLon = lon;
+                          hasPrevHeadingLoc = true;
                       }
+                  }
 
-                      int nearestIdx = 0;
-                      double nearestVertex = Double.MAX_VALUE;
-                      for (int i = 0; i < COAST_WAYPOINTS.length; i++) {
-                          double d = distanceMeters(lat, lon, COAST_WAYPOINTS[i][0], COAST_WAYPOINTS[i][1]);
-                          if (d < nearestVertex) {
-                              nearestVertex = d;
-                              nearestIdx = i;
+                  if (acc <= 180f) {
+                      CoastSegment bestSeg = null;
+                      double bestDist = Double.MAX_VALUE;
+                      double bestSegBearing = 0.0;
+                      String bestSpot = "";
+
+                      for (CoastSegment seg : COAST_SEGMENTS) {
+                          int ptCount = Math.min(seg.points.length, seg.names.length);
+                          if (ptCount < 2) continue;
+
+                          double segMinDist = Double.MAX_VALUE;
+                          double segMinBearing = 0.0;
+
+                          for (int i = 0; i < ptCount - 1; i++) {
+                              double lat1 = seg.points[i][0];
+                              double lon1 = seg.points[i][1];
+                              double lat2 = seg.points[i + 1][0];
+                              double lon2 = seg.points[i + 1][1];
+                              double d = distanceToSegmentMeters(lat, lon, lat1, lon1, lat2, lon2);
+                              if (d < segMinDist) {
+                                  segMinDist = d;
+                                  segMinBearing = bearingBetween(lat1, lon1, lat2, lon2);
+                              }
+                          }
+
+                          if (segMinDist < bestDist) {
+                              bestDist = segMinDist;
+                              bestSeg = seg;
+                              bestSegBearing = segMinBearing;
+
+                              int nearestIdx = 0;
+                              double nearestVertex = Double.MAX_VALUE;
+                              for (int i = 0; i < ptCount; i++) {
+                                  double d = distanceMeters(lat, lon, seg.points[i][0], seg.points[i][1]);
+                                  if (d < nearestVertex) {
+                                      nearestVertex = d;
+                                      nearestIdx = i;
+                                  }
+                              }
+                              bestSpot = seg.names[nearestIdx];
                           }
                       }
 
-                      boolean inside = minDist <= COAST_BUFFER_M;
-                      String spot = inside ? COAST_NAMES[nearestIdx] : "";
-                      boolean changed = (inside != coastActive) || !spot.equals(coastSpot);
+                      boolean inside = false;
+                      String nextRegion = coastRegion;
+                      String nextSpot = "";
+                      int nextSide = coastSide;
+
+                      if (bestSeg != null) {
+                          double threshold = coastActive ? bestSeg.exitM : bestSeg.enterM;
+                          inside = bestDist <= threshold;
+                          if (inside) {
+                              nextRegion = bestSeg.region;
+                              nextSpot = bestSpot;
+                              if (!Double.isNaN(lastHeadingDeg)) {
+                                  nextSide = resolveSeaSide(lastHeadingDeg, bestSegBearing, coastSide);
+                              }
+                          }
+                      }
+
+                      boolean changed = (inside != coastActive)
+                              || !nextSpot.equals(coastSpot)
+                              || !nextRegion.equals(coastRegion)
+                              || (nextSide != coastSide);
 
                       coastActive = inside;
-                      coastSpot = spot;
-                      coastDistM = minDist;
+                      coastSpot = nextSpot;
+                      coastRegion = nextRegion;
+                      coastSide = nextSide;
+                      coastDistM = bestSeg != null ? bestDist : -1.0;
+
                       if (changed) {
                           pushCoastToJs();
                       }
                   }
 
                   fetchWeatherIfNeeded(lat, lon);
+              }
+
+              private static int resolveSeaSide(double carBearingDeg, double segBearingDeg, int currentSide) {
+                  double diff = ((carBearingDeg - segBearingDeg + 540.0) % 360.0) - 180.0;
+                  double cosDiff = Math.cos(Math.toRadians(diff));
+                  if (cosDiff >= 0.28) return -1;
+                  if (cosDiff <= -0.28) return 1;
+                  return currentSide;
+              }
+
+              private static double normalizeBearing(double deg) {
+                  double r = deg % 360.0;
+                  return r < 0.0 ? r + 360.0 : r;
+              }
+
+              private static double bearingBetween(double lat1, double lon1, double lat2, double lon2) {
+                  double metersPerLat = 111320.0;
+                  double metersPerLon = 111320.0 * Math.cos(Math.toRadians((lat1 + lat2) * 0.5));
+                  double dx = (lon2 - lon1) * metersPerLon;
+                  double dy = (lat2 - lat1) * metersPerLat;
+                  return normalizeBearing(Math.toDegrees(Math.atan2(dx, dy)));
               }
 
               private void fetchWeatherIfNeeded(double lat, double lon) {
@@ -753,13 +1023,16 @@ jobs:
 
               private void pushCoastToJs() {
                   String safeSpot = escapeJs(coastSpot == null ? "" : coastSpot);
+                  String safeRegion = escapeJs(coastRegion == null ? "Boğaz" : coastRegion);
                   double d = coastDistM >= 0.0 ? coastDistM : -1.0;
                   String js = String.format(
                           Locale.US,
-                          "if(window.__onCoastUpdate)window.__onCoastUpdate(%s,'%s',%.1f);",
+                          "if(window.__onCoastUpdate)window.__onCoastUpdate(%s,'%s',%.1f,%d,'%s');",
                           coastActive ? "true" : "false",
                           safeSpot,
-                          d
+                          d,
+                          coastSide,
+                          safeRegion
                   );
                   evalJs(js);
               }
@@ -1165,7 +1438,8 @@ jobs:
                           if (len >= 0) {
                               sb.append("Content-Length: ").append(len).append("\r\n");
                           }
-                          sb.append("Cache-Control: no-cache\r\n");
+                          sb.append("Cache-Control: no-store, no-cache, must-revalidate\r\n");
+                          sb.append("Pragma: no-cache\r\n");
                           sb.append("Access-Control-Allow-Origin: *\r\n");
                           sb.append("Connection: close\r\n\r\n");
                           out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
