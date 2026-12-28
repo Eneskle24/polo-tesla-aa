@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+  />
+  <title>VW Polo Kokpit</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main id="app">
+    <!-- Sekme 1: 3D VW Polo -->
+    <section id="view-car" class="view active" aria-label="3D Araç Görünümü">
+      <div id="car-canvas-wrap"></div>
+
+      <div class="top-badge">
+        <span class="dot"></span>
+        <span>VW Polo 1.0 TSI</span>
+        <span class="badge-sep">•</span>
+        <span id="mode-pill-text">Park</span>
+      </div>
+
+      <div class="credit-tag">3D: Ddiaz Design (CC BY-NC-SA)</div>
+
+      <div id="car-loader" class="loader-overlay">
+        <div class="spinner"></div>
+        <div id="loader-text">3D Polo yükleniyor...</div>
+        <div class="progress-track">
+          <div id="loader-bar" class="progress-fill"></div>
+        </div>
+      </div>
+
+      <!-- Görünüm Modu: Park (Sol Çapraz) / Sürüş (Şeritli Arka) -->
+      <div class="floating-panel panel-left">
+        <button id="btn-mode-park" class="chip-btn active">Park</button>
+        <button id="btn-mode-drive" class="chip-btn">Sürüş</button>
+      </div>
+
+      <!-- Araç Kontrolleri -->
+      <div class="floating-panel panel-right">
+        <button id="btn-doors" class="chip-btn toggle-btn">Kapılar</button>
+        <button id="btn-trunk" class="chip-btn toggle-btn">Bagaj</button>
+        <button id="btn-theme" class="chip-btn toggle-btn">Tema: Oto</button>
+      </div>
+    </section>
+
+    <!-- Sekme 2: Şömine -->
+    <section id="view-fireplace" class="view" aria-label="Şömine Modu">
+      <video
+        id="fireplace-video"
+        src="../assets/video/somine.mp4"
+        loop
+        playsinline
+        preload="metadata"
+      ></video>
+
+      <div id="fireplace-controls" class="fp-overlay">
+        <button id="btn-fp-play" class="chip-btn active">Duraklat</button>
+        <button id="btn-fp-mute" class="chip-btn">Sesi Kapat</button>
+        <label class="vol-wrap">
+          <span>Ses</span>
+          <input id="fp-volume" type="range" min="0" max="1" step="0.05" value="0.85" />
+        </label>
+        <button id="btn-fp-zen" class="chip-btn">Sadece Ateş</button>
+      </div>
+    </section>
+
+    <!-- Sekme 3: Osuruk Modu (2D Üstten Koltuk Şeması) -->
+    <section id="view-fart" class="view" aria-label="Osuruk Modu">
+      <div class="fart-layout">
+        <div class="car-diagram-card">
+          <div class="diagram-hint">Koltuk seç (ön = net, arka = hafif yankılı)</div>
+
+          <svg id="seat-svg" viewBox="0 0 260 400" role="img" aria-label="VW Polo üstten koltuk şeması">
+            <!-- Aynalar -->
+            <rect x="26" y="138" width="22" height="14" rx="6" class="car-part" />
+            <rect x="212" y="138" width="22" height="14" rx="6" class="car-part" />
+
+            <!-- Gövde dış hat -->
+            <path
+              d="M66 36 Q130 16 194 36 Q216 44 216 74 L216 334 Q216 368 188 374 Q130 382 72 374 Q44 368 44 334 L44 74 Q44 44 66 36 Z"
+              class="car-outline"
+            />
+
+            <!-- Ön farlar -->
+            <path d="M58 46 Q82 36 102 44" class="car-lamp-front" />
+            <path d="M158 44 Q178 36 202 46" class="car-lamp-front" />
+
+            <!-- Ön cam -->
+            <path d="M62 126 Q130 108 198 126 L190 166 Q130 156 70 166 Z" class="car-glass" />
+
+            <!-- Arka cam -->
+            <path d="M72 316 Q130 326 188 316 L194 344 Q130 352 66 344 Z" class="car-glass" />
+
+            <!-- Arka stoplar -->
+            <path d="M58 362 Q82 370 102 365" class="car-lamp-rear" />
+            <path d="M158 365 Q178 370 202 362" class="car-lamp-rear" />
+
+            <!-- Direksiyon simgesi (Ön Sol) -->
+            <circle cx="94" cy="176" r="10" class="steering-icon" />
+
+            <!-- 4 Dokunmatik Koltuk -->
+            <g class="seat-zone" data-seat="FL" role="button" tabindex="0" aria-label="Ön Sol Koltuk">
+              <circle cx="94" cy="212" r="24" class="puff-ring" />
+              <rect x="64" y="182" width="60" height="60" rx="14" class="seat-box" />
+              <text x="94" y="210" class="seat-title">ÖN SOL</text>
+              <text x="94" y="226" class="seat-sub">Sürücü</text>
+            </g>
+
+            <g class="seat-zone" data-seat="FR" role="button" tabindex="0" aria-label="Ön Sağ Koltuk">
+              <circle cx="166" cy="212" r="24" class="puff-ring" />
+              <rect x="136" y="182" width="60" height="60" rx="14" class="seat-box" />
+              <text x="166" y="210" class="seat-title">ÖN SAĞ</text>
+              <text x="166" y="226" class="seat-sub">Yolcu</text>
+            </g>
+
+            <g class="seat-zone" data-seat="RL" role="button" tabindex="0" aria-label="Arka Sol Koltuk">
+              <circle cx="94" cy="284" r="24" class="puff-ring" />
+              <rect x="64" y="254" width="60" height="60" rx="14" class="seat-box" />
+              <text x="94" y="282" class="seat-title">ARKA</text>
+              <text x="94" y="298" class="seat-sub">Sol</text>
+            </g>
+
+            <g class="seat-zone" data-seat="RR" role="button" tabindex="0" aria-label="Arka Sağ Koltuk">
+              <circle cx="166" cy="284" r="24" class="puff-ring" />
+              <rect x="136" y="254" width="60" height="60" rx="14" class="seat-box" />
+              <text x="166" y="282" class="seat-title">ARKA</text>
+              <text x="166" y="298" class="seat-sub">Sağ</text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="fart-controls-card">
+          <div class="control-block">
+            <div class="control-label">Zamanlama</div>
+            <div class="segmented" id="delay-group">
+              <button class="seg-btn active" data-delay="0">Anında</button>
+              <button class="seg-btn" data-delay="5">5 sn</button>
+              <button class="seg-btn" data-delay="10">10 sn</button>
+              <button class="seg-btn" data-delay="15">15 sn</button>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="control-label">Efekt Seçimi</div>
+            <div class="segmented segmented-wrap" id="sound-group">
+              <button class="seg-btn active" data-sound="-1">Karışık</button>
+              <button class="seg-btn" data-sound="0">Efekt 1</button>
+              <button class="seg-btn" data-sound="1">Efekt 2</button>
+              <button class="seg-btn" data-sound="2">Efekt 3</button>
+              <button class="seg-btn" data-sound="3">Efekt 4</button>
+            </div>
+          </div>
+
+          <div class="control-block action-row">
+            <button id="btn-fart-random" class="primary-action">Rastgele Patlat</button>
+            <button id="btn-fart-cancel" class="danger-action hidden">Sayacı İptal Et</button>
+          </div>
+
+          <div id="fart-status" class="status-note">Hazır — bir koltuğa dokun.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tüm sekmelerde görünen aktif sayaç göstergesi -->
+    <div id="global-timer" class="global-timer hidden">
+      <span id="global-timer-text">Sürpriz: 5 sn</span>
+      <button id="btn-global-cancel">İptal</button>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </main>
+
+  <!-- Alt Menü (Tesla Tarzı Dock) -->
+  <nav id="bottom-dock" class="dock" aria-label="Ana Menü">
+    <button class="dock-btn active" data-tab="car">
+      <svg viewBox="0 0 24 24" class="dock-icon">
+        <path d="M5 14l1.6-4.5A2 2 0 018.5 8h7a2 2 0 011.9 1.5L19 14m-14 0h14m-14 0v4h2v-1.5h10V18h2v-4M7.5 14.5h.01M16.5 14.5h.01" />
+      </svg>
+      <span>3D Polo</span>
+    </button>
+
+    <button class="dock-btn" data-tab="fireplace">
+      <svg viewBox="0 0 24 24" class="dock-icon">
+        <path d="M12 3c.8 3.2 4.5 5 4.5 9.2A4.5 4.5 0 0112 16.7a4.5 4.5 0 01-4.5-4.5c0-1.6.7-3.1 1.6-4.2-.1 1.4.6 2.3 1.4 2.8.1-2.5.4-5.2 1.5-7.8zM5 20h14" />
+      </svg>
+      <span>Şömine</span>
+    </button>
+
+    <button class="dock-btn" data-tab="fart">
+      <svg viewBox="0 0 24 24" class="dock-icon">
+        <path d="M4 12h7a2.5 2.5 0 10-2.2-3.7M4 16h11.5a2.5 2.5 0 11-2.1 3.8M6 8h9a2 2 0 10-1.7-3" />
+      </svg>
+      <span>Osuruk Modu</span>
+    </button>
+  </nav>
+
+  <script src="bundle.js"></script>
+</body>
+</html>
