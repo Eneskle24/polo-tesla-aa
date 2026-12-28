@@ -1,97 +1,68 @@
-name: Polo Kokpit APK Derle
+name: Build Polo Kokpit APK
 
 on:
   push:
-    branches: [main]
+    branches: [ main, master ]
     paths:
       - 'web/**'
       - 'assets/**'
       - '.github/workflows/build.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
-  build-apk:
+  build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Depoyu indir
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Node.js 20 kur
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Java 17 kur
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Gradle 8.7 kur
-        uses: gradle/actions/setup-gradle@v4
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
         with:
-          gradle-version: '8.7'
+          node-version: '20'
 
-      - name: Web arayuzu ve Three.js paketle
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android Build-Tools and Platform
         run: |
-          mkdir -p android/app/src/main/assets/web android/app/src/main/assets/assets
-          npm init -y > /dev/null
-          npm install --no-audit --no-fund three@0.170.0 esbuild@0.24.0
-          ./node_modules/.bin/esbuild web/app.js \
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
+      - name: Bundle web/app.js with esbuild
+        run: |
+          mkdir -p /tmp/webbuild
+          cd /tmp/webbuild
+          npm init -y > /dev/null 2>&1
+          npm install three@0.170.0 esbuild@0.24.0 --no-audit --no-fund
+          npx esbuild "$GITHUB_WORKSPACE/web/app.js" \
             --bundle \
-            --minify \
-            --format=iife \
+            --format=esm \
             --target=es2020 \
-            --outfile=android/app/src/main/assets/web/bundle.js
-          cp web/index.html web/style.css android/app/src/main/assets/web/
-          cp -r assets/* android/app/src/main/assets/assets/
-          find android/app/src/main/assets -name ".gitkeep" -delete
+            --minify \
+            --outfile="$GITHUB_WORKSPACE/web/bundle.js"
 
-      - name: Somine videosunu Android uyumlu H.264 formatina cevir
+      - name: Create Android Project Scaffold
         run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg
-          fi
-          echo "=== Orijinal somine.mp4 bilgisi ==="
-          ffprobe -v error -show_entries stream=codec_type,codec_name,profile,pix_fmt,width,height -of default=noprint_wrappers=1 assets/video/somine.mp4 || true
-          ffmpeg -y -i assets/video/somine.mp4 \
-            -map 0:v:0 -map "0:a?" \
-            -vf "scale='min(1280,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2,fps=30" \
-            -c:v libx264 -profile:v main -level 3.1 -pix_fmt yuv420p \
-            -crf 24 -maxrate 3200k -bufsize 6400k \
-            -c:a aac -b:a 128k -ac 2 \
-            -movflags +faststart \
-            android/app/src/main/assets/assets/video/somine.mp4
-          echo "=== Donusturulmus somine.mp4 bilgisi ==="
-          ffprobe -v error -show_entries stream=codec_type,codec_name,profile,pix_fmt,width,height -of default=noprint_wrappers=1 android/app/src/main/assets/assets/video/somine.mp4 || true
-          ls -lh android/app/src/main/assets/assets/video/somine.mp4
+          mkdir -p app/src/main/java/com/enes/polokokpit
+          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/drawable
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/assets/web
+          mkdir -p app/src/main/assets/assets
 
-      - name: Android SDK hazirla
+          cp -r web/* app/src/main/assets/web/
+          cp -r assets/* app/src/main/assets/assets/
+
+      - name: Write Gradle Files
         run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          mkdir -p android
-          echo "sdk.dir=$SDK_ROOT" > android/local.properties
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
-          if [ -n "$SDKMANAGER" ]; then
-            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-            "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
-          fi
-
-      - name: Android proje dosyalarini olustur
-        run: |
-          mkdir -p android/app/src/main/java/com/enes/polokokpit \
-                   android/app/src/main/res/values \
-                   android/app/src/main/res/values-night \
-                   android/app/src/main/res/drawable \
-                   android/app/src/main/res/xml
-
-          cat <<'EOF' > android/settings.gradle
+          cat << 'EOF' > settings.gradle
           pluginManagement {
               repositories {
                   google()
@@ -110,19 +81,19 @@ jobs:
           include ':app'
           EOF
 
-          cat <<'EOF' > android/build.gradle
+          cat << 'EOF' > build.gradle
           plugins {
-              id 'com.android.application' version '8.5.2' apply false
+              id 'com.android.application' version '8.2.2' apply false
           }
           EOF
 
-          cat <<'EOF' > android/gradle.properties
+          cat << 'EOF' > gradle.properties
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
           android.useAndroidX=true
           android.nonTransitiveRClass=true
           EOF
 
-          cat <<'EOF' > android/app/build.gradle
+          cat << 'EOF' > app/build.gradle
           plugins {
               id 'com.android.application'
           }
@@ -132,11 +103,17 @@ jobs:
               compileSdk 34
 
               defaultConfig {
-                  applicationId 'com.enes.polokokpit'
+                  applicationId "com.enes.polokokpit"
                   minSdk 26
                   targetSdk 34
-                  versionCode 8
-                  versionName '1.7'
+                  versionCode 9
+                  versionName "1.8"
+              }
+
+              buildTypes {
+                  debug {
+                      minifyEnabled false
+                  }
               }
 
               compileOptions {
@@ -145,65 +122,52 @@ jobs:
               }
 
               androidResources {
-                  noCompress.addAll(['mp4', 'mp3', 'glb', 'wav'])
-              }
-
-              buildTypes {
-                  debug {
-                      minifyEnabled false
-                  }
+                  noCompress 'glb', 'mp4', 'mp3', 'wav'
               }
           }
 
           dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
               implementation 'androidx.car.app:app:1.4.0'
-              implementation 'androidx.car.app:app-projected:1.4.0'
-              implementation 'androidx.core:core:1.12.0'
-              implementation 'androidx.annotation:annotation:1.7.1'
+              implementation 'androidx.webkit:webkit:1.10.0'
           }
           EOF
 
-          cat <<'EOF' > android/app/src/main/res/xml/automotive_app_desc.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <automotiveApp>
-              <uses name="template" />
-          </automotiveApp>
-          EOF
-
-          cat <<'EOF' > android/app/src/main/AndroidManifest.xml
+      - name: Write AndroidManifest and Resources
+        run: |
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
               <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
               <uses-permission android:name="androidx.car.app.NAVIGATION_TEMPLATES" />
+              <uses-permission android:name="androidx.car.app.MAP_TEMPLATES" />
               <uses-permission android:name="androidx.car.app.ACCESS_SURFACE" />
 
-              <uses-feature android:glEsVersion="0x00020000" android:required="true" />
-              <uses-feature android:name="android.hardware.location.gps" android:required="false" />
-
               <application
-                  android:allowBackup="false"
-                  android:hardwareAccelerated="true"
-                  android:usesCleartextTraffic="true"
-                  android:icon="@drawable/ic_launcher"
+                  android:allowBackup="true"
                   android:label="Polo Kokpit"
-                  android:theme="@style/AppTheme">
+                  android:icon="@drawable/ic_launcher"
+                  android:supportsRtl="true"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@style/Theme.PoloKokpit">
 
                   <meta-data
                       android:name="com.google.android.gms.car.application"
                       android:resource="@xml/automotive_app_desc" />
+
                   <meta-data
                       android:name="androidx.car.app.minCarApiLevel"
-                      android:value="1" />
+                      android:value="2" />
 
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
-                      android:screenOrientation="sensorLandscape"
-                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+                      android:configChanges="orientation|screenSize|uiMode"
+                      android:theme="@style/Theme.PoloKokpit">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -212,10 +176,7 @@ jobs:
 
                   <service
                       android:name=".PoloCarService"
-                      android:enabled="true"
-                      android:exported="true"
-                      android:icon="@drawable/ic_launcher"
-                      android:label="Polo Kokpit">
+                      android:exported="true">
                       <intent-filter>
                           <action android:name="androidx.car.app.CarAppService" />
                           <category android:name="androidx.car.app.category.NAVIGATION" />
@@ -225,29 +186,25 @@ jobs:
           </manifest>
           EOF
 
-          cat <<'EOF' > android/app/src/main/res/values/styles.xml
+          cat << 'EOF' > app/src/main/res/xml/automotive_app_desc.xml
           <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
-                  <item name="android:windowBackground">#d4dde8</item>
-                  <item name="android:statusBarColor">#d4dde8</item>
-                  <item name="android:navigationBarColor">#eef2f7</item>
-              </style>
-          </resources>
+          <automotiveApp>
+              <uses name="template" />
+          </automotiveApp>
           EOF
 
-          cat <<'EOF' > android/app/src/main/res/values-night/styles.xml
+          cat << 'EOF' > app/src/main/res/values/styles.xml
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+              <style name="Theme.PoloKokpit" parent="Theme.AppCompat.NoActionBar">
                   <item name="android:windowBackground">#080b10</item>
                   <item name="android:statusBarColor">#080b10</item>
-                  <item name="android:navigationBarColor">#0d1117</item>
+                  <item name="android:navigationBarColor">#080b10</item>
               </style>
           </resources>
           EOF
 
-          cat <<'EOF' > android/app/src/main/res/drawable/ic_launcher.xml
+          cat << 'EOF' > app/src/main/res/drawable/ic_launcher.xml
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="108dp"
@@ -255,1353 +212,756 @@ jobs:
               android:viewportWidth="108"
               android:viewportHeight="108">
               <path
-                  android:fillColor="#0D1117"
+                  android:fillColor="#0B1220"
                   android:pathData="M0,0h108v108h-108z" />
               <path
-                  android:fillColor="#3B82F6"
-                  android:pathData="M54,18 A36,36 0 1,0 54,90 A36,36 0 1,0 54,18 Z" />
+                  android:fillColor="#2563EB"
+                  android:pathData="M54,18a36,36 0 1,0 0,72a36,36 0 1,0 0,-72zM54,26a28,28 0 1,1 0,56a28,28 0 1,1 0,-56z" />
               <path
-                  android:fillColor="#F2F4F7"
-                  android:pathData="M30,60 L37,43 C38.5,39.5 41.5,37.5 45,37.5 L63,37.5 C66.5,37.5 69.5,39.5 71,43 L78,60 L78,70 L71,70 L71,65 L37,65 L37,70 L30,70 Z M41,54 L67,54 L63,43.5 L45,43.5 Z" />
+                  android:fillColor="#F8FAFC"
+                  android:pathData="M36,64 L44,44 L64,44 L72,64 L66,64 L62,54 L46,54 L42,64 Z" />
           </vector>
           EOF
 
-          cat <<'EOF' > android/app/src/main/java/com/enes/polokokpit/PoloWebEngine.java
+      - name: Write Java Source Files
+        run: |
+          cat << 'EOF' > app/src/main/java/com/enes/polokokpit/PoloWebEngine.java
           package com.enes.polokokpit;
 
           import android.Manifest;
+          import android.annotation.SuppressLint;
           import android.content.Context;
           import android.content.SharedPreferences;
-          import android.content.pm.PackageInfo;
           import android.content.pm.PackageManager;
-          import android.content.res.AssetFileDescriptor;
-          import android.content.res.AssetManager;
-          import android.content.res.Configuration;
           import android.location.Location;
           import android.location.LocationListener;
           import android.location.LocationManager;
+          import android.net.Uri;
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
-          import android.util.Log;
-          import android.view.View;
-          import android.view.ViewGroup;
-          import android.view.ViewParent;
-          import android.webkit.ConsoleMessage;
           import android.webkit.JavascriptInterface;
-          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
 
+          import androidx.annotation.NonNull;
+          import androidx.core.content.ContextCompat;
+          import androidx.webkit.WebViewAssetLoader;
+
+          import org.json.JSONArray;
           import org.json.JSONObject;
 
-          import java.io.BufferedOutputStream;
           import java.io.BufferedReader;
           import java.io.File;
+          import java.io.FileInputStream;
           import java.io.FileOutputStream;
-          import java.io.IOException;
           import java.io.InputStream;
           import java.io.InputStreamReader;
-          import java.io.OutputStream;
-          import java.io.RandomAccessFile;
           import java.net.HttpURLConnection;
-          import java.net.InetAddress;
-          import java.net.InetSocketAddress;
-          import java.net.ServerSocket;
-          import java.net.Socket;
           import java.net.URL;
-          import java.net.URLDecoder;
+          import java.net.URLEncoder;
           import java.nio.charset.StandardCharsets;
+          import java.util.HashMap;
           import java.util.Locale;
-          import java.util.concurrent.CountDownLatch;
+          import java.util.Map;
           import java.util.concurrent.ExecutorService;
           import java.util.concurrent.Executors;
-          import java.util.concurrent.TimeUnit;
-          import java.util.concurrent.atomic.AtomicBoolean;
+          import java.util.zip.GZIPInputStream;
 
-          public class PoloWebEngine implements LocationListener {
-              private static final String TAG = "PoloKokpit";
-              private static final String PREFS_NAME = "polo_kokpit_prefs";
+          public class PoloWebEngine {
+              private static final String PREFS = "polo_kokpit_prefs";
               private static final String KEY_COLOR = "car_color_id";
-              private static final String KEY_VIDEO_TIME = "video_apk_update_time";
-              private static final String KEY_WX_CODE = "wx_code";
-              private static final String KEY_WX_TEMP = "wx_temp";
-              private static final String KEY_WX_IS_DAY = "wx_is_day";
-              private static final String KEY_WX_WIND = "wx_wind";
-              private static final String KEY_WX_TS = "wx_ts";
-              private static final String KEY_WX_LAT = "wx_lat";
-              private static final String KEY_WX_LON = "wx_lon";
+              private static final String ROADS_CACHE_FILE = "roads_cache.json";
 
-              private static final int PREFERRED_PORT = 28461;
-              private static final Object VIDEO_EXTRACT_LOCK = new Object();
+              private static final double COAST_ENTER_M = 280.0;
+              private static final double COAST_EXIT_M = 360.0;
+              private static final double MIN_HEADING_SPEED_MPS = 1.2;
+              private static final double MIN_HEADING_MOVE_M = 12.0;
 
-              private static final long WEATHER_REFRESH_MS = 15L * 60L * 1000L;
-              private static final long WEATHER_RETRY_MS = 2L * 60L * 1000L;
-              private static final float WEATHER_REFRESH_DIST_M = 5000f;
+              private static final long WEATHER_REFRESH_MS = 15 * 60 * 1000L;
+              private static final double WEATHER_MOVE_M = 3000.0;
 
-              private static final class CoastSegment {
-                  final String region;
-                  final double[][] points;
-                  final String[] names;
-                  final double enterM;
-                  final double exitM;
+              private static final int OVERPASS_RADIUS_M = 600;
+              private static final double OVERPASS_MIN_MOVE_M = 350.0;
+              private static final long OVERPASS_COOLDOWN_MS = 15_000L;
 
-                  CoastSegment(String region, double[][] points, String[] names, double enterM, double exitM) {
-                      this.region = region;
-                      this.points = points;
-                      this.names = names;
-                      this.enterM = enterM;
-                      this.exitM = exitM;
-                  }
-              }
-
-              // TUM HATLAR "SU SAG TARAFTA KALACAK" YONDE SIRALANMISTIR.
-              // Arac ayni yonde gidiyorsa deniz SAG (-1), ters yonde gidiyorsa deniz SOL (+1) olur.
-              private static final CoastSegment[] COAST_SEGMENTS = {
-                      // 1. Avrupa Bogaz (Guney -> Kuzey, Bogaz doguda = SAG)
-                      new CoastSegment(
-                              "Boğaz",
-                              new double[][]{
-                                      {41.0222, 28.9765}, {41.0265, 28.9835}, {41.0305, 28.9905}, {41.0338, 28.9942},
-                                      {41.0392, 29.0005}, {41.0424, 29.0074}, {41.0477, 29.0266}, {41.0575, 29.0355},
-                                      {41.0677, 29.0434}, {41.0766, 29.0442}, {41.0812, 29.0518}, {41.0850, 29.0568},
-                                      {41.0955, 29.0542}, {41.1068, 29.0565}, {41.1135, 29.0572}, {41.1170, 29.0622},
-                                      {41.1228, 29.0706}, {41.1322, 29.0630}, {41.1380, 29.0578}, {41.1476, 29.0558},
-                                      {41.1586, 29.0482}, {41.1670, 29.0568}, {41.1815, 29.0748}, {41.2116, 29.1095},
-                                      {41.2330, 29.1128}
-                              },
-                              new String[]{
-                                      "Karaköy", "Tophane", "Fındıklı", "Kabataş",
-                                      "Dolmabahçe", "Beşiktaş", "Ortaköy", "Kuruçeşme",
-                                      "Arnavutköy", "Bebek", "Aşiyan", "Rumelihisarı",
-                                      "Baltalimanı", "Emirgan", "İstinye", "İstinye",
-                                      "Yeniköy", "Kalender", "Tarabya", "Kireçburnu",
-                                      "Büyükdere", "Sarıyer", "Rumelikavağı", "Garipçe",
-                                      "Rumelifeneri"
-                              },
-                              350.0, 460.0
-                      ),
-                      // 2. Anadolu Bogaz (Kuzey -> Guney, Bogaz batida = SAG)
-                      new CoastSegment(
-                              "Boğaz",
-                              new double[][]{
-                                      {41.2038, 29.1310}, {41.1743, 29.0885}, {41.1510, 29.0865}, {41.1342, 29.0928},
-                                      {41.1170, 29.0938}, {41.1066, 29.0820}, {41.0998, 29.0660}, {41.0818, 29.0665},
-                                      {41.0745, 29.0585}, {41.0645, 29.0522}, {41.0507, 29.0514}, {41.0427, 29.0398},
-                                      {41.0365, 29.0298}, {41.0268, 29.0152}, {41.0203, 29.0072}, {41.0108, 29.0110}
-                              },
-                              new String[]{
-                                      "Poyrazköy", "Anadolukavağı", "Umuryeri", "Beykoz",
-                                      "Paşabahçe", "Çubuklu", "Kanlıca", "Anadoluhisarı",
-                                      "Kandilli", "Vaniköy", "Çengelköy", "Beylerbeyi",
-                                      "Kuzguncuk", "Üsküdar", "Salacak", "Harem"
-                              },
-                              350.0, 460.0
-                      ),
-                      // 3. Avrupa Marmara (Bati -> Dogu, Marmara guneyde = SAG)
-                      new CoastSegment(
-                              "Marmara",
-                              new double[][]{
-                                      {41.0715, 28.2485}, {41.0545, 28.3680}, {41.0248, 28.4770}, {41.0120, 28.5320},
-                                      {41.0135, 28.5630}, {40.9980, 28.5930}, {40.9780, 28.6100}, {40.9655, 28.6450},
-                                      {40.9665, 28.6720}, {40.9765, 28.7200}, {40.9800, 28.7320}, {40.9800, 28.7650},
-                                      {40.9720, 28.7875}, {40.9562, 28.8260}, {40.9570, 28.8425}, {40.9718, 28.8615},
-                                      {40.9756, 28.8772}, {40.9825, 28.8965}, {40.9895, 28.9125}, {40.9935, 28.9265},
-                                      {40.9980, 28.9405}, {41.0032, 28.9540}, {41.0020, 28.9675}, {41.0038, 28.9835},
-                                      {41.0168, 28.9858}, {41.0176, 28.9725}
-                              },
-                              new String[]{
-                                      "Silivri", "Selimpaşa", "Kumburgaz", "Güzelce",
-                                      "Büyükçekmece", "Albatros", "Gürpınar", "Beylikdüzü",
-                                      "Yakuplu", "Ambarlı", "Avcılar", "Küçükçekmece",
-                                      "Florya", "Yeşilköy", "Yeşilyurt", "Ataköy",
-                                      "Bakırköy", "Zeytinburnu", "Kazlıçeşme", "Yedikule",
-                                      "Samatya", "Yenikapı", "Kumkapı", "Ahırkapı",
-                                      "Sarayburnu", "Eminönü"
-                              },
-                              450.0, 580.0
-                      ),
-                      // 4. Anadolu Marmara (Kuzeybati -> Guneydogu, Marmara guneybatida = SAG)
-                      new CoastSegment(
-                              "Marmara",
-                              new double[][]{
-                                      {41.0108, 29.0110}, {40.9990, 29.0165}, {40.9912, 29.0225}, {40.9795, 29.0235},
-                                      {40.9768, 29.0385}, {40.9662, 29.0372}, {40.9635, 29.0595}, {40.9565, 29.0770},
-                                      {40.9502, 29.0935}, {40.9410, 29.1105}, {40.9355, 29.1195}, {40.9225, 29.1265},
-                                      {40.9140, 29.1325}, {40.9032, 29.1555}, {40.8960, 29.1715}, {40.8880, 29.1865},
-                                      {40.8738, 29.2280}, {40.8615, 29.2610}, {40.8400, 29.2915}, {40.8165, 29.3025},
-                                      {40.8118, 29.3180}
-                              },
-                              new String[]{
-                                      "Harem", "Haydarpaşa", "Kadıköy", "Moda",
-                                      "Kalamış", "Fenerbahçe", "Caddebostan", "Suadiye",
-                                      "Bostancı", "Küçükyalı", "İdealtepe", "Maltepe",
-                                      "Maltepe Sahil", "Dragos", "Atalar", "Kartal",
-                                      "Pendik", "Kaynarca", "İçmeler", "Tuzla Sahil",
-                                      "Tuzla Marina"
-                              },
-                              450.0, 580.0
-                      ),
-                      // 5. Halic Guney (Eminonu -> Eyupsultan, su kuzeydoguda = SAG)
-                      new CoastSegment(
-                              "Haliç",
-                              new double[][]{
-                                      {41.0180, 28.9708}, {41.0238, 28.9615}, {41.0274, 28.9552}, {41.0295, 28.9502},
-                                      {41.0318, 28.9462}, {41.0392, 28.9412}, {41.0468, 28.9382}
-                              },
-                              new String[]{
-                                      "Eminönü", "Unkapanı", "Cibali", "Fener",
-                                      "Balat", "Ayvansaray", "Eyüpsultan"
-                              },
-                              280.0, 380.0
-                      ),
-                      // 6. Halic Kuzey (Sutluce -> Karakoy, su guneybatida = SAG)
-                      new CoastSegment(
-                              "Haliç",
-                              new double[][]{
-                                      {41.0495, 28.9422}, {41.0432, 28.9472}, {41.0390, 28.9518},
-                                      {41.0320, 28.9625}, {41.0268, 28.9685}, {41.0222, 28.9765}
-                              },
-                              new String[]{
-                                      "Sütlüce", "Halıcıoğlu", "Hasköy",
-                                      "Kasımpaşa", "Azapkapı", "Karaköy"
-                              },
-                              280.0, 380.0
-                      ),
-                      // 7. Karadeniz Avrupa - Kilyos / Kumkoy (Dogu -> Bati, su kuzeyde = SAG)
-                      new CoastSegment(
-                              "Karadeniz",
-                              new double[][]{
-                                      {41.2360, 29.1060}, {41.2512, 29.0695}, {41.2508, 29.0355},
-                                      {41.2465, 28.9990}, {41.2528, 28.9765}
-                              },
-                              new String[]{
-                                      "Rumelifeneri", "Demirciköy", "Kilyos",
-                                      "Gümüşdere", "Kısırkaya"
-                              },
-                              480.0, 620.0
-                      ),
-                      // 8. Karadeniz Avrupa - Karaburun (Dogu -> Bati, su kuzeyde = SAG)
-                      new CoastSegment(
-                              "Karadeniz",
-                              new double[][]{
-                                      {41.3340, 28.7320}, {41.3485, 28.6850}, {41.3410, 28.6100}
-                              },
-                              new String[]{
-                                      "Yeniköy", "Karaburun", "Ormanlı"
-                              },
-                              480.0, 620.0
-                      ),
-                      // 9. Karadeniz Anadolu - Agva / Sile / Riva (Dogu -> Bati, su kuzeyde = SAG)
-                      new CoastSegment(
-                              "Karadeniz",
-                              new double[][]{
-                                      {41.1400, 29.8510}, {41.1550, 29.7270}, {41.1630, 29.6870}, {41.1760, 29.6120},
-                                      {41.1750, 29.5920}, {41.1860, 29.5010}, {41.1960, 29.4320}, {41.1980, 29.3920},
-                                      {41.2160, 29.3180}, {41.2240, 29.2180}, {41.2160, 29.1535}
-                              },
-                              new String[]{
-                                      "Ağva", "Akçakese", "Kabakoz", "Şile",
-                                      "Kumbaba", "Sofular", "Sahilköy", "Doğancılı",
-                                      "Karakiraz", "Riva", "Anadolufeneri"
-                              },
-                              480.0, 620.0
-                      )
-              };
-
-              private final Context uiContext;
-              private final Context appContext;
-              private final Runnable permissionRequester;
-              private final Handler mainHandler;
-              private final SharedPreferences prefs;
+              private final Context context;
+              private final WebView webView;
+              private final Handler mainHandler = new Handler(Looper.getMainLooper());
+              private final ExecutorService executor = Executors.newSingleThreadExecutor();
               private final LocationManager locationManager;
-              private final ExecutorService netExecutor = Executors.newSingleThreadExecutor();
-              private final AtomicBoolean weatherFetching = new AtomicBoolean(false);
+              private final PermissionRequester permissionRequester;
 
-              private WebView webView;
-              private LocalAssetServer localServer;
-              private Boolean forcedDarkMode = null;
+              private boolean pageReady = false;
+              private boolean lastDarkMode = true;
+              private boolean locationStarted = false;
 
-              private volatile double lastKmh = 0.0;
-              private volatile float lastAccuracy = 0f;
-              private volatile long lastFixTimeMs = 0L;
-              private boolean gpsListening = false;
-              private boolean netListening = false;
+              private Location lastHeadingLoc = null;
+              private double lastHeadingDeg = Double.NaN;
+              private Location lastKnownLoc = null;
 
-              private boolean hasPrevHeadingLoc = false;
-              private double prevHeadingLat = 0.0;
-              private double prevHeadingLon = 0.0;
-              private volatile double lastHeadingDeg = Double.NaN;
+              private boolean lastCoastActive = false;
+              private String lastCoastSpot = "";
+              private double lastCoastDistM = -1;
+              private int lastCoastSide = -1;
+              private String lastCoastRegion = "Boğaz";
 
-              private volatile boolean coastActive = false;
-              private volatile String coastSpot = "";
-              private volatile String coastRegion = "Boğaz";
-              private volatile int coastSide = -1; // -1 = sag, 1 = sol
-              private volatile double coastDistM = -1.0;
+              private long lastWeatherMs = 0L;
+              private Location lastWeatherLoc = null;
+              private int lastWxCode = -1;
+              private double lastWxTemp = 0.0;
+              private int lastWxIsDay = 1;
+              private double lastWxWind = 0.0;
 
-              private volatile int wxCode = -1;
-              private volatile double wxTemp = Double.NaN;
-              private volatile int wxIsDay = 1;
-              private volatile double wxWind = 0.0;
-              private volatile long wxUpdatedMs = 0L;
-              private volatile long wxLastAttemptMs = 0L;
-              private volatile double wxLat = Double.NaN;
-              private volatile double wxLon = Double.NaN;
+              private long lastOverpassMs = 0L;
+              private Location lastOverpassLoc = null;
+              private boolean overpassInFlight = false;
+              private String lastRoadsJson = null;
 
-              private final LocationListener netEnvListener = new LocationListener() {
-                  @Override
-                  public void onLocationChanged(Location location) {
-                      if (location == null) return;
-                      long gpsAge = System.currentTimeMillis() - lastFixTimeMs;
-                      if (lastFixTimeMs == 0L || gpsAge > 10000L) {
-                          updateEnvFromLocation(location, false);
-                      }
+              public interface PermissionRequester {
+                  void onRequestLocationPermission();
+              }
+
+              private static class CoastSegment {
+                  final String region;
+                  final double[][] pts;
+                  final String[] names;
+                  CoastSegment(String region, double[][] pts, String[] names) {
+                      this.region = region;
+                      this.pts = pts;
+                      this.names = names;
                   }
+              }
 
-                  @Override
-                  @SuppressWarnings("deprecation")
-                  public void onStatusChanged(String provider, int status, Bundle extras) {}
-
-                  @Override
-                  public void onProviderEnabled(String provider) {}
-
-                  @Override
-                  public void onProviderDisabled(String provider) {}
+              // Tüm segment noktaları "su sağda kalacak" yönde sıralanmıştır
+              private static final CoastSegment[] COAST_SEGMENTS = new CoastSegment[] {
+                  // Boğaz - Avrupa Yakası (kuzey -> güney)
+                  new CoastSegment("Boğaz", new double[][] {
+                      {41.1862, 29.0762}, {41.1705, 29.0558}, {41.1476, 29.0544},
+                      {41.1325, 29.0588}, {41.1168, 29.0598}, {41.1045, 29.0556},
+                      {41.0846, 29.0568}, {41.0772, 29.0442}, {41.0695, 29.0434},
+                      {41.0598, 29.0352}, {41.0478, 29.0268}, {41.0422, 29.0065},
+                      {41.0365, 28.9965}, {41.0282, 28.9852}, {41.0226, 28.9766}
+                  }, new String[] {
+                      "Sarıyer", "Büyükdere", "Tarabya",
+                      "Yeniköy", "İstinye", "Emirgan",
+                      "Rumeli Hisarı", "Bebek", "Arnavutköy",
+                      "Kuruçeşme", "Ortaköy", "Beşiktaş",
+                      "Dolmabahçe", "Kabataş", "Karaköy"
+                  }),
+                  // Boğaz - Anadolu Yakası (güney -> kuzey)
+                  new CoastSegment("Boğaz", new double[][] {
+                      {41.0258, 29.0068}, {41.0332, 29.0245}, {41.0448, 29.0382},
+                      {41.0582, 29.0504}, {41.0668, 29.0595}, {41.0818, 29.0672},
+                      {41.0985, 29.0654}, {41.1195, 29.0852}, {41.1362, 29.0928}
+                  }, new String[] {
+                      "Üsküdar", "Kuzguncuk", "Beylerbeyi",
+                      "Çengelköy", "Kandilli", "Anadolu Hisarı",
+                      "Kanlıca", "Çubuklu", "Beykoz"
+                  }),
+                  // Haliç - Kuzey Yakası (Eminönü/Karaköy -> Kağıthane)
+                  new CoastSegment("Haliç", new double[][] {
+                      {41.0226, 28.9766}, {41.0278, 28.9692}, {41.0342, 28.9612},
+                      {41.0405, 28.9538}, {41.0485, 28.9472}, {41.0575, 28.9455}
+                  }, new String[] {
+                      "Karaköy", "Azapkapı", "Kasımpaşa",
+                      "Hasköy", "Sütlüce", "Kağıthane"
+                  }),
+                  // Haliç - Güney Yakası (Eyüp -> Eminönü)
+                  new CoastSegment("Haliç", new double[][] {
+                      {41.0488, 28.9382}, {41.0398, 28.9445}, {41.0315, 28.9488},
+                      {41.0248, 28.9578}, {41.0185, 28.9682}, {41.0172, 28.9722}
+                  }, new String[] {
+                      "Eyüpsultan", "Feshane", "Balat",
+                      "Fener", "Cibali", "Eminönü"
+                  }),
+                  // Marmara - Avrupa Sahil (Sarayburnu -> Büyükçekmece)
+                  new CoastSegment("Marmara", new double[][] {
+                      {41.0115, 28.9838}, {41.0018, 28.9725}, {40.9968, 28.9548},
+                      {40.9912, 28.9328}, {40.9862, 28.9125}, {40.9788, 28.8842},
+                      {40.9742, 28.8598}, {40.9648, 28.8282}, {40.9615, 28.7988},
+                      {40.9752, 28.7422}, {40.9968, 28.6852}, {41.0122, 28.6152}
+                  }, new String[] {
+                      "Sarayburnu", "Cankurtaran", "Kumkapı",
+                      "Samatya", "Zeytinburnu", "Bakırköy",
+                      "Yeşilköy", "Florya", "Menekşe",
+                      "Avcılar", "Beylikdüzü", "Büyükçekmece"
+                  }),
+                  // Marmara - Anadolu Sahil (Tuzla -> Üsküdar)
+                  new CoastSegment("Marmara", new double[][] {
+                      {40.8162, 29.2982}, {40.8652, 29.2582}, {40.8882, 29.2122},
+                      {40.9162, 29.1582}, {40.9462, 29.1082}, {40.9588, 29.0828},
+                      {40.9628, 29.0642}, {40.9698, 29.0488}, {40.9818, 29.0352},
+                      {40.9922, 29.0232}, {41.0085, 29.0068}, {41.0258, 29.0068}
+                  }, new String[] {
+                      "Tuzla", "Pendik", "Kartal",
+                      "Maltepe", "Küçükyalı", "Bostancı",
+                      "Suadiye", "Caddebostan", "Fenerbahçe",
+                      "Kadıköy", "Harem", "Üsküdar"
+                  }),
+                  // Karadeniz - Kilyos / Rumelifeneri
+                  new CoastSegment("Karadeniz", new double[][] {
+                      {41.2368, 29.1128}, {41.2468, 29.0822}, {41.2512, 29.0518},
+                      {41.2495, 29.0225}, {41.2412, 28.9958}
+                  }, new String[] {
+                      "Rumelifeneri", "Demirciköy", "Kilyos",
+                      "Gümüşdere", "Kısırkaya"
+                  }),
+                  // Karadeniz - Riva / Şile
+                  new CoastSegment("Karadeniz", new double[][] {
+                      {41.2248, 29.2188}, {41.2022, 29.3422}, {41.1818, 29.4882},
+                      {41.1782, 29.6122}, {41.1248, 29.8522}
+                  }, new String[] {
+                      "Riva", "Sahilköy", "Karacaköy",
+                      "Şile", "Ağva"
+                  })
               };
 
-              private final Runnable gpsHeartbeat = new Runnable() {
-                  @Override
-                  public void run() {
-                      long age = System.currentTimeMillis() - lastFixTimeMs;
-                      if (lastFixTimeMs > 0 && age > 5500) {
-                          lastKmh = 0.0;
-                          pushGpsToJs(0.0, false, 0f);
-                      } else if (!hasFineLocation()) {
-                          pushGpsToJs(0.0, false, 0f);
-                      }
-                      mainHandler.postDelayed(this, 1500);
-                  }
-              };
-
-              public PoloWebEngine(Context uiContext, Runnable permissionRequester) {
-                  this.uiContext = uiContext;
-                  this.appContext = uiContext.getApplicationContext();
+              @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
+              public PoloWebEngine(Context context, WebView webView, PermissionRequester permissionRequester) {
+                  this.context = context.getApplicationContext();
+                  this.webView = webView;
                   this.permissionRequester = permissionRequester;
-                  this.mainHandler = new Handler(Looper.getMainLooper());
-                  this.prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-                  this.locationManager = (LocationManager) appContext.getSystemService(Context.LOCATION_SERVICE);
-                  loadCachedWeather();
-              }
+                  this.locationManager = (LocationManager) this.context.getSystemService(Context.LOCATION_SERVICE);
 
-              private void loadCachedWeather() {
-                  wxUpdatedMs = prefs.getLong(KEY_WX_TS, 0L);
-                  if (wxUpdatedMs > 0L) {
-                      wxCode = prefs.getInt(KEY_WX_CODE, -1);
-                      wxTemp = Double.longBitsToDouble(prefs.getLong(KEY_WX_TEMP, Double.doubleToRawLongBits(Double.NaN)));
-                      wxIsDay = prefs.getInt(KEY_WX_IS_DAY, 1);
-                      wxWind = Double.longBitsToDouble(prefs.getLong(KEY_WX_WIND, Double.doubleToRawLongBits(0.0)));
-                      wxLat = Double.longBitsToDouble(prefs.getLong(KEY_WX_LAT, Double.doubleToRawLongBits(Double.NaN)));
-                      wxLon = Double.longBitsToDouble(prefs.getLong(KEY_WX_LON, Double.doubleToRawLongBits(Double.NaN)));
-                  }
-              }
+                  loadRoadsCacheFromDisk();
 
-              public View createView() {
-                  File videoFile = new File(appContext.getFilesDir(), "somine.mp4");
-                  localServer = new LocalAssetServer(appContext.getAssets(), videoFile, prefs, getApkUpdateTime());
-                  int port = localServer.start();
-                  if (port <= 0) {
-                      Log.e(TAG, "Local server baslatilamadi");
-                  }
-
-                  WebView.setWebContentsDebuggingEnabled(true);
-                  webView = new WebView(uiContext);
-                  webView.setFocusable(true);
-                  webView.setFocusableInTouchMode(true);
-                  webView.clearCache(true);
-                  applyWebViewBackground(uiContext.getResources().getConfiguration());
+                  WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
+                          .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this.context))
+                          .build();
 
                   WebSettings settings = webView.getSettings();
                   settings.setJavaScriptEnabled(true);
                   settings.setDomStorageEnabled(true);
-                  settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+                  settings.setDatabaseEnabled(true);
                   settings.setMediaPlaybackRequiresUserGesture(false);
                   settings.setAllowFileAccess(false);
                   settings.setAllowContentAccess(false);
-                  settings.setUseWideViewPort(true);
-                  settings.setLoadWithOverviewMode(true);
+                  settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
                   settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
+                  webView.clearCache(true);
+                  webView.setBackgroundColor(0xFF080B10);
                   webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
-
-                  webView.setWebChromeClient(new WebChromeClient() {
-                      @Override
-                      public boolean onConsoleMessage(ConsoleMessage msg) {
-                          Log.d(TAG, msg.message() + " (" + msg.sourceId() + ":" + msg.lineNumber() + ")");
-                          return true;
-                      }
-                  });
 
                   webView.setWebViewClient(new WebViewClient() {
                       @Override
-                      public void onPageFinished(WebView view, String url) {
-                          super.onPageFinished(view, url);
-                          pushGpsToJs(lastKmh, lastFixTimeMs > 0, lastAccuracy);
-                          pushCoastToJs();
-                          pushWeatherToJs();
-                          if (forcedDarkMode != null) {
-                              applyDarkMode(forcedDarkMode);
-                          }
-                      }
-                  });
-
-                  if (port > 0) {
-                      webView.loadUrl("http://127.0.0.1:" + port + "/web/index.html");
-                  }
-                  return webView;
-              }
-
-              public View getWebView() {
-                  return webView;
-              }
-
-              public void applyDarkMode(boolean isDark) {
-                  this.forcedDarkMode = isDark;
-                  int bgColor = isDark ? 0xFF080B10 : 0xFFD4DDE8;
-                  if (webView != null) {
-                      webView.setBackgroundColor(bgColor);
-                  }
-                  String mode = isDark ? "dark" : "light";
-                  String js = "if(window.__setCarDarkMode){window.__setCarDarkMode(" + isDark + ");}"
-                          + "else if(window.__setTheme){window.__setTheme('" + mode + "');}"
-                          + "else{document.documentElement.setAttribute('data-theme','" + mode + "');"
-                          + "document.body&&document.body.classList.toggle('dark'," + isDark + ");"
-                          + "document.body&&document.body.classList.toggle('light'," + (!isDark) + ");}";
-                  evalJs(js);
-              }
-
-              public void evalJs(String js) {
-                  mainHandler.post(() -> {
-                      if (webView != null) {
-                          webView.evaluateJavascript(js, null);
-                      }
-                  });
-              }
-
-              private long getApkUpdateTime() {
-                  try {
-                      PackageInfo pi = appContext.getPackageManager().getPackageInfo(appContext.getPackageName(), 0);
-                      return pi.lastUpdateTime;
-                  } catch (Exception e) {
-                      return 0L;
-                  }
-              }
-
-              public boolean hasFineLocation() {
-                  return appContext.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                          == PackageManager.PERMISSION_GRANTED;
-              }
-
-              private boolean hasAnyLocation() {
-                  return hasFineLocation()
-                          || appContext.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
-                          == PackageManager.PERMISSION_GRANTED;
-              }
-
-              public void onPermissionResult() {
-                  if (hasFineLocation()) {
-                      startGpsUpdates();
-                  } else if (hasAnyLocation()) {
-                      seedEnvFromCoarseLocation();
-                  }
-                  pushGpsToJs(lastKmh, lastFixTimeMs > 0, lastAccuracy);
-              }
-
-              @SuppressWarnings("MissingPermission")
-              private void seedEnvFromCoarseLocation() {
-                  if (locationManager == null || !hasAnyLocation()) return;
-                  try {
-                      Location net = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
-                      if (net != null) {
-                          updateEnvFromLocation(net, false);
-                      }
-                      if (!netListening && locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                          locationManager.requestLocationUpdates(
-                                  LocationManager.NETWORK_PROVIDER,
-                                  10000L,
-                                  50f,
-                                  netEnvListener,
-                                  Looper.getMainLooper()
-                          );
-                          netListening = true;
-                      }
-                  } catch (Exception ignored) {
-                  }
-              }
-
-              @SuppressWarnings("MissingPermission")
-              public void startGpsUpdates() {
-                  if (locationManager == null) return;
-                  if (!hasFineLocation()) {
-                      if (hasAnyLocation()) seedEnvFromCoarseLocation();
-                      return;
-                  }
-                  if (!gpsListening) {
-                      try {
-                          if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                              locationManager.requestLocationUpdates(
-                                      LocationManager.GPS_PROVIDER,
-                                      500L,
-                                      0f,
-                                      this,
-                                      Looper.getMainLooper()
-                              );
-                              gpsListening = true;
-                              Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
-                              if (last != null) {
-                                  updateEnvFromLocation(last, true);
-                                  if (System.currentTimeMillis() - last.getTime() < 8000L) {
-                                      handleLocation(last);
+                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                          WebResourceResponse resp = assetLoader.shouldInterceptRequest(request.getUrl());
+                          if (resp != null) {
+                              String path = request.getUrl().getPath();
+                              if (path != null && (path.endsWith(".js") || path.endsWith(".html") || path.endsWith(".css"))) {
+                                  Map<String, String> headers = new HashMap<>();
+                                  if (resp.getResponseHeaders() != null) {
+                                      headers.putAll(resp.getResponseHeaders());
                                   }
+                                  headers.put("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+                                  resp.setResponseHeaders(headers);
                               }
-                          } else {
-                              pushGpsToJs(0.0, false, 0f);
                           }
-                      } catch (Exception e) {
-                          Log.e(TAG, "GPS baslatma hatasi: " + e.getMessage());
+                          return resp;
                       }
-                  }
-                  seedEnvFromCoarseLocation();
+
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          pageReady = true;
+                          pushDarkMode(lastDarkMode);
+                          if (lastKnownLoc != null) {
+                              float kmh = lastKnownLoc.hasSpeed() ? Math.max(0f, lastKnownLoc.getSpeed() * 3.6f) : 0f;
+                              pushGpsUpdate(kmh, true, lastKnownLoc.getAccuracy(), "granted");
+                              pushGpsPose(lastKnownLoc, kmh);
+                              updateCoastAndWeather(lastKnownLoc);
+                          } else {
+                              String perm = hasLocationPermission() ? "granted" : "denied";
+                              pushGpsUpdate(0f, false, 0f, perm);
+                          }
+                          if (lastWxCode >= 0) {
+                              pushWeatherUpdate(lastWxCode, lastWxTemp, lastWxIsDay, lastWxWind, lastWeatherMs);
+                          }
+                          if (lastRoadsJson != null && !lastRoadsJson.isEmpty()) {
+                              pushRoadsUpdate(lastRoadsJson);
+                          }
+                      }
+                  });
+
+                  webView.loadUrl("https://appassets.androidplatform.net/assets/web/index.html");
+                  startLocationUpdates();
               }
 
-              private void stopGpsUpdates() {
-                  if (locationManager == null) return;
-                  if (gpsListening) {
+              public boolean hasLocationPermission() {
+                  return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                          || ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+              }
+
+              @SuppressLint("MissingPermission")
+              public void startLocationUpdates() {
+                  if (locationStarted || locationManager == null || !hasLocationPermission()) return;
+                  try {
+                      if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                          locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 1.0f, locationListener, Looper.getMainLooper());
+                      }
+                      if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                          locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 5.0f, locationListener, Looper.getMainLooper());
+                      }
+                      Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                      if (last == null) last = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
+                      if (last != null) {
+                          handleNewLocation(last);
+                      }
+                      locationStarted = true;
+                  } catch (Exception ignored) { }
+              }
+
+              private final LocationListener locationListener = new LocationListener() {
+                  @Override
+                  public void onLocationChanged(@NonNull Location location) {
+                      handleNewLocation(location);
+                  }
+                  @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
+                  @Override public void onProviderEnabled(@NonNull String provider) {}
+                  @Override public void onProviderDisabled(@NonNull String provider) {}
+              };
+
+              private void handleNewLocation(Location loc) {
+                  lastKnownLoc = loc;
+
+                  if (loc.hasBearing() && loc.hasSpeed() && loc.getSpeed() >= MIN_HEADING_SPEED_MPS) {
+                      lastHeadingDeg = normalizeDeg(loc.getBearing());
+                      lastHeadingLoc = new Location(loc);
+                  } else if (lastHeadingLoc == null) {
+                      lastHeadingLoc = new Location(loc);
+                  } else {
+                      float moved = lastHeadingLoc.distanceTo(loc);
+                      if (moved >= MIN_HEADING_MOVE_M) {
+                          lastHeadingDeg = normalizeDeg(lastHeadingLoc.bearingTo(loc));
+                          lastHeadingLoc = new Location(loc);
+                      }
+                  }
+
+                  float kmh = loc.hasSpeed() ? Math.max(0f, loc.getSpeed() * 3.6f) : 0f;
+                  pushGpsUpdate(kmh, true, loc.getAccuracy(), "granted");
+                  pushGpsPose(loc, kmh);
+                  updateCoastAndWeather(loc);
+                  maybeFetchOverpassRoads(loc);
+              }
+
+              private void updateCoastAndWeather(Location loc) {
+                  double bestDist = Double.MAX_VALUE;
+                  String bestSpot = "";
+                  String bestRegion = "Boğaz";
+                  int bestSide = lastCoastSide;
+                  float[] tmp = new float[2];
+
+                  for (CoastSegment seg : COAST_SEGMENTS) {
+                      for (int i = 0; i < seg.pts.length; i++) {
+                          Location.distanceBetween(loc.getLatitude(), loc.getLongitude(), seg.pts[i][0], seg.pts[i][1], tmp);
+                          if (tmp[0] < bestDist) {
+                              bestDist = tmp[0];
+                              bestSpot = seg.names[i];
+                              bestRegion = seg.region;
+
+                              int prevIdx = Math.max(0, i - 1);
+                              int nextIdx = Math.min(seg.pts.length - 1, i + 1);
+                              Location.distanceBetween(
+                                      seg.pts[prevIdx][0], seg.pts[prevIdx][1],
+                                      seg.pts[nextIdx][0], seg.pts[nextIdx][1],
+                                      tmp
+                              );
+                              double segBearing = normalizeDeg(tmp[1]);
+                              if (!Double.isNaN(lastHeadingDeg)) {
+                                  double delta = Math.abs(shortestAngleDiff(lastHeadingDeg, segBearing));
+                                  bestSide = delta <= 90.0 ? -1 : 1; // -1 sağ (-X), 1 sol (+X)
+                              } else {
+                                  bestSide = -1;
+                              }
+                          }
+                      }
+                  }
+
+                  boolean active;
+                  if (lastCoastActive) {
+                      active = bestDist <= COAST_EXIT_M;
+                  } else {
+                      active = bestDist <= COAST_ENTER_M;
+                  }
+
+                  boolean changed = (active != lastCoastActive)
+                          || (bestSide != lastCoastSide)
+                          || !bestRegion.equals(lastCoastRegion)
+                          || !bestSpot.equals(lastCoastSpot);
+
+                  lastCoastActive = active;
+                  lastCoastSpot = active ? bestSpot : "";
+                  lastCoastDistM = bestDist;
+                  lastCoastSide = bestSide;
+                  lastCoastRegion = bestRegion;
+
+                  if (changed || !pageReady) {
+                      pushCoastUpdate(lastCoastActive, lastCoastSpot, lastCoastDistM, lastCoastSide, lastCoastRegion);
+                  }
+
+                  long now = System.currentTimeMillis();
+                  boolean needWeather = (lastWeatherLoc == null)
+                          || (now - lastWeatherMs >= WEATHER_REFRESH_MS)
+                          || (lastWeatherLoc.distanceTo(loc) >= WEATHER_MOVE_M);
+                  if (needWeather) {
+                      lastWeatherMs = now;
+                      lastWeatherLoc = new Location(loc);
+                      fetchWeatherAsync(loc.getLatitude(), loc.getLongitude());
+                  }
+              }
+
+              private void fetchWeatherAsync(double lat, double lon) {
+                  executor.execute(() -> {
+                      HttpURLConnection conn = null;
                       try {
-                          locationManager.removeUpdates(this);
+                          String urlStr = String.format(Locale.US,
+                                  "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code,is_day,wind_speed_10m&timezone=auto",
+                                  lat, lon);
+                          conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                          conn.setConnectTimeout(6000);
+                          conn.setReadTimeout(6000);
+                          conn.setRequestMethod("GET");
+                          if (conn.getResponseCode() == 200) {
+                              StringBuilder sb = new StringBuilder();
+                              try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                                  String line;
+                                  while ((line = br.readLine()) != null) sb.append(line);
+                              }
+                              JSONObject root = new JSONObject(sb.toString());
+                              JSONObject cur = root.optJSONObject("current");
+                              if (cur != null) {
+                                  int code = cur.optInt("weather_code", -1);
+                                  double temp = cur.optDouble("temperature_2m", 0.0);
+                                  int isDay = cur.optInt("is_day", 1);
+                                  double wind = cur.optDouble("wind_speed_10m", 0.0);
+                                  long updated = System.currentTimeMillis();
+                                  lastWxCode = code;
+                                  lastWxTemp = temp;
+                                  lastWxIsDay = isDay;
+                                  lastWxWind = wind;
+                                  pushWeatherUpdate(code, temp, isDay, wind, updated);
+                              }
+                          }
                       } catch (Exception ignored) {
+                      } finally {
+                          if (conn != null) conn.disconnect();
                       }
-                      gpsListening = false;
-                  }
-                  if (netListening) {
-                      try {
-                          locationManager.removeUpdates(netEnvListener);
-                      } catch (Exception ignored) {
-                      }
-                      netListening = false;
-                  }
+                  });
               }
 
-              private void handleLocation(Location loc) {
-                  if (loc == null) return;
-                  updateEnvFromLocation(loc, true);
+              private void maybeFetchOverpassRoads(Location loc) {
+                  if (overpassInFlight) return;
+                  long now = System.currentTimeMillis();
+                  if (now - lastOverpassMs < OVERPASS_COOLDOWN_MS) return;
+                  if (lastOverpassLoc != null && lastOverpassLoc.distanceTo(loc) < OVERPASS_MIN_MOVE_M) return;
 
-                  float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
-                  if (acc > 35f) return;
-
-                  double kmh = loc.hasSpeed() ? Math.max(0.0, loc.getSpeed() * 3.6) : 0.0;
-                  lastKmh = kmh;
-                  lastAccuracy = acc;
-                  lastFixTimeMs = System.currentTimeMillis();
-                  pushGpsToJs(kmh, true, acc);
-              }
-
-              private void updateEnvFromLocation(Location loc, boolean isGpsSource) {
-                  if (loc == null) return;
-                  float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
+                  overpassInFlight = true;
+                  lastOverpassMs = now;
+                  lastOverpassLoc = new Location(loc);
                   double lat = loc.getLatitude();
                   double lon = loc.getLongitude();
 
-                  if (isGpsSource && acc <= 45f) {
-                      if (loc.hasBearing() && loc.getSpeed() >= 1.2f) {
-                          lastHeadingDeg = normalizeBearing(loc.getBearing());
-                          prevHeadingLat = lat;
-                          prevHeadingLon = lon;
-                          hasPrevHeadingLoc = true;
-                      } else if (hasPrevHeadingLoc) {
-                          double stepM = distanceMeters(prevHeadingLat, prevHeadingLon, lat, lon);
-                          if (stepM >= 12.0) {
-                              lastHeadingDeg = bearingBetween(prevHeadingLat, prevHeadingLon, lat, lon);
-                              prevHeadingLat = lat;
-                              prevHeadingLon = lon;
-                          }
-                      } else {
-                          prevHeadingLat = lat;
-                          prevHeadingLon = lon;
-                          hasPrevHeadingLoc = true;
-                      }
-                  }
-
-                  if (acc <= 180f) {
-                      CoastSegment bestSeg = null;
-                      double bestDist = Double.MAX_VALUE;
-                      double bestSegBearing = 0.0;
-                      String bestSpot = "";
-
-                      for (CoastSegment seg : COAST_SEGMENTS) {
-                          int ptCount = Math.min(seg.points.length, seg.names.length);
-                          if (ptCount < 2) continue;
-
-                          double segMinDist = Double.MAX_VALUE;
-                          double segMinBearing = 0.0;
-
-                          for (int i = 0; i < ptCount - 1; i++) {
-                              double lat1 = seg.points[i][0];
-                              double lon1 = seg.points[i][1];
-                              double lat2 = seg.points[i + 1][0];
-                              double lon2 = seg.points[i + 1][1];
-                              double d = distanceToSegmentMeters(lat, lon, lat1, lon1, lat2, lon2);
-                              if (d < segMinDist) {
-                                  segMinDist = d;
-                                  segMinBearing = bearingBetween(lat1, lon1, lat2, lon2);
-                              }
-                          }
-
-                          if (segMinDist < bestDist) {
-                              bestDist = segMinDist;
-                              bestSeg = seg;
-                              bestSegBearing = segMinBearing;
-
-                              int nearestIdx = 0;
-                              double nearestVertex = Double.MAX_VALUE;
-                              for (int i = 0; i < ptCount; i++) {
-                                  double d = distanceMeters(lat, lon, seg.points[i][0], seg.points[i][1]);
-                                  if (d < nearestVertex) {
-                                      nearestVertex = d;
-                                      nearestIdx = i;
-                                  }
-                              }
-                              bestSpot = seg.names[nearestIdx];
-                          }
-                      }
-
-                      boolean inside = false;
-                      String nextRegion = coastRegion;
-                      String nextSpot = "";
-                      int nextSide = coastSide;
-
-                      if (bestSeg != null) {
-                          double threshold = coastActive ? bestSeg.exitM : bestSeg.enterM;
-                          inside = bestDist <= threshold;
-                          if (inside) {
-                              nextRegion = bestSeg.region;
-                              nextSpot = bestSpot;
-                              if (!Double.isNaN(lastHeadingDeg)) {
-                                  nextSide = resolveSeaSide(lastHeadingDeg, bestSegBearing, coastSide);
-                              }
-                          }
-                      }
-
-                      boolean changed = (inside != coastActive)
-                              || !nextSpot.equals(coastSpot)
-                              || !nextRegion.equals(coastRegion)
-                              || (nextSide != coastSide);
-
-                      coastActive = inside;
-                      coastSpot = nextSpot;
-                      coastRegion = nextRegion;
-                      coastSide = nextSide;
-                      coastDistM = bestSeg != null ? bestDist : -1.0;
-
-                      if (changed) {
-                          pushCoastToJs();
-                      }
-                  }
-
-                  fetchWeatherIfNeeded(lat, lon);
-              }
-
-              private static int resolveSeaSide(double carBearingDeg, double segBearingDeg, int currentSide) {
-                  double diff = ((carBearingDeg - segBearingDeg + 540.0) % 360.0) - 180.0;
-                  double cosDiff = Math.cos(Math.toRadians(diff));
-                  if (cosDiff >= 0.28) return -1;
-                  if (cosDiff <= -0.28) return 1;
-                  return currentSide;
-              }
-
-              private static double normalizeBearing(double deg) {
-                  double r = deg % 360.0;
-                  return r < 0.0 ? r + 360.0 : r;
-              }
-
-              private static double bearingBetween(double lat1, double lon1, double lat2, double lon2) {
-                  double metersPerLat = 111320.0;
-                  double metersPerLon = 111320.0 * Math.cos(Math.toRadians((lat1 + lat2) * 0.5));
-                  double dx = (lon2 - lon1) * metersPerLon;
-                  double dy = (lat2 - lat1) * metersPerLat;
-                  return normalizeBearing(Math.toDegrees(Math.atan2(dx, dy)));
-              }
-
-              private void fetchWeatherIfNeeded(double lat, double lon) {
-                  long now = System.currentTimeMillis();
-                  if (now - wxLastAttemptMs < WEATHER_RETRY_MS) return;
-
-                  boolean hasValidCache = wxUpdatedMs > 0L && wxCode >= 0 && !Double.isNaN(wxTemp);
-                  if (hasValidCache) {
-                      boolean timeFresh = (now - wxUpdatedMs) < WEATHER_REFRESH_MS;
-                      boolean nearCached = !Double.isNaN(wxLat) && !Double.isNaN(wxLon)
-                              && distanceMeters(lat, lon, wxLat, wxLon) < WEATHER_REFRESH_DIST_M;
-                      if (timeFresh && nearCached) {
-                          return;
-                      }
-                  }
-
-                  if (!weatherFetching.compareAndSet(false, true)) return;
-                  wxLastAttemptMs = now;
-
-                  final String urlStr = String.format(
-                          Locale.US,
-                          "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code,is_day,wind_speed_10m&timezone=auto",
-                          lat,
-                          lon
-                  );
-
-                  netExecutor.execute(() -> {
+                  executor.execute(() -> {
                       HttpURLConnection conn = null;
                       try {
-                          URL url = new URL(urlStr);
-                          conn = (HttpURLConnection) url.openConnection();
-                          conn.setRequestMethod("GET");
-                          conn.setConnectTimeout(4000);
-                          conn.setReadTimeout(4000);
-                          conn.setUseCaches(false);
-                          conn.setRequestProperty("Accept", "application/json");
+                          String ql = String.format(Locale.US,
+                                  "[out:json][timeout:12];way(around:%d,%.5f,%.5f)[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$\"];out geom;",
+                                  OVERPASS_RADIUS_M, lat, lon);
+                          String body = "data=" + URLEncoder.encode(ql, "UTF-8");
 
-                          int code = conn.getResponseCode();
-                          if (code < 200 || code >= 300) {
-                              Log.w(TAG, "Hava API HTTP " + code);
-                              return;
-                          }
+                          conn = (HttpURLConnection) new URL("https://overpass-api.de/api/interpreter").openConnection();
+                          conn.setConnectTimeout(8000);
+                          conn.setReadTimeout(12000);
+                          conn.setRequestMethod("POST");
+                          conn.setDoOutput(true);
+                          conn.setRequestProperty("Accept-Encoding", "gzip");
+                          conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+                          conn.setRequestProperty("User-Agent", "PoloKokpit/1.8 (Android Auto)");
 
-                          StringBuilder sb = new StringBuilder();
-                          try (BufferedReader br = new BufferedReader(
-                                  new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                              String line;
-                              while ((line = br.readLine()) != null) {
-                                  sb.append(line);
+                          byte[] outBytes = body.getBytes(StandardCharsets.UTF_8);
+                          conn.getOutputStream().write(outBytes);
+                          conn.getOutputStream().flush();
+
+                          if (conn.getResponseCode() == 200) {
+                              InputStream rawIn = conn.getInputStream();
+                              String enc = conn.getContentEncoding();
+                              InputStream in = (enc != null && enc.toLowerCase(Locale.US).contains("gzip"))
+                                      ? new GZIPInputStream(rawIn) : rawIn;
+
+                              StringBuilder sb = new StringBuilder();
+                              try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                                  String line;
+                                  while ((line = br.readLine()) != null) sb.append(line);
+                              }
+
+                              String compactJson = compactOverpassRoads(sb.toString(), lat, lon);
+                              if (compactJson != null) {
+                                  lastRoadsJson = compactJson;
+                                  saveRoadsCacheToDisk(compactJson);
+                                  pushRoadsUpdate(compactJson);
                               }
                           }
-
-                          JSONObject root = new JSONObject(sb.toString());
-                          JSONObject current = root.optJSONObject("current");
-                          if (current == null) return;
-
-                          int wCode = current.optInt("weather_code", -1);
-                          double temp = current.optDouble("temperature_2m", Double.NaN);
-                          int isDay = current.optInt("is_day", 1);
-                          double wind = current.optDouble("wind_speed_10m", 0.0);
-                          if (wCode < 0 || Double.isNaN(temp)) return;
-
-                          long ts = System.currentTimeMillis();
-                          wxCode = wCode;
-                          wxTemp = temp;
-                          wxIsDay = isDay;
-                          wxWind = wind;
-                          wxUpdatedMs = ts;
-                          wxLat = lat;
-                          wxLon = lon;
-
-                          prefs.edit()
-                                  .putInt(KEY_WX_CODE, wCode)
-                                  .putLong(KEY_WX_TEMP, Double.doubleToRawLongBits(temp))
-                                  .putInt(KEY_WX_IS_DAY, isDay)
-                                  .putLong(KEY_WX_WIND, Double.doubleToRawLongBits(wind))
-                                  .putLong(KEY_WX_TS, ts)
-                                  .putLong(KEY_WX_LAT, Double.doubleToRawLongBits(lat))
-                                  .putLong(KEY_WX_LON, Double.doubleToRawLongBits(lon))
-                                  .apply();
-
-                          pushWeatherToJs();
-                      } catch (Exception e) {
-                          Log.w(TAG, "Hava API hatasi: " + e.getMessage());
+                      } catch (Exception ignored) {
                       } finally {
+                          overpassInFlight = false;
                           if (conn != null) conn.disconnect();
-                          weatherFetching.set(false);
                       }
                   });
               }
 
-              private void pushCoastToJs() {
-                  String safeSpot = escapeJs(coastSpot == null ? "" : coastSpot);
-                  String safeRegion = escapeJs(coastRegion == null ? "Boğaz" : coastRegion);
-                  double d = coastDistM >= 0.0 ? coastDistM : -1.0;
-                  String js = String.format(
-                          Locale.US,
-                          "if(window.__onCoastUpdate)window.__onCoastUpdate(%s,'%s',%.1f,%d,'%s');",
-                          coastActive ? "true" : "false",
-                          safeSpot,
-                          d,
-                          coastSide,
-                          safeRegion
-                  );
-                  evalJs(js);
-              }
+              private String compactOverpassRoads(String rawJson, double centerLat, double centerLon) {
+                  try {
+                      JSONObject root = new JSONObject(rawJson);
+                      JSONArray els = root.optJSONArray("elements");
+                      if (els == null) return null;
 
-              private void pushWeatherToJs() {
-                  if (wxCode < 0 || Double.isNaN(wxTemp)) return;
-                  String js = String.format(
-                          Locale.US,
-                          "if(window.__onWeatherUpdate)window.__onWeatherUpdate(%d,%.1f,%d,%.1f,%d);",
-                          wxCode,
-                          wxTemp,
-                          wxIsDay,
-                          wxWind,
-                          wxUpdatedMs
-                  );
-                  evalJs(js);
-              }
+                      JSONArray ways = new JSONArray();
+                      for (int i = 0; i < els.length(); i++) {
+                          JSONObject el = els.optJSONObject(i);
+                          if (el == null || !"way".equals(el.optString("type"))) continue;
+                          JSONArray geom = el.optJSONArray("geometry");
+                          if (geom == null || geom.length() < 2) continue;
 
-              private static double distanceMeters(double lat1, double lon1, double lat2, double lon2) {
-                  float[] res = new float[1];
-                  Location.distanceBetween(lat1, lon1, lat2, lon2, res);
-                  return res[0];
-              }
+                          JSONObject tags = el.optJSONObject("tags");
+                          String hw = tags != null ? tags.optString("highway", "residential") : "residential";
+                          String name = tags != null ? tags.optString("name", "") : "";
+                          int lanes = 2;
+                          if (tags != null && tags.has("lanes")) {
+                              try {
+                                  lanes = Math.max(1, Math.min(6, Integer.parseInt(tags.optString("lanes").split(";")[0].trim())));
+                              } catch (Exception ignored) { }
+                          }
+                          int oneway = 0;
+                          if (tags != null) {
+                              String ow = tags.optString("oneway", "no");
+                              if ("yes".equals(ow) || "1".equals(ow) || "true".equals(ow)) oneway = 1;
+                              else if ("-1".equals(ow)) oneway = -1;
+                          }
 
-              private static double distanceToSegmentMeters(
-                      double lat, double lon,
-                      double lat1, double lon1,
-                      double lat2, double lon2
-              ) {
-                  double metersPerLat = 111320.0;
-                  double metersPerLon = 111320.0 * Math.cos(Math.toRadians((lat1 + lat2) * 0.5));
-                  double bx = (lon2 - lon1) * metersPerLon;
-                  double by = (lat2 - lat1) * metersPerLat;
-                  double px = (lon - lon1) * metersPerLon;
-                  double py = (lat - lat1) * metersPerLat;
-                  double lenSq = bx * bx + by * by;
-                  double t = lenSq > 1e-6 ? Math.max(0.0, Math.min(1.0, (px * bx + py * by) / lenSq)) : 0.0;
-                  double dx = px - t * bx;
-                  double dy = py - t * by;
-                  return Math.hypot(dx, dy);
-              }
+                          JSONArray pts = new JSONArray();
+                          for (int j = 0; j < geom.length(); j++) {
+                              JSONObject p = geom.optJSONObject(j);
+                              if (p == null) continue;
+                              pts.put(new JSONArray()
+                                      .put(Math.round(p.optDouble("lat") * 100000.0) / 100000.0)
+                                      .put(Math.round(p.optDouble("lon") * 100000.0) / 100000.0));
+                          }
+                          if (pts.length() < 2) continue;
 
-              private static String escapeJs(String s) {
-                  return s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "").replace("\r", "");
-              }
-
-              private void pushGpsToJs(double kmh, boolean hasFix, float acc) {
-                  final String permState = hasFineLocation() ? "granted" : "denied";
-                  final String js = String.format(
-                          Locale.US,
-                          "if(window.__onGpsUpdate)window.__onGpsUpdate(%.2f,%s,%.1f,'%s');",
-                          kmh,
-                          hasFix ? "true" : "false",
-                          acc,
-                          permState
-                  );
-                  evalJs(js);
-              }
-
-              @Override
-              public void onLocationChanged(Location location) {
-                  handleLocation(location);
-              }
-
-              @Override
-              @SuppressWarnings("deprecation")
-              public void onStatusChanged(String provider, int status, Bundle extras) {
-              }
-
-              @Override
-              public void onProviderEnabled(String provider) {
-                  if (LocationManager.GPS_PROVIDER.equals(provider)) {
-                      startGpsUpdates();
-                  }
-              }
-
-              @Override
-              public void onProviderDisabled(String provider) {
-                  if (LocationManager.GPS_PROVIDER.equals(provider)) {
-                      lastKmh = 0.0;
-                      lastFixTimeMs = 0L;
-                      pushGpsToJs(0.0, false, 0f);
-                  }
-              }
-
-              public void applyWebViewBackground(Configuration config) {
-                  if (webView == null || config == null) return;
-                  boolean isNight = (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-                  webView.setBackgroundColor(isNight ? 0xFF080B10 : 0xFFD4DDE8);
-              }
-
-              public void onConfigurationChanged(Configuration newConfig) {
-                  if (forcedDarkMode == null) {
-                      applyWebViewBackground(newConfig);
-                  }
-              }
-
-              public void onResume() {
-                  if (webView != null) webView.onResume();
-                  if (hasFineLocation()) startGpsUpdates();
-                  else if (hasAnyLocation()) seedEnvFromCoarseLocation();
-                  pushCoastToJs();
-                  pushWeatherToJs();
-                  mainHandler.removeCallbacks(gpsHeartbeat);
-                  mainHandler.postDelayed(gpsHeartbeat, 1500);
-              }
-
-              public void onPause() {
-                  mainHandler.removeCallbacks(gpsHeartbeat);
-                  stopGpsUpdates();
-                  if (webView != null) webView.onPause();
-              }
-
-              public void onDestroy() {
-                  mainHandler.removeCallbacks(gpsHeartbeat);
-                  stopGpsUpdates();
-                  netExecutor.shutdownNow();
-                  if (localServer != null) {
-                      localServer.stop();
-                      localServer = null;
-                  }
-                  if (webView != null) {
-                      ViewParent parent = webView.getParent();
-                      if (parent instanceof ViewGroup) {
-                          ((ViewGroup) parent).removeView(webView);
+                          JSONObject way = new JSONObject();
+                          way.put("h", hw);
+                          if (!name.isEmpty()) way.put("n", name);
+                          way.put("l", lanes);
+                          way.put("o", oneway);
+                          way.put("p", pts);
+                          ways.put(way);
                       }
-                      webView.destroy();
-                      webView = null;
+
+                      JSONObject out = new JSONObject();
+                      out.put("lat", centerLat);
+                      out.put("lon", centerLon);
+                      out.put("ts", System.currentTimeMillis());
+                      out.put("ways", ways);
+                      return out.toString();
+                  } catch (Exception e) {
+                      return null;
                   }
+              }
+
+              private void saveRoadsCacheToDisk(String json) {
+                  try {
+                      File f = new File(context.getCacheDir(), ROADS_CACHE_FILE);
+                      try (FileOutputStream fos = new FileOutputStream(f)) {
+                          fos.write(json.getBytes(StandardCharsets.UTF_8));
+                      }
+                  } catch (Exception ignored) { }
+              }
+
+              private void loadRoadsCacheFromDisk() {
+                  try {
+                      File f = new File(context.getCacheDir(), ROADS_CACHE_FILE);
+                      if (!f.exists() || f.length() == 0) return;
+                      byte[] buf = new byte[(int) f.length()];
+                      try (FileInputStream fis = new FileInputStream(f)) {
+                          int read = fis.read(buf);
+                          if (read > 0) {
+                              lastRoadsJson = new String(buf, 0, read, StandardCharsets.UTF_8);
+                          }
+                      }
+                  } catch (Exception ignored) { }
+              }
+
+              private static double normalizeDeg(double deg) {
+                  double r = deg % 360.0;
+                  return r < 0 ? r + 360.0 : r;
+              }
+
+              private static double shortestAngleDiff(double a, double b) {
+                  double diff = (a - b + 540.0) % 360.0 - 180.0;
+                  return diff < -180.0 ? diff + 360.0 : diff;
+              }
+
+              public void pushDarkMode(boolean isDark) {
+                  lastDarkMode = isDark;
+                  evalJs(String.format(Locale.US, "if(window.__setCarDarkMode) window.__setCarDarkMode(%b);", isDark));
+              }
+
+              private void pushGpsUpdate(float kmh, boolean hasFix, float acc, String permState) {
+                  String safePerm = permState == null ? "unknown" : permState;
+                  evalJs(String.format(Locale.US,
+                          "if(window.__onGpsUpdate) window.__onGpsUpdate(%.2f, %b, %.1f, '%s');",
+                          kmh, hasFix, acc, safePerm));
+              }
+
+              private void pushGpsPose(Location loc, float kmh) {
+                  double heading = Double.isNaN(lastHeadingDeg) ? -1.0 : lastHeadingDeg;
+                  evalJs(String.format(Locale.US,
+                          "if(window.__onGpsPose) window.__onGpsPose(%.6f, %.6f, %.2f, %.2f);",
+                          loc.getLatitude(), loc.getLongitude(), heading, kmh));
+              }
+
+              private void pushCoastUpdate(boolean active, String spot, double distM, int side, String region) {
+                  String safeSpot = spot == null ? "" : spot.replace("'", "\\'");
+                  String safeRegion = region == null ? "Boğaz" : region.replace("'", "\\'");
+                  evalJs(String.format(Locale.US,
+                          "if(window.__onCoastUpdate) window.__onCoastUpdate(%b, '%s', %.1f, %d, '%s');",
+                          active, safeSpot, distM, side, safeRegion));
+              }
+
+              private void pushWeatherUpdate(int code, double tempC, int isDay, double windKmh, long updatedMs) {
+                  evalJs(String.format(Locale.US,
+                          "if(window.__onWeatherUpdate) window.__onWeatherUpdate(%d, %.1f, %d, %.1f, %d);",
+                          code, tempC, isDay, windKmh, updatedMs));
+              }
+
+              private void pushRoadsUpdate(String json) {
+                  if (json == null || json.isEmpty()) return;
+                  evalJs("if(window.__onRoadsUpdate) window.__onRoadsUpdate(" + json + ");");
+              }
+
+              private void evalJs(String js) {
+                  if (!pageReady) return;
+                  mainHandler.post(() -> {
+                      try {
+                          webView.evaluateJavascript(js, null);
+                      } catch (Exception ignored) { }
+                  });
+              }
+
+              public void destroy() {
+                  try {
+                      if (locationManager != null && locationStarted) {
+                          locationManager.removeUpdates(locationListener);
+                      }
+                  } catch (Exception ignored) { }
+                  executor.shutdownNow();
               }
 
               private class AndroidBridge {
                   @JavascriptInterface
-                  public void requestLocationPermission() {
-                      if (permissionRequester != null) {
-                          mainHandler.post(permissionRequester);
-                      }
+                  public String getSavedColor() {
+                      SharedPreferences sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                      return sp.getString(KEY_COLOR, "beyaz");
+                  }
+
+                  @JavascriptInterface
+                  public void saveColor(String id) {
+                      SharedPreferences sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                      sp.edit().putString(KEY_COLOR, id).apply();
                   }
 
                   @JavascriptInterface
                   public boolean hasLocationPermission() {
-                      return hasFineLocation();
+                      return PoloWebEngine.this.hasLocationPermission();
                   }
 
                   @JavascriptInterface
-                  public void saveColor(String colorId) {
-                      if (colorId != null && !colorId.isEmpty()) {
-                          prefs.edit().putString(KEY_COLOR, colorId).apply();
+                  public void requestLocationPermission() {
+                      if (permissionRequester != null) {
+                          mainHandler.post(permissionRequester::onRequestLocationPermission);
                       }
-                  }
-
-                  @JavascriptInterface
-                  public String getSavedColor() {
-                      return prefs.getString(KEY_COLOR, "beyaz");
-                  }
-              }
-
-              private static final class LocalAssetServer {
-                  private final AssetManager assets;
-                  private final File videoFile;
-                  private final SharedPreferences prefs;
-                  private final long apkUpdateTime;
-                  private final CountDownLatch videoReadyLatch = new CountDownLatch(1);
-                  private final ExecutorService executor = Executors.newCachedThreadPool();
-
-                  private ServerSocket serverSocket;
-                  private volatile boolean running = false;
-
-                  LocalAssetServer(AssetManager assets, File videoFile, SharedPreferences prefs, long apkUpdateTime) {
-                      this.assets = assets;
-                      this.videoFile = videoFile;
-                      this.prefs = prefs;
-                      this.apkUpdateTime = apkUpdateTime;
-                  }
-
-                  int start() {
-                      executor.execute(this::ensureVideoExtracted);
-                      try {
-                          serverSocket = new ServerSocket();
-                          serverSocket.setReuseAddress(true);
-                          try {
-                              serverSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PREFERRED_PORT));
-                          } catch (IOException busy) {
-                              serverSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
-                          }
-                          running = true;
-                          executor.execute(this::acceptLoop);
-                          return serverSocket.getLocalPort();
-                      } catch (IOException e) {
-                          Log.e(TAG, "ServerSocket hatasi: " + e.getMessage());
-                          return -1;
-                      }
-                  }
-
-                  void stop() {
-                      running = false;
-                      if (serverSocket != null) {
-                          try {
-                              serverSocket.close();
-                          } catch (IOException ignored) {
-                          }
-                      }
-                      executor.shutdownNow();
-                  }
-
-                  private void ensureVideoExtracted() {
-                      try {
-                          synchronized (VIDEO_EXTRACT_LOCK) {
-                              long savedTime = prefs.getLong(KEY_VIDEO_TIME, -1L);
-                              if (videoFile.exists() && videoFile.length() > 1024L && savedTime == apkUpdateTime) {
-                                  return;
-                              }
-                              File tmp = new File(videoFile.getParentFile(), "somine.mp4.tmp");
-                              try (InputStream in = assets.open("assets/video/somine.mp4");
-                                   FileOutputStream out = new FileOutputStream(tmp)) {
-                                  byte[] buf = new byte[65536];
-                                  int n;
-                                  while ((n = in.read(buf)) != -1) {
-                                      out.write(buf, 0, n);
-                                  }
-                                  out.flush();
-                              }
-                              if (videoFile.exists()) videoFile.delete();
-                              if (tmp.renameTo(videoFile)) {
-                                  prefs.edit().putLong(KEY_VIDEO_TIME, apkUpdateTime).apply();
-                              }
-                          }
-                      } catch (IOException e) {
-                          Log.e(TAG, "Video cikarma hatasi: " + e.getMessage());
-                      } finally {
-                          videoReadyLatch.countDown();
-                      }
-                  }
-
-                  private void acceptLoop() {
-                      while (running && serverSocket != null && !serverSocket.isClosed()) {
-                          try {
-                              Socket socket = serverSocket.accept();
-                              executor.execute(() -> handleClient(socket));
-                          } catch (IOException e) {
-                              if (running) Log.w(TAG, "Accept hatasi: " + e.getMessage());
-                          }
-                      }
-                  }
-
-                  private void handleClient(Socket socket) {
-                      try (Socket s = socket;
-                           BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
-                           BufferedOutputStream out = new BufferedOutputStream(s.getOutputStream(), 32768)) {
-
-                          s.setTcpNoDelay(true);
-                          String reqLine = reader.readLine();
-                          if (reqLine == null || reqLine.isEmpty()) return;
-
-                          String[] parts = reqLine.split(" ");
-                          if (parts.length < 2) return;
-                          String method = parts[0].toUpperCase(Locale.ROOT);
-                          String rawTarget = parts[1];
-
-                          String rangeHeader = null;
-                          String line;
-                          while ((line = reader.readLine()) != null && !line.isEmpty()) {
-                              int colon = line.indexOf(':');
-                              if (colon > 0) {
-                                  String key = line.substring(0, colon).trim();
-                                  if ("range".equalsIgnoreCase(key)) {
-                                      rangeHeader = line.substring(colon + 1).trim();
-                                  }
-                              }
-                          }
-
-                          if ("OPTIONS".equals(method)) {
-                              writeSimpleHeaders(out, 204, "No Content", "text/plain", 0, false);
-                              return;
-                          }
-
-                          int qIdx = rawTarget.indexOf('?');
-                          String path = qIdx >= 0 ? rawTarget.substring(0, qIdx) : rawTarget;
-                          path = URLDecoder.decode(path, "UTF-8");
-                          if (path.isEmpty() || "/".equals(path)) path = "/web/index.html";
-                          if (path.contains("..")) {
-                              writeSimpleHeaders(out, 403, "Forbidden", "text/plain", 0, false);
-                              return;
-                          }
-
-                          String assetPath = path.startsWith("/") ? path.substring(1) : path;
-                          boolean headOnly = "HEAD".equals(method);
-
-                          if ("assets/video/somine.mp4".equals(assetPath)) {
-                              try {
-                                  videoReadyLatch.await(15, TimeUnit.SECONDS);
-                              } catch (InterruptedException ignored) {
-                              }
-                              if (videoFile.exists() && videoFile.length() > 0) {
-                                  serveFileWithRange(out, videoFile, "video/mp4", rangeHeader, headOnly);
-                                  return;
-                              }
-                          }
-
-                          serveAsset(out, assetPath, guessMimeType(assetPath), headOnly);
-                      } catch (IOException ignored) {
-                      }
-                  }
-
-                  private void serveFileWithRange(
-                          OutputStream out,
-                          File file,
-                          String mime,
-                          String rangeHeader,
-                          boolean headOnly
-                  ) throws IOException {
-                      long total = file.length();
-                      long start = 0;
-                      long end = total - 1;
-                      boolean isPartial = false;
-
-                      if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-                          try {
-                              String spec = rangeHeader.substring("bytes=".length()).trim();
-                              int comma = spec.indexOf(',');
-                              if (comma >= 0) spec = spec.substring(0, comma).trim();
-                              int dash = spec.indexOf('-');
-                              if (dash >= 0) {
-                                  if (dash == 0) {
-                                      long suffix = Long.parseLong(spec.substring(1).trim());
-                                      start = Math.max(0, total - suffix);
-                                      end = total - 1;
-                                  } else {
-                                      start = Long.parseLong(spec.substring(0, dash).trim());
-                                      end = (dash < spec.length() - 1)
-                                              ? Long.parseLong(spec.substring(dash + 1).trim())
-                                              : total - 1;
-                                  }
-                                  end = Math.min(end, total - 1);
-                                  isPartial = true;
-                              }
-                          } catch (NumberFormatException ignored) {
-                              isPartial = false;
-                          }
-                      }
-
-                      if (isPartial && (start < 0 || start >= total || start > end)) {
-                          String hdr = "HTTP/1.1 416 Range Not Satisfiable\r\n"
-                                  + "Content-Range: bytes */" + total + "\r\n"
-                                  + "Connection: close\r\n\r\n";
-                          out.write(hdr.getBytes(StandardCharsets.US_ASCII));
-                          out.flush();
-                          return;
-                      }
-
-                      long len = end - start + 1;
-                      StringBuilder sb = new StringBuilder();
-                      if (isPartial) {
-                          sb.append("HTTP/1.1 206 Partial Content\r\n");
-                          sb.append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(total).append("\r\n");
-                      } else {
-                          sb.append("HTTP/1.1 200 OK\r\n");
-                      }
-                      sb.append("Content-Type: ").append(mime).append("\r\n");
-                      sb.append("Accept-Ranges: bytes\r\n");
-                      sb.append("Content-Length: ").append(len).append("\r\n");
-                      sb.append("Cache-Control: no-cache\r\n");
-                      sb.append("Access-Control-Allow-Origin: *\r\n");
-                      sb.append("Connection: close\r\n\r\n");
-                      out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
-
-                      if (!headOnly) {
-                          try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
-                              raf.seek(start);
-                              byte[] buf = new byte[32768];
-                              long remaining = len;
-                              while (remaining > 0) {
-                                  int toRead = (int) Math.min(buf.length, remaining);
-                                  int n = raf.read(buf, 0, toRead);
-                                  if (n == -1) break;
-                                  out.write(buf, 0, n);
-                                  remaining -= n;
-                              }
-                          }
-                      }
-                      out.flush();
-                  }
-
-                  private void serveAsset(OutputStream out, String assetPath, String mime, boolean headOnly) throws IOException {
-                      long len = -1L;
-                      try (AssetFileDescriptor afd = assets.openFd(assetPath)) {
-                          len = afd.getLength();
-                      } catch (IOException ignored) {
-                      }
-
-                      InputStream in;
-                      try {
-                          in = assets.open(assetPath);
-                      } catch (IOException notFound) {
-                          writeSimpleHeaders(out, 404, "Not Found", "text/plain", 0, false);
-                          return;
-                      }
-
-                      try (InputStream stream = in) {
-                          StringBuilder sb = new StringBuilder();
-                          sb.append("HTTP/1.1 200 OK\r\n");
-                          sb.append("Content-Type: ").append(mime).append("\r\n");
-                          if (len >= 0) {
-                              sb.append("Content-Length: ").append(len).append("\r\n");
-                          }
-                          sb.append("Cache-Control: no-store, no-cache, must-revalidate\r\n");
-                          sb.append("Pragma: no-cache\r\n");
-                          sb.append("Access-Control-Allow-Origin: *\r\n");
-                          sb.append("Connection: close\r\n\r\n");
-                          out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
-
-                          if (!headOnly) {
-                              byte[] buf = new byte[32768];
-                              int n;
-                              while ((n = stream.read(buf)) != -1) {
-                                  out.write(buf, 0, n);
-                              }
-                          }
-                          out.flush();
-                      }
-                  }
-
-                  private static void writeSimpleHeaders(
-                          OutputStream out,
-                          int code,
-                          String reason,
-                          String mime,
-                          long len,
-                          boolean acceptRanges
-                  ) throws IOException {
-                      StringBuilder sb = new StringBuilder();
-                      sb.append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n");
-                      sb.append("Content-Type: ").append(mime).append("\r\n");
-                      if (acceptRanges) sb.append("Accept-Ranges: bytes\r\n");
-                      sb.append("Content-Length: ").append(len).append("\r\n");
-                      sb.append("Connection: close\r\n\r\n");
-                      out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
-                      out.flush();
-                  }
-
-                  private static String guessMimeType(String path) {
-                      String p = path.toLowerCase(Locale.ROOT);
-                      if (p.endsWith(".html") || p.endsWith(".htm")) return "text/html; charset=utf-8";
-                      if (p.endsWith(".css")) return "text/css; charset=utf-8";
-                      if (p.endsWith(".js") || p.endsWith(".mjs")) return "application/javascript; charset=utf-8";
-                      if (p.endsWith(".glb")) return "model/gltf-binary";
-                      if (p.endsWith(".gltf")) return "model/gltf+json";
-                      if (p.endsWith(".mp4")) return "video/mp4";
-                      if (p.endsWith(".mp3")) return "audio/mpeg";
-                      if (p.endsWith(".wav")) return "audio/wav";
-                      if (p.endsWith(".png")) return "image/png";
-                      if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
-                      if (p.endsWith(".svg")) return "image/svg+xml";
-                      if (p.endsWith(".json")) return "application/json; charset=utf-8";
-                      return "application/octet-stream";
                   }
               }
           }
           EOF
 
-          cat <<'EOF' > android/app/src/main/java/com/enes/polokokpit/MainActivity.java
+          cat << 'EOF' > app/src/main/java/com/enes/polokokpit/MainActivity.java
           package com.enes.polokokpit;
 
           import android.Manifest;
-          import android.app.Activity;
+          import android.content.pm.PackageManager;
           import android.content.res.Configuration;
-          import android.os.Build;
           import android.os.Bundle;
-          import android.view.View;
-          import android.view.WindowInsets;
-          import android.view.WindowInsetsController;
-          import android.view.WindowManager;
+          import android.webkit.WebView;
 
-          public class MainActivity extends Activity {
-              private static final int REQ_LOCATION = 1001;
-              private PoloWebEngine webEngine;
+          import androidx.annotation.NonNull;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.app.ActivityCompat;
+
+          public class MainActivity extends AppCompatActivity {
+              private static final int REQ_LOC = 1001;
+              private WebView webView;
+              private PoloWebEngine engine;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  webView = new WebView(this);
+                  setContentView(webView);
 
-                  webEngine = new PoloWebEngine(this, this::requestLocationPerm);
-                  setContentView(webEngine.createView());
-                  hideSystemBars();
+                  engine = new PoloWebEngine(this, webView, this::requestLocPerm);
+                  boolean isNight = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                          == Configuration.UI_MODE_NIGHT_YES;
+                  engine.pushDarkMode(isNight);
 
-                  if (!webEngine.hasFineLocation()) {
-                      requestLocationPerm();
+                  if (!engine.hasLocationPermission()) {
+                      requestLocPerm();
                   }
               }
 
-              private void requestLocationPerm() {
-                  if (webEngine != null && !webEngine.hasFineLocation()) {
-                      requestPermissions(
-                              new String[]{
-                                      Manifest.permission.ACCESS_FINE_LOCATION,
-                                      Manifest.permission.ACCESS_COARSE_LOCATION
-                              },
-                              REQ_LOCATION
-                      );
-                  }
+              private void requestLocPerm() {
+                  ActivityCompat.requestPermissions(this,
+                          new String[] { Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION },
+                          REQ_LOC);
               }
 
               @Override
-              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+              public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
                   super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-                  if (requestCode == REQ_LOCATION && webEngine != null) {
-                      webEngine.onPermissionResult();
+                  if (requestCode == REQ_LOC && engine != null) {
+                      for (int res : grantResults) {
+                          if (res == PackageManager.PERMISSION_GRANTED) {
+                              engine.startLocationUpdates();
+                              break;
+                          }
+                      }
                   }
               }
 
               @Override
-              public void onConfigurationChanged(Configuration newConfig) {
+              public void onConfigurationChanged(@NonNull Configuration newConfig) {
                   super.onConfigurationChanged(newConfig);
-                  if (webEngine != null) webEngine.onConfigurationChanged(newConfig);
-              }
-
-              @Override
-              public void onWindowFocusChanged(boolean hasFocus) {
-                  super.onWindowFocusChanged(hasFocus);
-                  if (hasFocus) hideSystemBars();
-              }
-
-              @Override
-              protected void onResume() {
-                  super.onResume();
-                  if (webEngine != null) webEngine.onResume();
-                  hideSystemBars();
-              }
-
-              @Override
-              protected void onPause() {
-                  if (webEngine != null) webEngine.onPause();
-                  super.onPause();
+                  if (engine != null) {
+                      boolean isNight = (newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                              == Configuration.UI_MODE_NIGHT_YES;
+                      engine.pushDarkMode(isNight);
+                  }
               }
 
               @Override
               protected void onDestroy() {
-                  if (webEngine != null) {
-                      webEngine.onDestroy();
-                      webEngine = null;
-                  }
+                  if (engine != null) engine.destroy();
+                  if (webView != null) webView.destroy();
                   super.onDestroy();
-              }
-
-              @SuppressWarnings("deprecation")
-              private void hideSystemBars() {
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                      WindowInsetsController ctrl = getWindow().getInsetsController();
-                      if (ctrl != null) {
-                          ctrl.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-                          ctrl.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-                      }
-                  } else {
-                      View decor = getWindow().getDecorView();
-                      decor.setSystemUiVisibility(
-                              View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                                      | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                                      | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                                      | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                                      | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                                      | View.SYSTEM_UI_FLAG_FULLSCREEN
-                      );
-                  }
               }
           }
           EOF
 
-          cat <<'EOF' > android/app/src/main/java/com/enes/polokokpit/PoloCarService.java
+          cat << 'EOF' > app/src/main/java/com/enes/polokokpit/PoloCarService.java
           package com.enes.polokokpit;
 
           import androidx.annotation.NonNull;
@@ -1624,7 +984,7 @@ jobs:
           }
           EOF
 
-          cat <<'EOF' > android/app/src/main/java/com/enes/polokokpit/PoloCarSession.java
+          cat << 'EOF' > app/src/main/java/com/enes/polokokpit/PoloCarSession.java
           package com.enes.polokokpit;
 
           import android.content.Intent;
@@ -1635,337 +995,154 @@ jobs:
           import androidx.car.app.Session;
 
           public class PoloCarSession extends Session {
-              private PoloCarScreen currentScreen;
+              private PoloCarScreen screen;
 
               @NonNull
               @Override
               public Screen onCreateScreen(@NonNull Intent intent) {
-                  currentScreen = new PoloCarScreen(getCarContext());
-                  return currentScreen;
+                  screen = new PoloCarScreen(getCarContext());
+                  return screen;
               }
 
               @Override
               public void onCarConfigurationChanged(@NonNull Configuration newConfiguration) {
                   super.onCarConfigurationChanged(newConfiguration);
-                  if (currentScreen != null) {
-                      currentScreen.syncCarDarkMode();
+                  if (screen != null) {
+                      boolean isNight = (newConfiguration.uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                              == Configuration.UI_MODE_NIGHT_YES;
+                      screen.onDarkModeChanged(isNight);
                   }
               }
           }
           EOF
 
-          cat <<'EOF' > android/app/src/main/java/com/enes/polokokpit/PoloCarScreen.java
+          cat << 'EOF' > app/src/main/java/com/enes/polokokpit/PoloCarScreen.java
           package com.enes.polokokpit;
 
           import android.app.Presentation;
           import android.content.Context;
-          import android.graphics.Bitmap;
-          import android.graphics.Rect;
-          import android.graphics.drawable.ColorDrawable;
+          import android.content.res.Configuration;
           import android.hardware.display.DisplayManager;
           import android.hardware.display.VirtualDisplay;
           import android.os.Handler;
           import android.os.Looper;
           import android.os.SystemClock;
-          import android.view.InputDevice;
           import android.view.MotionEvent;
-          import android.view.View;
-          import android.view.ViewGroup;
-          import android.view.Window;
-          import android.view.WindowManager;
-          import android.widget.FrameLayout;
+          import android.webkit.WebView;
 
           import androidx.annotation.NonNull;
           import androidx.car.app.AppManager;
           import androidx.car.app.CarContext;
-          import androidx.car.app.CarToast;
           import androidx.car.app.Screen;
           import androidx.car.app.SurfaceCallback;
           import androidx.car.app.SurfaceContainer;
           import androidx.car.app.model.Action;
           import androidx.car.app.model.ActionStrip;
-          import androidx.car.app.model.CarIcon;
           import androidx.car.app.model.Template;
           import androidx.car.app.navigation.model.NavigationTemplate;
-          import androidx.core.graphics.drawable.IconCompat;
-          import androidx.lifecycle.Lifecycle;
-          import androidx.lifecycle.LifecycleEventObserver;
-          import androidx.lifecycle.LifecycleOwner;
-
-          import java.util.Locale;
 
           public class PoloCarScreen extends Screen implements SurfaceCallback {
-              private final Handler mainHandler = new Handler(Looper.getMainLooper());
-              private final CarIcon transparentIcon;
-
               private VirtualDisplay virtualDisplay;
               private Presentation presentation;
-              private FrameLayout rootLayout;
-              private PoloWebEngine webEngine;
-
-              private boolean isScrolling = false;
-              private long scrollDownTime = 0L;
-              private float scrollX = 0f;
-              private float scrollY = 0f;
-
-              private final Runnable endScrollRunnable = () -> {
-                  if (!isScrolling) return;
-                  isScrolling = false;
-                  View view = webEngine != null ? webEngine.getWebView() : null;
-                  if (view == null) return;
-                  long now = SystemClock.uptimeMillis();
-                  MotionEvent up = MotionEvent.obtain(scrollDownTime, now, MotionEvent.ACTION_UP, scrollX, scrollY, 0);
-                  up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                  view.dispatchTouchEvent(up);
-                  up.recycle();
-              };
+              private WebView webView;
+              private PoloWebEngine engine;
+              private int surfaceW = 1280;
+              private int surfaceH = 720;
+              private final Handler handler = new Handler(Looper.getMainLooper());
 
               public PoloCarScreen(@NonNull CarContext carContext) {
                   super(carContext);
-                  Bitmap emptyBmp = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888);
-                  transparentIcon = new CarIcon.Builder(IconCompat.createWithBitmap(emptyBmp)).build();
-
                   carContext.getCarService(AppManager.class).setSurfaceCallback(this);
-                  getLifecycle().addObserver(new LifecycleEventObserver() {
-                      @Override
-                      public void onStateChanged(@NonNull LifecycleOwner source, @NonNull Lifecycle.Event event) {
-                          if (event == Lifecycle.Event.ON_RESUME) {
-                              if (webEngine != null) webEngine.onResume();
-                              syncCarDarkMode();
-                          } else if (event == Lifecycle.Event.ON_PAUSE) {
-                              if (webEngine != null) webEngine.onPause();
-                          } else if (event == Lifecycle.Event.ON_DESTROY) {
-                              releaseDisplay();
-                          }
-                      }
-                  });
-              }
-
-              public void syncCarDarkMode() {
-                  boolean isDark = getCarContext().isDarkMode();
-                  int bgColor = isDark ? 0xFF080B10 : 0xFFD4DDE8;
-                  if (rootLayout != null) {
-                      rootLayout.setBackgroundColor(bgColor);
-                  }
-                  if (presentation != null && presentation.getWindow() != null) {
-                      presentation.getWindow().setBackgroundDrawable(new ColorDrawable(bgColor));
-                  }
-                  if (webEngine != null) {
-                      webEngine.applyDarkMode(isDark);
-                  }
               }
 
               @NonNull
               @Override
               public Template onGetTemplate() {
-                  Action minimalAction = new Action.Builder()
-                          .setIcon(transparentIcon)
-                          .setOnClickListener(() -> {})
-                          .build();
-
-                  ActionStrip actionStrip = new ActionStrip.Builder()
-                          .addAction(minimalAction)
-                          .build();
-
-                  ActionStrip mapActionStrip = new ActionStrip.Builder()
-                          .addAction(Action.PAN)
-                          .build();
-
                   return new NavigationTemplate.Builder()
-                          .setActionStrip(actionStrip)
-                          .setMapActionStrip(mapActionStrip)
-                          .setPanModeListener(isInPanMode -> {})
+                          .setActionStrip(new ActionStrip.Builder()
+                                  .addAction(Action.PAN)
+                                  .build())
+                          .setMapActionStrip(new ActionStrip.Builder()
+                                  .addAction(Action.PAN)
+                                  .build())
                           .build();
+              }
+
+              public void onDarkModeChanged(boolean isDark) {
+                  if (engine != null) engine.pushDarkMode(isDark);
               }
 
               @Override
               public void onSurfaceAvailable(@NonNull SurfaceContainer surfaceContainer) {
-                  if (surfaceContainer.getSurface() == null
-                          || surfaceContainer.getWidth() <= 0
-                          || surfaceContainer.getHeight() <= 0) {
-                      return;
-                  }
-
-                  releaseDisplay();
+                  if (surfaceContainer.getSurface() == null) return;
+                  surfaceW = Math.max(1, surfaceContainer.getWidth());
+                  surfaceH = Math.max(1, surfaceContainer.getHeight());
+                  int dpi = Math.max(120, surfaceContainer.getDpi());
 
                   DisplayManager dm = (DisplayManager) getCarContext().getSystemService(Context.DISPLAY_SERVICE);
-                  if (dm == null) return;
-
-                  int width = surfaceContainer.getWidth();
-                  int height = surfaceContainer.getHeight();
-                  int dpi = surfaceContainer.getDpi() > 0 ? surfaceContainer.getDpi() : 160;
-                  int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-                          | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION;
-
                   virtualDisplay = dm.createVirtualDisplay(
                           "PoloKokpitDisplay",
-                          width,
-                          height,
-                          dpi,
+                          surfaceW, surfaceH, dpi,
                           surfaceContainer.getSurface(),
-                          flags
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                   );
 
-                  boolean isDark = getCarContext().isDarkMode();
-                  int bgColor = isDark ? 0xFF080B10 : 0xFFD4DDE8;
-
-                  presentation = new Presentation(
-                          getCarContext(),
-                          virtualDisplay.getDisplay(),
-                          android.R.style.Theme_Black_NoTitleBar_Fullscreen
-                  );
-                  Window window = presentation.getWindow();
-                  if (window != null) {
-                      window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
-                      window.setBackgroundDrawable(new ColorDrawable(bgColor));
-                  }
-
-                  Context uiCtx = presentation.getContext();
-                  rootLayout = new FrameLayout(uiCtx);
-                  rootLayout.setBackgroundColor(bgColor);
-                  rootLayout.setPadding(0, 0, 0, 0);
-                  rootLayout.setFitsSystemWindows(false);
-
-                  webEngine = new PoloWebEngine(uiCtx, () ->
-                          CarToast.makeText(
-                                  getCarContext(),
-                                  "GPS iznini telefondaki Polo Kokpit uygulamasindan ver.",
-                                  CarToast.LENGTH_LONG
-                          ).show()
-                  );
-
-                  View webView = webEngine.createView();
-                  webView.setBackgroundColor(bgColor);
-                  rootLayout.addView(webView, new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT,
-                          ViewGroup.LayoutParams.MATCH_PARENT
-                  ));
-
-                  presentation.setContentView(rootLayout);
+                  presentation = new Presentation(getCarContext(), virtualDisplay.getDisplay());
+                  webView = new WebView(presentation.getContext());
+                  presentation.setContentView(webView);
                   presentation.show();
-                  if (window != null) {
-                      window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-                  }
-                  webEngine.onResume();
-                  syncCarDarkMode();
-              }
 
-              @Override
-              public void onVisibleAreaChanged(@NonNull Rect visibleArea) {
-              }
-
-              @Override
-              public void onStableAreaChanged(@NonNull Rect stableArea) {
+                  engine = new PoloWebEngine(getCarContext(), webView, () -> { });
+                  boolean isNight = (getCarContext().getResources().getConfiguration().uiMode
+                          & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+                  engine.pushDarkMode(isNight);
               }
 
               @Override
               public void onSurfaceDestroyed(@NonNull SurfaceContainer surfaceContainer) {
-                  releaseDisplay();
+                  if (engine != null) { engine.destroy(); engine = null; }
+                  if (webView != null) { webView.destroy(); webView = null; }
+                  if (presentation != null) { presentation.dismiss(); presentation = null; }
+                  if (virtualDisplay != null) { virtualDisplay.release(); virtualDisplay = null; }
               }
 
               @Override
               public void onClick(float x, float y) {
-                  View view = webEngine != null ? webEngine.getWebView() : null;
-                  if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0) return;
-
-                  float lx = Math.max(0f, Math.min(view.getWidth() - 1f, x - view.getLeft()));
-                  float ly = Math.max(0f, Math.min(view.getHeight() - 1f, y - view.getTop()));
-                  view.requestFocus();
-
-                  long downTime = SystemClock.uptimeMillis();
-                  MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, lx, ly, 0);
-                  down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                  view.dispatchTouchEvent(down);
-                  down.recycle();
-
-                  mainHandler.postDelayed(() -> {
-                      View v = webEngine != null ? webEngine.getWebView() : null;
-                      if (v == null) return;
-                      long upTime = SystemClock.uptimeMillis();
-                      MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, lx, ly, 0);
-                      up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                      v.dispatchTouchEvent(up);
-                      up.recycle();
-                  }, 40L);
+                  if (webView == null) return;
+                  long now = SystemClock.uptimeMillis();
+                  webView.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0));
+                  webView.dispatchTouchEvent(MotionEvent.obtain(now, now + 45, MotionEvent.ACTION_UP, x, y, 0));
               }
 
               @Override
               public void onScroll(float distanceX, float distanceY) {
-                  View view = webEngine != null ? webEngine.getWebView() : null;
-                  if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0) return;
-
+                  if (webView == null) return;
+                  float cx = surfaceW * 0.5f;
+                  float cy = surfaceH * 0.5f;
                   long now = SystemClock.uptimeMillis();
-                  if (!isScrolling) {
-                      isScrolling = true;
-                      scrollDownTime = now;
-                      scrollX = view.getWidth() * 0.5f;
-                      scrollY = view.getHeight() * 0.5f;
-                      MotionEvent down = MotionEvent.obtain(scrollDownTime, now, MotionEvent.ACTION_DOWN, scrollX, scrollY, 0);
-                      down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                      view.dispatchTouchEvent(down);
-                      down.recycle();
-                  }
-
-                  scrollX = Math.max(2f, Math.min(view.getWidth() - 2f, scrollX - distanceX));
-                  scrollY = Math.max(2f, Math.min(view.getHeight() - 2f, scrollY - distanceY));
-                  MotionEvent move = MotionEvent.obtain(scrollDownTime, now, MotionEvent.ACTION_MOVE, scrollX, scrollY, 0);
-                  move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                  view.dispatchTouchEvent(move);
-                  move.recycle();
-
-                  mainHandler.removeCallbacks(endScrollRunnable);
-                  mainHandler.postDelayed(endScrollRunnable, 180L);
-              }
-
-              @Override
-              public void onFling(float velocityX, float velocityY) {
+                  webView.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, cx, cy, 0));
+                  webView.dispatchTouchEvent(MotionEvent.obtain(now, now + 16, MotionEvent.ACTION_MOVE, cx - distanceX, cy - distanceY, 0));
+                  webView.dispatchTouchEvent(MotionEvent.obtain(now, now + 32, MotionEvent.ACTION_UP, cx - distanceX, cy - distanceY, 0));
               }
 
               @Override
               public void onScale(float focusX, float focusY, float scaleFactor) {
-                  if (webEngine == null || scaleFactor <= 0f || Math.abs(scaleFactor - 1f) < 0.01f) return;
-                  float deltaY = scaleFactor > 1f ? -120f : 120f;
-                  String js = String.format(
-                          Locale.US,
-                          "(function(){var c=document.querySelector('#car-canvas-wrap canvas');if(c){c.dispatchEvent(new WheelEvent('wheel',{deltaY:%.1f,bubbles:true,cancelable:true}));}})();",
-                          deltaY
-                  );
-                  webEngine.evalJs(js);
-              }
-
-              private void releaseDisplay() {
-                  mainHandler.removeCallbacks(endScrollRunnable);
-                  isScrolling = false;
-                  if (webEngine != null) {
-                      webEngine.onPause();
-                      webEngine.onDestroy();
-                      webEngine = null;
-                  }
-                  rootLayout = null;
-                  if (presentation != null) {
-                      try {
-                          presentation.dismiss();
-                      } catch (Exception ignored) {
-                      }
-                      presentation = null;
-                  }
-                  if (virtualDisplay != null) {
-                      try {
-                          virtualDisplay.release();
-                      } catch (Exception ignored) {
-                      }
-                      virtualDisplay = null;
-                  }
+                  if (webView == null) return;
+                  String js = String.format(java.util.Locale.US,
+                          "const c=document.querySelector('#car-canvas-wrap canvas');if(c)c.dispatchEvent(new WheelEvent('wheel',{deltaY:%.1f,bubbles:true,cancelable:true}));",
+                          (1.0f - scaleFactor) * 420.0f);
+                  handler.post(() -> webView.evaluateJavascript(js, null));
               }
           }
           EOF
 
-      - name: Debug APK derle
-        run: cd android && gradle --no-daemon assembleDebug
+      - name: Build Debug APK
+        run: |
+          chmod +x gradlew 2>/dev/null || true
+          gradle assembleDebug --no-daemon --stacktrace
 
-      - name: APK ciktisini yukle
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: polo-kokpit-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          name: polo-kokpit-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
