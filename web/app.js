@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 
 const MODEL_URL = '../assets/models/polo.glb';
 const VIDEO_URL = '../assets/video/somine.mp4';
@@ -12,14 +11,74 @@ const SOUND_URLS = [
   '../assets/sounds/efekt_4.mp3'
 ];
 
-// Araç Konfigürasyonu — 6 VW boya seçeneği
+// Araç Konfigürasyonu — 6 parlak vernikli VW boya seçeneği
 const CAR_COLORS = [
-  { id: 'beyaz', name: 'Beyaz', hex: '#f2f4f7', roughness: 0.22, metalness: 0.08, clearcoat: 1.0 },
-  { id: 'ascot-gri', name: 'Ascot Gri', hex: '#9ea4a8', roughness: 0.24, metalness: 0.08, clearcoat: 1.0 },
-  { id: 'kirmizi', name: 'Kırmızı', hex: '#c4161c', roughness: 0.22, metalness: 0.26, clearcoat: 1.0 },
-  { id: 'lacivert', name: 'Lacivert', hex: '#162d54', roughness: 0.24, metalness: 0.42, clearcoat: 1.0 },
-  { id: 'fume', name: 'Füme', hex: '#464b52', roughness: 0.24, metalness: 0.45, clearcoat: 1.0 },
-  { id: 'siyah', name: 'Siyah', hex: '#14171c', roughness: 0.18, metalness: 0.35, clearcoat: 1.0 }
+  {
+    id: 'beyaz',
+    name: 'Beyaz',
+    hex: '#f2f5f9',
+    roughness: 0.2,
+    metalness: 0.04,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.03,
+    envDay: 1.2,
+    envNight: 1.35
+  },
+  {
+    id: 'ascot-gri',
+    name: 'Ascot Gri',
+    hex: '#d4cec2',
+    roughness: 0.21,
+    metalness: 0.05,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.03,
+    envDay: 1.28,
+    envNight: 1.45
+  },
+  {
+    id: 'kirmizi',
+    name: 'Kırmızı',
+    hex: '#b8141c',
+    roughness: 0.24,
+    metalness: 0.45,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.035,
+    envDay: 1.5,
+    envNight: 1.75
+  },
+  {
+    id: 'lacivert',
+    name: 'Lacivert',
+    hex: '#102a5c',
+    roughness: 0.24,
+    metalness: 0.58,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.03,
+    envDay: 1.65,
+    envNight: 1.95
+  },
+  {
+    id: 'fume',
+    name: 'Füme',
+    hex: '#434952',
+    roughness: 0.22,
+    metalness: 0.62,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.03,
+    envDay: 1.6,
+    envNight: 1.9
+  },
+  {
+    id: 'siyah',
+    name: 'Siyah',
+    hex: '#11151b',
+    roughness: 0.16,
+    metalness: 0.35,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.025,
+    envDay: 1.8,
+    envNight: 2.2
+  }
 ];
 
 const SEAT_META = {
@@ -38,9 +97,9 @@ const VIEW_PRESETS = {
 const DASH_COUNT = 26;
 const DASH_SPACING = 4.6;
 const DASH_MIN_Z = -20;
-const MANUAL_PREVIEW_SPEED_MPS = 11.5; // Manuel D önizlemesinde yol akışı (~41 km/s görsel)
+const MANUAL_PREVIEW_SPEED_MPS = 11.5;
 
-// GPS -> P/D eşik ve gecikme süreleri (titreşim/dalgalanma engelleme)
+// GPS -> P/D eşik ve gecikme süreleri
 const DRIVE_TRIGGER_KMH = 4.0;
 const DRIVE_HOLD_MS = 1200;
 const PARK_TRIGGER_KMH = 1.5;
@@ -56,7 +115,7 @@ const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
 // GPS durumu
 let gpsKmh = 0;
 let gpsHasFix = false;
-let gpsPermState = 'unknown'; // 'granted' | 'denied' | 'unknown'
+let gpsPermState = 'unknown';
 let gpsLastUpdateMs = 0;
 let moveSinceMs = null;
 let stopSinceMs = null;
@@ -177,9 +236,13 @@ let lastTime = 0;
 let doorsOpen = false;
 let trunkOpen = false;
 
+let nightEnvTex = null;
+let dayEnvTex = null;
+
 let hemiLight;
 let keyLight;
 let rimLight;
+let sideFillLight;
 let headlightBeam = null;
 
 let parkGroup;
@@ -197,6 +260,7 @@ let headlightGlowGroup;
 let taillightGlowMesh;
 
 const carPaintMaterials = new Set();
+const carPaintCache = new Map();
 const drlMaterials = new Set();
 const tailMaterials = new Set();
 const plateMaterials = new Set();
@@ -211,6 +275,95 @@ function isDarkEffective() {
   if (themeMode === 'dark') return true;
   if (themeMode === 'light') return false;
   return systemDarkQuery.matches;
+}
+
+// Otomobil boyasında keskin showroom/ufuk yansıması üreten HDR benzeri ortam haritası
+function buildStudioEnvironment(pmrem, isDark) {
+  const envScene = new THREE.Scene();
+
+  const domeCanvas = document.createElement('canvas');
+  domeCanvas.width = 4;
+  domeCanvas.height = 256;
+  const ctx = domeCanvas.getContext('2d');
+  const grad = ctx.createLinearGradient(0, 0, 0, 256);
+
+  if (isDark) {
+    grad.addColorStop(0.0, '#0d1420');
+    grad.addColorStop(0.35, '#1b2636');
+    grad.addColorStop(0.49, '#4c607a');
+    grad.addColorStop(0.52, '#222c3a');
+    grad.addColorStop(0.62, '#0a0f16');
+    grad.addColorStop(1.0, '#05070b');
+  } else {
+    grad.addColorStop(0.0, '#7ea8d6');
+    grad.addColorStop(0.34, '#cfe2f5');
+    grad.addColorStop(0.49, '#ffffff');
+    grad.addColorStop(0.53, '#525e6e');
+    grad.addColorStop(0.66, '#2a323d');
+    grad.addColorStop(1.0, '#1c222a');
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 4, 256);
+
+  const domeTex = new THREE.CanvasTexture(domeCanvas);
+  domeTex.colorSpace = THREE.SRGBColorSpace;
+  const domeMat = new THREE.MeshBasicMaterial({
+    map: domeTex,
+    side: THREE.BackSide,
+    toneMapped: false
+  });
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(28, 32, 24), domeMat);
+  envScene.add(dome);
+
+  const addPanel = (w, h, pos, r, g, b) => {
+    const mat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(r, g, b),
+      toneMapped: false
+    });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+    mesh.position.set(pos[0], pos[1], pos[2]);
+    mesh.lookAt(0, 0, 0);
+    envScene.add(mesh);
+  };
+
+  if (isDark) {
+    // Tavan showroom LED şeritleri (kaput, tavan ve bagaj üstünde keskin çizgiler)
+    addPanel(2.4, 22, [0, 13.5, 0], 3.8, 4.0, 4.5);
+    addPanel(2.0, 20, [7.2, 12.2, 0], 3.2, 3.4, 3.8);
+    addPanel(2.0, 20, [-7.2, 12.2, 0], 2.8, 3.0, 3.5);
+    // Yan yatay ışık barları (kapı ve çamurluk kıvrımlarında net parlama)
+    addPanel(22, 1.8, [17.5, 4.4, 0], 2.8, 3.0, 3.4);
+    addPanel(22, 1.8, [-17.5, 4.4, 0], 2.4, 2.6, 3.0);
+    // Ön ve arka yumuşak dolgu panelleri
+    addPanel(14, 3.2, [0, 4.8, 17.5], 2.1, 2.2, 2.5);
+    addPanel(14, 2.8, [0, 4.2, -17.5], 1.9, 2.0, 2.3);
+  } else {
+    // Gündüz gökyüzü softbox panelleri + güneş vurgusu
+    addPanel(3.4, 22, [0, 14, 0], 2.6, 2.7, 2.8);
+    addPanel(2.6, 20, [8.5, 11.5, 2], 2.2, 2.25, 2.3);
+    addPanel(2.6, 20, [-8.5, 11.5, -1], 1.8, 1.95, 2.15);
+    // Güneş noktası (net keskin noktasal parlama)
+    addPanel(5.5, 5.5, [13, 13, 12], 3.4, 3.25, 2.95);
+    // Yan ufuk yansıma barları
+    addPanel(24, 2.2, [18, 3.6, 0], 2.1, 2.15, 2.25);
+    addPanel(24, 2.2, [-18, 3.6, 0], 1.75, 1.85, 2.0);
+    // Ön ve arka denge panelleri
+    addPanel(14, 3.4, [0, 5.2, 18], 1.7, 1.8, 1.9);
+    addPanel(14, 3.0, [0, 4.8, -18], 1.5, 1.65, 1.85);
+  }
+
+  const envRT = pmrem.fromScene(envScene, 0.0);
+
+  // Geçici ortam sahnesi bellek temizliği
+  envScene.traverse((obj) => {
+    if (obj.geometry) obj.geometry.dispose();
+    if (obj.material) {
+      if (obj.material.map) obj.material.map.dispose();
+      obj.material.dispose();
+    }
+  });
+
+  return envRT.texture;
 }
 
 function createSoftGlowTexture(innerRgba, outerRgba) {
@@ -263,7 +416,7 @@ function buildColorUI() {
 
     const circle = document.createElement('span');
     circle.className = 'swatch-circle';
-    circle.style.background = cfg.hex;
+    circle.style.background = `radial-gradient(circle at 30% 26%, rgba(255,255,255,0.65) 0%, rgba(255,255,255,0.14) 24%, transparent 50%), ${cfg.hex}`;
 
     const label = document.createElement('span');
     label.textContent = cfg.name;
@@ -283,16 +436,20 @@ function applyCarColor(colorId) {
   const cfg = CAR_COLORS.find((c) => c.id === colorId) || CAR_COLORS[0];
   currentColorId = cfg.id;
 
+  const dark = isDarkEffective();
   const paintColor = new THREE.Color(cfg.hex);
+  const envPower = dark ? cfg.envNight : cfg.envDay;
+
   carPaintMaterials.forEach((mat) => {
     mat.color.copy(paintColor);
-    if ('roughness' in mat) mat.roughness = cfg.roughness;
-    if ('metalness' in mat) mat.metalness = cfg.metalness;
-    if ('clearcoat' in mat) {
-      mat.clearcoat = cfg.clearcoat;
-      mat.clearcoatRoughness = 0.07;
-    }
-    if ('envMapIntensity' in mat) mat.envMapIntensity = 1.05;
+    mat.roughness = cfg.roughness;
+    mat.metalness = cfg.metalness;
+    mat.clearcoat = cfg.clearcoat;
+    mat.clearcoatRoughness = cfg.clearcoatRoughness;
+    mat.ior = 1.52;
+    mat.reflectivity = 1.0;
+    mat.specularIntensity = 1.0;
+    mat.envMapIntensity = envPower;
     mat.needsUpdate = true;
   });
 
@@ -306,21 +463,20 @@ function applyCarColor(colorId) {
 }
 
 function buildEnvironments() {
-  // Park stüdyo zemini
   parkGroup = new THREE.Group();
   const floorGeo = new THREE.CircleGeometry(14, 64);
   parkFloorMat = new THREE.MeshStandardMaterial({
     color: 0x12161d,
-    roughness: 0.72,
-    metalness: 0.08,
-    envMapIntensity: 0.2
+    roughness: 0.8,
+    metalness: 0.06,
+    envMapIntensity: 0.14
   });
   const floor = new THREE.Mesh(floorGeo, parkFloorMat);
   floor.rotation.x = -Math.PI / 2;
   parkGroup.add(floor);
 
   const ringGeo = new THREE.RingGeometry(2.75, 2.82, 64);
-  const ringMat = new THREE.MeshBasicMaterial({
+  parkRingMat = new THREE.MeshBasicMaterial({
     color: 0x3b82f6,
     transparent: true,
     opacity: 0.42,
@@ -330,17 +486,14 @@ function buildEnvironments() {
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1
   });
-  parkRingMat = ringMat;
-  const ring = new THREE.Mesh(ringGeo, ringMat);
+  const ring = new THREE.Mesh(ringGeo, parkRingMat);
   ring.rotation.x = -Math.PI / 2;
   ring.position.y = 0.01;
   parkGroup.add(ring);
   scene.add(parkGroup);
 
-  // Sürüş yolu ve yüksek kontrastlı şeritler
   roadGroup = new THREE.Group();
 
-  // Geniş yan banket/zemin (asfalt yol kenarlardan ayrılsın)
   shoulderMat = new THREE.MeshBasicMaterial({
     color: 0x090d12,
     toneMapped: false
@@ -350,19 +503,17 @@ function buildEnvironments() {
   shoulder.position.set(0, -0.01, 40);
   roadGroup.add(shoulder);
 
-  // Asfalt şerit gövdesi (ortam ışığında beyaza patlamaması için envMapIntensity düşük)
   roadMat = new THREE.MeshStandardMaterial({
     color: 0x151b23,
     roughness: 0.96,
     metalness: 0.0,
-    envMapIntensity: 0.14
+    envMapIntensity: 0.08
   });
   const road = new THREE.Mesh(new THREE.PlaneGeometry(11.6, 150), roadMat);
   road.rotation.x = -Math.PI / 2;
   road.position.set(0, 0, 40);
   roadGroup.add(road);
 
-  // Dış yol sınır çizgileri (sürekli beyaz)
   outerLineMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     transparent: true,
@@ -380,7 +531,6 @@ function buildEnvironments() {
     roadGroup.add(line);
   });
 
-  // Araç şeridi kesikli çizgileri (±1.75 m)
   laneDashMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     transparent: false,
@@ -403,7 +553,6 @@ function buildEnvironments() {
   roadGroup.visible = false;
   scene.add(roadGroup);
 
-  // Araç altı yumuşak gölge (±1.25 m içinde kalır, şeritleri örtmez)
   shadowMat = new THREE.MeshBasicMaterial({
     map: createSoftGlowTexture('rgba(0, 0, 0, 0.65)', 'rgba(0, 0, 0, 0)'),
     transparent: true,
@@ -414,7 +563,6 @@ function buildEnvironments() {
   shadow.position.y = 0.025;
   scene.add(shadow);
 
-  // Gece modu ön far zemin huzmesi
   headlightGlowGroup = new THREE.Group();
   const beamTex = createBeamTexture();
   const beamMat = new THREE.MeshBasicMaterial({
@@ -432,7 +580,6 @@ function buildEnvironments() {
   });
   scene.add(headlightGlowGroup);
 
-  // Gece modu arka stop zemin yansıması
   const tailGlowMat = new THREE.MeshBasicMaterial({
     map: createSoftGlowTexture('rgba(255, 24, 24, 0.42)', 'rgba(255, 0, 0, 0)'),
     transparent: true,
@@ -466,16 +613,20 @@ function applyTheme() {
   scene.background = new THREE.Color(bgHex);
   scene.fog = new THREE.Fog(bgHex, 24, 72);
 
-  hemiLight.intensity = dark ? 0.65 : 1.05;
-  keyLight.intensity = dark ? 1.0 : 1.45;
-  rimLight.intensity = dark ? 1.0 : 0.78;
-  renderer.toneMappingExposure = dark ? 1.04 : 0.98;
+  if (nightEnvTex && dayEnvTex) {
+    scene.environment = dark ? nightEnvTex : dayEnvTex;
+  }
+
+  hemiLight.intensity = dark ? 0.42 : 0.72;
+  keyLight.intensity = dark ? 1.15 : 1.55;
+  rimLight.intensity = dark ? 1.15 : 0.85;
+  sideFillLight.intensity = dark ? 0.45 : 0.55;
+  renderer.toneMappingExposure = dark ? 1.06 : 0.98;
 
   parkFloorMat.color.setHex(dark ? 0x11161e : 0xbcc7d6);
   parkRingMat.color.setHex(dark ? 0x3b82f6 : 0x2563eb);
   parkRingMat.opacity = dark ? 0.42 : 0.36;
 
-  // Gündüz modunda orta-koyu arduvaz asfalt -> beyaz şeritler her zaman net görünür
   shoulderMat.color.setHex(dark ? 0x080b10 : 0xc5d0de);
   roadMat.color.setHex(dark ? 0x151b23 : 0x5c6675);
   laneDashMat.color.setHex(0xffffff);
@@ -483,7 +634,6 @@ function applyTheme() {
   outerLineMat.opacity = dark ? 0.85 : 0.94;
   shadowMat.opacity = dark ? 0.95 : 0.6;
 
-  // Far ve stoplar otomatik olarak Dark Mode durumuna göre yanar
   if (headlightBeam) headlightBeam.intensity = dark ? 26 : 0;
   if (headlightGlowGroup) headlightGlowGroup.visible = dark;
   if (taillightGlowMesh) taillightGlowMesh.visible = dark;
@@ -512,6 +662,9 @@ function applyTheme() {
       mat.emissiveIntensity = dark ? 2.0 : 0.0;
     }
   });
+
+  // Yansıma şiddetini Gece/Gündüz temasına göre boyaya anında uygula
+  applyCarColor(currentColorId);
 }
 
 function applyEffectiveGear(gear, instantCam = false) {
@@ -525,7 +678,6 @@ function applyEffectiveGear(gear, instantCam = false) {
   if (parkGroup) parkGroup.visible = !isDrive;
   if (roadGroup) roadGroup.visible = isDrive;
 
-  // Hız sadece sürüş (D) modunda gösterilir
   speedHud.classList.toggle('hidden', !isDrive);
 
   if (isDrive) {
@@ -570,7 +722,6 @@ function setControlMode(mode) {
   } else if (mode === 'drive') {
     applyEffectiveGear('drive');
   } else {
-    // Oto moduna geçerken mevcut GPS hızına göre karar ver
     applyEffectiveGear(gpsKmh >= DRIVE_TRIGGER_KMH ? 'drive' : 'park');
     if (gpsPermState === 'denied' && window.AndroidBridge?.requestLocationPermission) {
       window.AndroidBridge.requestLocationPermission();
@@ -632,18 +783,15 @@ function evaluateAutoGear(now) {
   }
 }
 
-// Android native GPS köprüsü (MainActivity bu fonksiyonu çağırır)
 window.__onGpsUpdate = (rawKmh, hasFix, _accuracy, permState) => {
   gpsPermState = permState || gpsPermState;
   gpsHasFix = Boolean(hasFix);
   const safeVal = Number.isFinite(rawKmh) && rawKmh > 0 ? rawKmh : 0;
-  // Küçük durgunluk dalgalanmalarını sıfırla
   gpsKmh = safeVal < 2.2 ? 0 : safeVal;
   gpsLastUpdateMs = Date.now();
   updateSpeedDisplay();
 };
 
-// Masaüstü/normal tarayıcıda açılırsa yedek Web Geolocation
 function initFallbackGeolocation() {
   if (window.AndroidBridge || !('geolocation' in navigator)) return;
   navigator.geolocation.watchPosition(
@@ -685,19 +833,24 @@ function initCarScene() {
   carWrap.appendChild(renderer.domElement);
 
   const pmrem = new THREE.PMREMGenerator(renderer);
-  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  nightEnvTex = buildStudioEnvironment(pmrem, true);
+  dayEnvTex = buildStudioEnvironment(pmrem, false);
   pmrem.dispose();
 
-  hemiLight = new THREE.HemisphereLight(0xf3f7ff, 0x1a202c, 0.75);
+  hemiLight = new THREE.HemisphereLight(0xf3f7ff, 0x1a202c, 0.6);
   scene.add(hemiLight);
 
-  keyLight = new THREE.DirectionalLight(0xffffff, 1.4);
-  keyLight.position.set(5, 8, 6);
+  keyLight = new THREE.DirectionalLight(0xffffff, 1.5);
+  keyLight.position.set(6, 9, 7);
   scene.add(keyLight);
 
-  rimLight = new THREE.DirectionalLight(0xbfd8ff, 0.85);
-  rimLight.position.set(-6, 4, -5);
+  rimLight = new THREE.DirectionalLight(0xcfe0ff, 1.0);
+  rimLight.position.set(-7, 5, -6);
   scene.add(rimLight);
+
+  sideFillLight = new THREE.DirectionalLight(0xdce8f8, 0.5);
+  sideFillLight.position.set(-5, 3, 5);
+  scene.add(sideFillLight);
 
   headlightBeam = new THREE.SpotLight(0xf0f7ff, 0, 18, Math.PI / 4.8, 0.6, 1.15);
   headlightBeam.position.set(0, 0.7, 1.9);
@@ -707,7 +860,6 @@ function initCarScene() {
 
   buildEnvironments();
 
-  // Serbest 360 derece döndürme
   controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.dampingFactor = 0.07;
@@ -788,17 +940,23 @@ function loadPoloModel() {
       const headlightBox = new THREE.Box3();
       const taillightBox = new THREE.Box3();
 
-      const tintedGlassMat = new THREE.MeshStandardMaterial({
-        color: 0x0b1016,
-        roughness: 0.08,
-        metalness: 0.35
+      // Parlak koyu oto cam materyali (showroom ışık şeritlerini yansıtır)
+      const tintedGlassMat = new THREE.MeshPhysicalMaterial({
+        color: 0x0a0f16,
+        roughness: 0.05,
+        metalness: 0.25,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.02,
+        ior: 1.5,
+        reflectivity: 1.0,
+        envMapIntensity: 1.6
       });
       const clearLampGlassMat = new THREE.MeshStandardMaterial({
         color: 0xf4f8ff,
-        roughness: 0.06,
+        roughness: 0.05,
         metalness: 0.1,
         transparent: true,
-        opacity: 0.24,
+        opacity: 0.22,
         depthWrite: false
       });
 
@@ -822,9 +980,29 @@ function loadPoloModel() {
         const processMat = (mat) => {
           const matName = (mat.name || '').toLowerCase();
 
+          // GLB boyasını gerçek vernikli MeshPhysicalMaterial ile değiştir
           if (matName.includes('carpaint')) {
-            carPaintMaterials.add(mat);
-            return mat;
+            let physMat = carPaintCache.get(mat);
+            if (!physMat) {
+              physMat = new THREE.MeshPhysicalMaterial({
+                name: mat.name || 'CarPaintPhysical',
+                color: new THREE.Color('#f2f5f9'),
+                roughness: 0.2,
+                metalness: 0.04,
+                clearcoat: 1.0,
+                clearcoatRoughness: 0.03,
+                ior: 1.52,
+                reflectivity: 1.0,
+                specularIntensity: 1.0,
+                envMapIntensity: 1.35,
+                side: mat.side !== undefined ? mat.side : THREE.FrontSide,
+                aoMap: mat.aoMap || null,
+                aoMapIntensity: mat.aoMap ? 0.4 : 0
+              });
+              carPaintCache.set(mat, physMat);
+              carPaintMaterials.add(physMat);
+            }
+            return physMat;
           }
 
           const isGlass =
@@ -854,7 +1032,6 @@ function loadPoloModel() {
         }
       });
 
-      // Ölçeklendirme ve merkezleme
       const rawBox = computeVisibleBox(model);
       const rawSize = rawBox.getSize(new THREE.Vector3());
       const maxHorizontal = Math.max(rawSize.x, rawSize.z);
@@ -870,7 +1047,6 @@ function loadPoloModel() {
         model.updateMatrixWorld(true);
       }
 
-      // Ön farı +Z yönüne döndür
       model.traverse((obj) => {
         if (!obj.isMesh || !isObjectChainVisible(obj)) return;
         const n = (obj.name || '').toLowerCase();
@@ -912,7 +1088,6 @@ function loadPoloModel() {
       scene.add(stage);
 
       setupArticulatedParts(stage);
-      applyCarColor(currentColorId);
       applyTheme();
       loaderOverlay.classList.add('hidden');
     },
@@ -1046,17 +1221,14 @@ function startCarLoop() {
     const dt = Math.min(0.05, (now - lastTime) / 1000);
     lastTime = now;
 
-    // GPS zaman aşımı kontrolü
     if (gpsHasFix && Date.now() - gpsLastUpdateMs > GPS_STALE_MS) {
       gpsHasFix = false;
       gpsKmh = 0;
       updateSpeedDisplay();
     }
 
-    // Oto P / D kontrolü
     evaluateAutoGear(Date.now());
 
-    // Kapı ve bagaj animasyonu
     const lerpFactor = Math.min(1, dt * 6);
     doorPivots.forEach(({ pivot, openAngle }) => {
       const target = doorsOpen ? openAngle : 0;
@@ -1068,7 +1240,6 @@ function startCarLoop() {
       trunkPivot.pivot.rotation.x += (target - trunkPivot.pivot.rotation.x) * lerpFactor;
     }
 
-    // Sürüş modunda şerit çizgisi akışı ve tekerlek dönüşü (GPS hızına bağlı)
     if (effectiveGear === 'drive') {
       const speedMps =
         gpsHasFix && gpsKmh >= 1.5
@@ -1124,7 +1295,6 @@ function onCarResize() {
   renderer.setSize(w, h);
 }
 
-// Butonlar
 btnModeAuto.addEventListener('click', () => setControlMode('auto'));
 btnModePark.addEventListener('click', () => setControlMode('park'));
 btnModeDrive.addEventListener('click', () => setControlMode('drive'));
@@ -1238,7 +1408,6 @@ function playFireplaceFromGesture() {
       btnFpPlay.classList.add('active');
     })
     .catch((err) => {
-      // Sesli otomatik başlatma engellenirse sessiz başlatıp kullanıcıya haber ver
       fpVideo.muted = true;
       btnFpMute.textContent = 'Sesi Aç';
       btnFpMute.classList.add('active');
