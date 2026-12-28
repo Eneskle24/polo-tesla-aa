@@ -135,8 +135,8 @@ jobs:
                   applicationId 'com.enes.polokokpit'
                   minSdk 26
                   targetSdk 34
-                  versionCode 6
-                  versionName '1.5'
+                  versionCode 7
+                  versionName '1.6'
               }
 
               compileOptions {
@@ -294,6 +294,8 @@ jobs:
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
 
+          import org.json.JSONObject;
+
           import java.io.BufferedOutputStream;
           import java.io.BufferedReader;
           import java.io.File;
@@ -303,10 +305,12 @@ jobs:
           import java.io.InputStreamReader;
           import java.io.OutputStream;
           import java.io.RandomAccessFile;
+          import java.net.HttpURLConnection;
           import java.net.InetAddress;
           import java.net.InetSocketAddress;
           import java.net.ServerSocket;
           import java.net.Socket;
+          import java.net.URL;
           import java.net.URLDecoder;
           import java.nio.charset.StandardCharsets;
           import java.util.Locale;
@@ -314,14 +318,60 @@ jobs:
           import java.util.concurrent.ExecutorService;
           import java.util.concurrent.Executors;
           import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.atomic.AtomicBoolean;
 
           public class PoloWebEngine implements LocationListener {
               private static final String TAG = "PoloKokpit";
               private static final String PREFS_NAME = "polo_kokpit_prefs";
               private static final String KEY_COLOR = "car_color_id";
               private static final String KEY_VIDEO_TIME = "video_apk_update_time";
+              private static final String KEY_WX_CODE = "wx_code";
+              private static final String KEY_WX_TEMP = "wx_temp";
+              private static final String KEY_WX_IS_DAY = "wx_is_day";
+              private static final String KEY_WX_WIND = "wx_wind";
+              private static final String KEY_WX_TS = "wx_ts";
+              private static final String KEY_WX_LAT = "wx_lat";
+              private static final String KEY_WX_LON = "wx_lon";
+
               private static final int PREFERRED_PORT = 28461;
               private static final Object VIDEO_EXTRACT_LOCK = new Object();
+
+              private static final long WEATHER_REFRESH_MS = 15L * 60L * 1000L;
+              private static final long WEATHER_RETRY_MS = 2L * 60L * 1000L;
+              private static final float WEATHER_REFRESH_DIST_M = 5000f;
+              private static final double COAST_BUFFER_M = 350.0;
+
+              private static final double[][] COAST_WAYPOINTS = {
+                      {41.0766, 29.0442}, // Bebek
+                      {41.0812, 29.0518}, // Asiyan
+                      {41.0850, 29.0568}, // Rumelihisari
+                      {41.0955, 29.0542}, // Baltalimani
+                      {41.1068, 29.0565}, // Emirgan
+                      {41.1135, 29.0572}, // Istinye
+                      {41.1170, 29.0622}, // Istinye Koyu
+                      {41.1228, 29.0706}, // Yenikoy
+                      {41.1322, 29.0630}, // Kalender
+                      {41.1380, 29.0578}, // Tarabya
+                      {41.1476, 29.0558}, // Kirecburnu
+                      {41.1586, 29.0482}, // Buyukdere
+                      {41.1670, 29.0568}  // Sariyer
+              };
+
+              private static final String[] COAST_NAMES = {
+                      "Bebek",
+                      "Aşiyan",
+                      "Rumelihisarı",
+                      "Baltalimanı",
+                      "Emirgan",
+                      "İstinye",
+                      "İstinye",
+                      "Yeniköy",
+                      "Kalender",
+                      "Tarabya",
+                      "Kireçburnu",
+                      "Büyükdere",
+                      "Sarıyer"
+              };
 
               private final Context uiContext;
               private final Context appContext;
@@ -329,6 +379,8 @@ jobs:
               private final Handler mainHandler;
               private final SharedPreferences prefs;
               private final LocationManager locationManager;
+              private final ExecutorService netExecutor = Executors.newSingleThreadExecutor();
+              private final AtomicBoolean weatherFetching = new AtomicBoolean(false);
 
               private WebView webView;
               private LocalAssetServer localServer;
@@ -338,6 +390,19 @@ jobs:
               private volatile float lastAccuracy = 0f;
               private volatile long lastFixTimeMs = 0L;
               private boolean gpsListening = false;
+
+              private volatile boolean coastActive = false;
+              private volatile String coastSpot = "";
+              private volatile double coastDistM = -1.0;
+
+              private volatile int wxCode = -1;
+              private volatile double wxTemp = Double.NaN;
+              private volatile int wxIsDay = 1;
+              private volatile double wxWind = 0.0;
+              private volatile long wxUpdatedMs = 0L;
+              private volatile long wxLastAttemptMs = 0L;
+              private volatile double wxLat = Double.NaN;
+              private volatile double wxLon = Double.NaN;
 
               private final Runnable gpsHeartbeat = new Runnable() {
                   @Override
@@ -360,6 +425,19 @@ jobs:
                   this.mainHandler = new Handler(Looper.getMainLooper());
                   this.prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                   this.locationManager = (LocationManager) appContext.getSystemService(Context.LOCATION_SERVICE);
+                  loadCachedWeather();
+              }
+
+              private void loadCachedWeather() {
+                  wxUpdatedMs = prefs.getLong(KEY_WX_TS, 0L);
+                  if (wxUpdatedMs > 0L) {
+                      wxCode = prefs.getInt(KEY_WX_CODE, -1);
+                      wxTemp = Double.longBitsToDouble(prefs.getLong(KEY_WX_TEMP, Double.doubleToRawLongBits(Double.NaN)));
+                      wxIsDay = prefs.getInt(KEY_WX_IS_DAY, 1);
+                      wxWind = Double.longBitsToDouble(prefs.getLong(KEY_WX_WIND, Double.doubleToRawLongBits(0.0)));
+                      wxLat = Double.longBitsToDouble(prefs.getLong(KEY_WX_LAT, Double.doubleToRawLongBits(Double.NaN)));
+                      wxLon = Double.longBitsToDouble(prefs.getLong(KEY_WX_LON, Double.doubleToRawLongBits(Double.NaN)));
+                  }
               }
 
               public View createView() {
@@ -401,6 +479,8 @@ jobs:
                       public void onPageFinished(WebView view, String url) {
                           super.onPageFinished(view, url);
                           pushGpsToJs(lastKmh, lastFixTimeMs > 0, lastAccuracy);
+                          pushCoastToJs();
+                          pushWeatherToJs();
                           if (forcedDarkMode != null) {
                               applyDarkMode(forcedDarkMode);
                           }
@@ -424,7 +504,8 @@ jobs:
                       webView.setBackgroundColor(bgColor);
                   }
                   String mode = isDark ? "dark" : "light";
-                  String js = "if(window.__setTheme){window.__setTheme('" + mode + "');}"
+                  String js = "if(window.__setCarDarkMode){window.__setCarDarkMode(" + isDark + ");}"
+                          + "else if(window.__setTheme){window.__setTheme('" + mode + "');}"
                           + "else{document.documentElement.setAttribute('data-theme','" + mode + "');"
                           + "document.body&&document.body.classList.toggle('dark'," + isDark + ");"
                           + "document.body&&document.body.classList.toggle('light'," + (!isDark) + ");}";
@@ -453,16 +534,41 @@ jobs:
                           == PackageManager.PERMISSION_GRANTED;
               }
 
+              private boolean hasAnyLocation() {
+                  return hasFineLocation()
+                          || appContext.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                          == PackageManager.PERMISSION_GRANTED;
+              }
+
               public void onPermissionResult() {
                   if (hasFineLocation()) {
                       startGpsUpdates();
+                  } else if (hasAnyLocation()) {
+                      seedEnvFromCoarseLocation();
                   }
                   pushGpsToJs(lastKmh, lastFixTimeMs > 0, lastAccuracy);
               }
 
               @SuppressWarnings("MissingPermission")
+              private void seedEnvFromCoarseLocation() {
+                  if (locationManager == null || !hasAnyLocation()) return;
+                  try {
+                      Location net = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
+                      if (net != null) {
+                          updateEnvFromLocation(net);
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              @SuppressWarnings("MissingPermission")
               public void startGpsUpdates() {
-                  if (gpsListening || locationManager == null || !hasFineLocation()) return;
+                  if (locationManager == null) return;
+                  if (!hasFineLocation()) {
+                      if (hasAnyLocation()) seedEnvFromCoarseLocation();
+                      return;
+                  }
+                  if (gpsListening) return;
                   try {
                       if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                           locationManager.requestLocationUpdates(
@@ -474,10 +580,16 @@ jobs:
                           );
                           gpsListening = true;
                           Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
-                          if (last != null && (System.currentTimeMillis() - last.getTime() < 8000L)) {
-                              handleLocation(last);
+                          if (last != null) {
+                              updateEnvFromLocation(last);
+                              if (System.currentTimeMillis() - last.getTime() < 8000L) {
+                                  handleLocation(last);
+                              }
+                          } else {
+                              seedEnvFromCoarseLocation();
                           }
                       } else {
+                          seedEnvFromCoarseLocation();
                           pushGpsToJs(0.0, false, 0f);
                       }
                   } catch (Exception e) {
@@ -496,6 +608,8 @@ jobs:
 
               private void handleLocation(Location loc) {
                   if (loc == null) return;
+                  updateEnvFromLocation(loc);
+
                   float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
                   if (acc > 35f) return;
 
@@ -504,6 +618,192 @@ jobs:
                   lastAccuracy = acc;
                   lastFixTimeMs = System.currentTimeMillis();
                   pushGpsToJs(kmh, true, acc);
+              }
+
+              private void updateEnvFromLocation(Location loc) {
+                  if (loc == null) return;
+                  float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
+                  double lat = loc.getLatitude();
+                  double lon = loc.getLongitude();
+
+                  if (acc <= 180f) {
+                      double minDist = Double.MAX_VALUE;
+                      for (int i = 0; i < COAST_WAYPOINTS.length - 1; i++) {
+                          double d = distanceToSegmentMeters(
+                                  lat, lon,
+                                  COAST_WAYPOINTS[i][0], COAST_WAYPOINTS[i][1],
+                                  COAST_WAYPOINTS[i + 1][0], COAST_WAYPOINTS[i + 1][1]
+                          );
+                          if (d < minDist) minDist = d;
+                      }
+
+                      int nearestIdx = 0;
+                      double nearestVertex = Double.MAX_VALUE;
+                      for (int i = 0; i < COAST_WAYPOINTS.length; i++) {
+                          double d = distanceMeters(lat, lon, COAST_WAYPOINTS[i][0], COAST_WAYPOINTS[i][1]);
+                          if (d < nearestVertex) {
+                              nearestVertex = d;
+                              nearestIdx = i;
+                          }
+                      }
+
+                      boolean inside = minDist <= COAST_BUFFER_M;
+                      String spot = inside ? COAST_NAMES[nearestIdx] : "";
+                      boolean changed = (inside != coastActive) || !spot.equals(coastSpot);
+
+                      coastActive = inside;
+                      coastSpot = spot;
+                      coastDistM = minDist;
+                      if (changed) {
+                          pushCoastToJs();
+                      }
+                  }
+
+                  fetchWeatherIfNeeded(lat, lon);
+              }
+
+              private void fetchWeatherIfNeeded(double lat, double lon) {
+                  long now = System.currentTimeMillis();
+                  if (now - wxLastAttemptMs < WEATHER_RETRY_MS) return;
+
+                  boolean hasValidCache = wxUpdatedMs > 0L && wxCode >= 0 && !Double.isNaN(wxTemp);
+                  if (hasValidCache) {
+                      boolean timeFresh = (now - wxUpdatedMs) < WEATHER_REFRESH_MS;
+                      boolean nearCached = !Double.isNaN(wxLat) && !Double.isNaN(wxLon)
+                              && distanceMeters(lat, lon, wxLat, wxLon) < WEATHER_REFRESH_DIST_M;
+                      if (timeFresh && nearCached) {
+                          return;
+                      }
+                  }
+
+                  if (!weatherFetching.compareAndSet(false, true)) return;
+                  wxLastAttemptMs = now;
+
+                  final String urlStr = String.format(
+                          Locale.US,
+                          "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code,is_day,wind_speed_10m&timezone=auto",
+                          lat,
+                          lon
+                  );
+
+                  netExecutor.execute(() -> {
+                      HttpURLConnection conn = null;
+                      try {
+                          URL url = new URL(urlStr);
+                          conn = (HttpURLConnection) url.openConnection();
+                          conn.setRequestMethod("GET");
+                          conn.setConnectTimeout(4000);
+                          conn.setReadTimeout(4000);
+                          conn.setUseCaches(false);
+                          conn.setRequestProperty("Accept", "application/json");
+
+                          int code = conn.getResponseCode();
+                          if (code < 200 || code >= 300) {
+                              Log.w(TAG, "Hava API HTTP " + code);
+                              return;
+                          }
+
+                          StringBuilder sb = new StringBuilder();
+                          try (BufferedReader br = new BufferedReader(
+                                  new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                              String line;
+                              while ((line = br.readLine()) != null) {
+                                  sb.append(line);
+                              }
+                          }
+
+                          JSONObject root = new JSONObject(sb.toString());
+                          JSONObject current = root.optJSONObject("current");
+                          if (current == null) return;
+
+                          int wCode = current.optInt("weather_code", -1);
+                          double temp = current.optDouble("temperature_2m", Double.NaN);
+                          int isDay = current.optInt("is_day", 1);
+                          double wind = current.optDouble("wind_speed_10m", 0.0);
+                          if (wCode < 0 || Double.isNaN(temp)) return;
+
+                          long ts = System.currentTimeMillis();
+                          wxCode = wCode;
+                          wxTemp = temp;
+                          wxIsDay = isDay;
+                          wxWind = wind;
+                          wxUpdatedMs = ts;
+                          wxLat = lat;
+                          wxLon = lon;
+
+                          prefs.edit()
+                                  .putInt(KEY_WX_CODE, wCode)
+                                  .putLong(KEY_WX_TEMP, Double.doubleToRawLongBits(temp))
+                                  .putInt(KEY_WX_IS_DAY, isDay)
+                                  .putLong(KEY_WX_WIND, Double.doubleToRawLongBits(wind))
+                                  .putLong(KEY_WX_TS, ts)
+                                  .putLong(KEY_WX_LAT, Double.doubleToRawLongBits(lat))
+                                  .putLong(KEY_WX_LON, Double.doubleToRawLongBits(lon))
+                                  .apply();
+
+                          pushWeatherToJs();
+                      } catch (Exception e) {
+                          Log.w(TAG, "Hava API hatasi: " + e.getMessage());
+                      } finally {
+                          if (conn != null) conn.disconnect();
+                          weatherFetching.set(false);
+                      }
+                  });
+              }
+
+              private void pushCoastToJs() {
+                  String safeSpot = escapeJs(coastSpot == null ? "" : coastSpot);
+                  double d = coastDistM >= 0.0 ? coastDistM : -1.0;
+                  String js = String.format(
+                          Locale.US,
+                          "if(window.__onCoastUpdate)window.__onCoastUpdate(%s,'%s',%.1f);",
+                          coastActive ? "true" : "false",
+                          safeSpot,
+                          d
+                  );
+                  evalJs(js);
+              }
+
+              private void pushWeatherToJs() {
+                  if (wxCode < 0 || Double.isNaN(wxTemp)) return;
+                  String js = String.format(
+                          Locale.US,
+                          "if(window.__onWeatherUpdate)window.__onWeatherUpdate(%d,%.1f,%d,%.1f,%d);",
+                          wxCode,
+                          wxTemp,
+                          wxIsDay,
+                          wxWind,
+                          wxUpdatedMs
+                  );
+                  evalJs(js);
+              }
+
+              private static double distanceMeters(double lat1, double lon1, double lat2, double lon2) {
+                  float[] res = new float[1];
+                  Location.distanceBetween(lat1, lon1, lat2, lon2, res);
+                  return res[0];
+              }
+
+              private static double distanceToSegmentMeters(
+                      double lat, double lon,
+                      double lat1, double lon1,
+                      double lat2, double lon2
+              ) {
+                  double metersPerLat = 111320.0;
+                  double metersPerLon = 111320.0 * Math.cos(Math.toRadians((lat1 + lat2) * 0.5));
+                  double bx = (lon2 - lon1) * metersPerLon;
+                  double by = (lat2 - lat1) * metersPerLat;
+                  double px = (lon - lon1) * metersPerLon;
+                  double py = (lat - lat1) * metersPerLat;
+                  double lenSq = bx * bx + by * by;
+                  double t = lenSq > 1e-6 ? Math.max(0.0, Math.min(1.0, (px * bx + py * by) / lenSq)) : 0.0;
+                  double dx = px - t * bx;
+                  double dy = py - t * by;
+                  return Math.hypot(dx, dy);
+              }
+
+              private static String escapeJs(String s) {
+                  return s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "").replace("\r", "");
               }
 
               private void pushGpsToJs(double kmh, boolean hasFix, float acc) {
@@ -560,6 +860,9 @@ jobs:
               public void onResume() {
                   if (webView != null) webView.onResume();
                   if (hasFineLocation()) startGpsUpdates();
+                  else if (hasAnyLocation()) seedEnvFromCoarseLocation();
+                  pushCoastToJs();
+                  pushWeatherToJs();
                   mainHandler.removeCallbacks(gpsHeartbeat);
                   mainHandler.postDelayed(gpsHeartbeat, 1500);
               }
@@ -573,6 +876,7 @@ jobs:
               public void onDestroy() {
                   mainHandler.removeCallbacks(gpsHeartbeat);
                   stopGpsUpdates();
+                  netExecutor.shutdownNow();
                   if (localServer != null) {
                       localServer.stop();
                       localServer = null;
