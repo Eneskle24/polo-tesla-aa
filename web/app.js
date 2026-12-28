@@ -319,7 +319,6 @@ const plateMaterials = new Set();
 const doorPivots = [];
 const wheelPivots = [];
 let trunkPivot = null;
-let rearPlateMesh = null;
 
 let camTargetPos = null;
 let camTargetLook = null;
@@ -1016,7 +1015,7 @@ function applyTheme() {
   plateMaterials.forEach((mat) => {
     if (mat.emissive) {
       mat.emissive.setHex(dark ? 0xfff3db : 0x000000);
-      mat.emissiveIntensity = dark ? 0.45 : 0.0;
+      mat.emissiveIntensity = dark ? 2.0 : 0.0;
     }
   });
 
@@ -1326,139 +1325,6 @@ function meshUsesAnyMaterial(mesh, matSet) {
   return matSet.has(mesh.material);
 }
 
-function createTurkishPlateTexture(plateText = '34 ETR 109') {
-  const w = 1024;
-  const h = 220;
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  const ctx = c.getContext('2d');
-
-  // Beyaz yansıtıcı plaka zemini
-  ctx.fillStyle = '#f8fafc';
-  ctx.fillRect(0, 0, w, h);
-
-  // Sol mavi TR şeridi
-  const blueW = 112;
-  ctx.fillStyle = '#003399';
-  ctx.fillRect(0, 0, blueW, h);
-
-  // TR yazısı
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 58px Arial, Helvetica, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('TR', blueW / 2, h * 0.72);
-
-  // Plaka dış siyah çerçevesi (plakalık hissi)
-  ctx.strokeStyle = '#111827';
-  ctx.lineWidth = 14;
-  ctx.strokeRect(7, 7, w - 14, h - 14);
-
-  // Plaka karakterleri (34 ETR 109)
-  ctx.fillStyle = '#0f172a';
-  ctx.font = 'bold 124px Arial, Helvetica, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(plateText, blueW + (w - blueW) / 2, h / 2 + 5);
-
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
-  return tex;
-}
-
-function applyTurkishPlates(stage) {
-  stage.updateMatrixWorld(true);
-
-  const namedFront = new THREE.Box3();
-  const namedRear = new THREE.Box3();
-  const namedMeshes = [];
-
-  const geomFront = new THREE.Box3();
-  const geomRear = new THREE.Box3();
-
-  const temp = new THREE.Box3();
-  const size = new THREE.Vector3();
-  const center = new THREE.Vector3();
-
-  stage.traverse((obj) => {
-    if (!obj.isMesh || !isObjectChainVisible(obj)) return;
-    const n = (obj.name || '').toLowerCase();
-    const m = getMeshMaterialNames(obj).toLowerCase();
-    const isPlateName = n.includes('plate') || m.includes('plate') || n.includes('plaka');
-
-    obj.geometry.computeBoundingBox();
-    if (!obj.geometry.boundingBox) return;
-    temp.copy(obj.geometry.boundingBox).applyMatrix4(obj.matrixWorld);
-    temp.getSize(size);
-    temp.getCenter(center);
-
-    if (isPlateName) {
-      namedMeshes.push(obj);
-      if (center.z >= 0) namedFront.union(temp);
-      else namedRear.union(temp);
-      return;
-    }
-
-    // Geometrik plaka yuvası (ortada, yatay, tampon yüksekliğinde)
-    const isCentered = Math.abs(center.x) < 0.35;
-    const isPlateHeight = center.y >= 0.22 && center.y <= 0.72;
-    const isPlateSize =
-      size.x >= 0.38 && size.x <= 0.92 &&
-      size.y >= 0.06 && size.y <= 0.24 &&
-      size.z <= 0.26;
-
-    if (isCentered && isPlateHeight && isPlateSize) {
-      if (center.z > 1.45) geomFront.union(temp);
-      else if (center.z < -1.45) geomRear.union(temp);
-    }
-  });
-
-  // Eski "Polo" yazılı plaka mesh'lerini gizle ki üst üste binmesin
-  namedMeshes.forEach((mesh) => {
-    mesh.visible = false;
-  });
-
-  const plateTex = createTurkishPlateTexture('34 ETR 109');
-  const plateMat = new THREE.MeshStandardMaterial({
-    map: plateTex,
-    roughness: 0.35,
-    metalness: 0.08,
-    emissive: new THREE.Color(0x000000),
-    emissiveMap: plateTex,
-    emissiveIntensity: 0.0
-  });
-  plateMaterials.add(plateMat);
-
-  const placePlate = (box, isFront) => {
-    if (box.isEmpty()) return null;
-    const s = box.getSize(new THREE.Vector3());
-    const c = box.getCenter(new THREE.Vector3());
-
-    // Tampona taşmayacak şekilde sınırlandırılmış TR plaka boyutu
-    const rawW = s.x > 0.15 ? s.x : 0.56;
-    const plateW = Math.max(0.46, Math.min(0.74, rawW));
-    const plateH = plateW * (11 / 52);
-
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(plateW, plateH), plateMat);
-    const zPos = isFront ? box.max.z + 0.012 : box.min.z - 0.012;
-    mesh.position.set(c.x, c.y, zPos);
-    if (!isFront) {
-      mesh.rotation.y = Math.PI;
-    }
-    mesh.name = isFront ? 'tr_plate_front' : 'tr_plate_rear';
-    stage.add(mesh);
-    return mesh;
-  };
-
-  const frontBox = !namedFront.isEmpty() ? namedFront : geomFront;
-  const rearBox = !namedRear.isEmpty() ? namedRear : geomRear;
-
-  placePlate(frontBox, true);
-  rearPlateMesh = placePlate(rearBox, false);
-}
-
 function anchorHeadlightSprites(stage) {
   if (!leftLensSprite || !rightLensSprite) return;
   stage.updateMatrixWorld(true);
@@ -1630,12 +1496,21 @@ function loadPoloModel() {
       model.position.y -= finalBox.min.y;
       model.updateMatrixWorld(true);
 
+      // Orijinal plaka mesh'lerini görünür tut
+      model.traverse((obj) => {
+        if (!obj.isMesh) return;
+        const n = (obj.name || '').toLowerCase();
+        const m = getMeshMaterialNames(obj).toLowerCase();
+        if (n.includes('plate') || m.includes('plate') || n.includes('plaka')) {
+          obj.visible = true;
+        }
+      });
+
       const stage = new THREE.Group();
       stage.add(model);
       scene.add(stage);
 
       anchorHeadlightSprites(stage);
-      applyTurkishPlates(stage);
       setupArticulatedParts(stage, model);
       modelLoaded = true;
       applyTheme();
@@ -1911,9 +1786,6 @@ function setupArticulatedParts(stage, modelRoot) {
       stage.add(pivot);
       stage.updateMatrixWorld(true);
       doorSlots.TRUNK.forEach((n) => pivot.attach(n));
-      if (rearPlateMesh) {
-        pivot.attach(rearPlateMesh);
-      }
 
       trunkPivot = { pivot, openAngle: 0.92 };
     }
