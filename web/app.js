@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import { createBarbiePreset } from './barbie-preset.mjs';
+import { fetchOsmVectorTile } from './osm-vector-tiles.mjs';
 import { connectSeatAudio } from './seat-audio.mjs';
 import { createRouteTracker } from './navigation.mjs';
-import { classifyGpsFix } from './gps.mjs';
+import { classifyGpsFix, isGpsRelocation } from './gps.mjs';
 import { addRoadCell, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from './road-geometry.mjs';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -397,15 +398,16 @@ function getXmasCountdownText() {
 }
 
 function isOsmRoadEffective() {
-  if (roadMode === 'classic') return false;
-  if (!osmRoadMesh || !osmData) return false;
-  if (roadMode === 'osm') return true;
-  if (gpsLat !== null && gpsLon !== null && Number.isFinite(osmData.lat) && Number.isFinite(osmData.lon)) {
-    const cosL = Math.max(0.2, Math.cos((gpsLat * Math.PI) / 180));
-    const dM = Math.hypot((gpsLon - osmData.lon) * 111320 * cosL, (gpsLat - osmData.lat) * 111320);
-    if (dM > 950) return false;
-  }
-  return true;
+  if (roadMode === 'classic' || !osmRoadMesh || !osmData) return false;
+  const lat = osmTargetLat ?? gpsLat;
+  const lon = osmTargetLon ?? gpsLon;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return true;
+  return !isGpsRelocation({ lat, lon }, osmData, 390);
+}
+
+function showParkedOsm() {
+  return effectiveGear === 'park' &&
+    (roadMode === 'osm' || acceptedPose?.mock === true) && isOsmRoadEffective();
 }
 
 function isDarkEffective() {
@@ -856,7 +858,12 @@ function updateEnvBadge() {
     parts.push(`🎄 ${getXmasCountdownText()}`);
   }
   if (isOsmRoadEffective()) {
-    parts.push(matchedRoadName ? matchedRoadName : 'OSM Sokak');
+    parts.push(matchedRoadName || 'OSM Sokak');
+    parts.push(osmData.source === 'openfreemap' ? '© OpenStreetMap · © OpenMapTiles' : '© OpenStreetMap');
+  } else if (roadMode !== 'classic' && (effectiveGear === 'drive' || roadMode === 'osm' || acceptedPose?.mock)) {
+    if (osmRoadState === 'unavailable') parts.push('OSM bağlantısı bekleniyor');
+    else if (osmRoadState === 'loading') parts.push('OSM yolu ve binalar yükleniyor');
+    else parts.push('OSM konum verisi bekleniyor');
   } else if (coastOn) {
     const showSpot = coastOverride === 'auto' && coastActive && coastSpot;
     const baseText = showSpot ? `${effRegion} • ${coastSpot}` : effRegion;
@@ -1390,10 +1397,11 @@ function setRoadMode(mode) {
   roadMode = mode;
   writeUiPref('road_mode', mode);
   roadModeButtons.forEach((b) => b.classList.toggle('active', b.dataset.envRoad === mode));
-  if (mode === 'osm' && (!osmData || !osmData.ways || !osmData.ways.length)) {
-    showToast('OSM sokak verisi henüz gelmedi, GPS bekleniyor', 2200);
+  if (mode === 'osm' && !isOsmRoadEffective()) {
+    showToast(osmRoadState === 'unavailable' ? 'OSM sunucusuna şu anda erişilemiyor' : 'Bu konum için OSM verisi bekleniyor', 2200);
   }
   syncRoadVisibility();
+  planVectorRoadFallback();
   applyTheme();
   updateEnvBadge();
 }
@@ -6847,6 +6855,7 @@ function rebuildOsmGeometry(prepared) {
   refreshOsmCoastFallback();
 
   refreshRoadMatch();
+  if (acceptedPose && !osmHasSimPose) updateOsmMotion(0, 0);
 
   if (osmRotGroup && osmWorldGroup && osmHasSimPose) {
     osmRotGroup.rotation.y = (osmSimHeadingDeg * Math.PI) / 180;
@@ -7240,7 +7249,8 @@ function updateOsmMotion(dt, speedMps) {
 
 function syncRoadVisibility() {
   const isDrive = effectiveGear === 'drive';
-  const osmOn = isDrive && isOsmRoadEffective();
+  const osmOn = (isDrive && isOsmRoadEffective()) || showParkedOsm();
+  if (parkGroup) parkGroup.visible = !isDrive && !osmOn;
   if (roadGroup) roadGroup.visible = isDrive && !osmOn;
   if (osmGroup) osmGroup.visible = osmOn;
   if (teslaLaneMesh) teslaLaneMesh.visible = isDrive && (!osmOn || !osmRouteMesh);
@@ -7248,8 +7258,9 @@ function syncRoadVisibility() {
   syncXmasVisibility();
 }
 
-window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, bearingAccuracy) => {
-  const fix = { lat, lon, accuracy, timestamp, speedKmh };
+window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, bearingAccuracy, mock = false) => {
+  const fix = { lat, lon, accuracy, timestamp, speedKmh, mock: mock === true };
+  const jump = isGpsRelocation(fix, acceptedPose, 140);
   const sample = classifyGpsFix(fix, acceptedPose, outlierPose, gpsKmh, Date.now(), {
     accuracy: MAX_GPS_ACCURACY_M, stale: GPS_STALE_MS
   });
@@ -7272,15 +7283,109 @@ window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, beari
     }
   }
 
+  const mockChanged = Boolean(acceptedPose?.mock) !== fix.mock;
+  if (sample.relocated) {
+    osmHasSimPose = false;
+    osmSimY = 0;
+    roadTrack = null;
+    roadCandidate = null;
+    roadJoin = null;
+    osmMatchedWayIdx = -1;
+    matchedRoadName = '';
+    matchedMaxSpeed = 0;
+  }
   outlierPose = null;
   acceptedPose = fix;
+  if (jump || fix.mock) {
+    osmTargetLat = lat;
+    osmTargetLon = lon;
+  }
   gpsLat = lat;
   gpsLon = lon;
   gpsLastUpdateMs = timestamp;
   gpsHasFix = true;
   gpsKmh = Number.isFinite(speedKmh) && speedKmh >= GPS_ZERO_KMH_THRESHOLD ? speedKmh : 0;
   updateSpeedDisplay();
-  if (effectiveGear === 'drive' && activeTab === 'car' && !document.hidden && !hostRenderPaused) refreshRoadMatch();
+  if (jump || mockChanged) {
+    syncRoadVisibility();
+    updateEnvBadge();
+  }
+  if (isOsmRoadEffective() && (effectiveGear === 'drive' || showParkedOsm()) &&
+      activeTab === 'car' && !document.hidden && !hostRenderPaused) refreshRoadMatch();
+  if (!window.AndroidBridge) window.__onRoadState('loading', lat, lon);
+};
+
+let osmRoadState = 'waiting';
+let osmTargetLat = null;
+let osmTargetLon = null;
+let vectorRoadTimer;
+let vectorRoadScheduled = null;
+let vectorRoadRequest = null;
+let nextVectorRoadRetry = 0;
+let vectorRoadAttempt = null;
+
+function cancelVectorRoadTimer() {
+  clearTimeout(vectorRoadTimer);
+  vectorRoadScheduled = null;
+}
+
+function planVectorRoadFallback() {
+  const target = { lat: osmTargetLat, lon: osmTargetLon };
+  const moved = vectorRoadRequest && isGpsRelocation(target, vectorRoadRequest, 190);
+  const ready = roadMode === 'classic' || osmRoadState === 'ready';
+  if (moved || ready) vectorRoadRequest?.controller.abort();
+  if (ready || !Number.isFinite(target.lat) || !Number.isFinite(target.lon) ||
+      (osmRoadState !== 'loading' && osmRoadState !== 'unavailable') ||
+      (osmRoadMesh && !isGpsRelocation(target, osmData, 145)) || (vectorRoadRequest && !moved)) {
+    cancelVectorRoadTimer();
+    return;
+  }
+
+  const scheduled = vectorRoadScheduled;
+  if (scheduled && scheduled.state === osmRoadState && !isGpsRelocation(target, scheduled, 190)) return;
+  cancelVectorRoadTimer();
+  vectorRoadScheduled = { ...target, state: osmRoadState };
+  const wait = isGpsRelocation(target, vectorRoadAttempt, 240) ? 0 : nextVectorRoadRetry - Date.now();
+  vectorRoadTimer = setTimeout(() => {
+    vectorRoadScheduled = null;
+    startVectorRoadFallback({ lat: osmTargetLat, lon: osmTargetLon });
+  }, Math.max(wait, osmRoadState === 'unavailable' ? 0 : 4000));
+}
+
+async function startVectorRoadFallback(target) {
+  if (!Number.isFinite(target.lat) || !Number.isFinite(target.lon) ||
+      document.hidden || hostRenderPaused || roadMode === 'classic' || osmRoadState === 'ready') return;
+  if (isGpsRelocation(target, { lat: osmTargetLat, lon: osmTargetLon }, 190)) return;
+  if (vectorRoadRequest && !vectorRoadRequest.controller.signal.aborted) return;
+  const controller = new AbortController();
+  const request = { ...target, controller };
+  vectorRoadRequest = request;
+  vectorRoadAttempt = target;
+  const deadline = setTimeout(() => controller.abort(), 18000);
+  try {
+    const payload = await fetchOsmVectorTile(target.lat, target.lon, controller.signal);
+    if (vectorRoadRequest !== request || controller.signal.aborted || osmRoadState === 'ready') return;
+    if (isGpsRelocation(target, { lat: osmTargetLat, lon: osmTargetLon }, 190)) return;
+    await window.__onRoadsUpdate(payload);
+  } catch (error) {
+    if (!controller.signal.aborted) console.warn('Yedek OSM haritası alınamadı:', error);
+  } finally {
+    clearTimeout(deadline);
+    if (vectorRoadRequest === request) {
+      vectorRoadRequest = null;
+      nextVectorRoadRetry = Date.now() + 35000;
+      planVectorRoadFallback();
+    }
+  }
+}
+
+window.__onRoadState = (state, lat, lon) => {
+  osmRoadState = state;
+  osmTargetLat = Number.isFinite(lat) ? lat : null;
+  osmTargetLon = Number.isFinite(lon) ? lon : null;
+  syncRoadVisibility();
+  updateEnvBadge();
+  planVectorRoadFallback();
 };
 
 let pendingRoadTile = null;
@@ -7288,12 +7393,16 @@ let lastRoadTileKey = null;
 
 window.__onRoadsUpdate = async (payload, contentKey) => {
   if (!payload || !Array.isArray(payload.ways)) return;
+  if (payload.source === 'openfreemap' &&
+      ((osmData && osmData.source !== 'openfreemap' && osmRoadMesh &&
+        !isGpsRelocation(payload, osmData, 145)) ||
+       (pendingRoadTile && !pendingRoadTile.fallback))) return;
   const key = contentKey ?? JSON.stringify(payload);
   if (key === lastRoadTileKey || key === pendingRoadTile?.key) return;
   const lat = Number.isFinite(payload.lat) ? payload.lat : gpsLat;
   const lon = Number.isFinite(payload.lon) ? payload.lon : gpsLon;
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
-  const request = { key };
+  const request = { key, fallback: payload.source === 'openfreemap' };
   pendingRoadTile = request;
   // Prepare while the previous map and simulation continue using their original anchor.
   const pending = () => pendingRoadTile === request;
@@ -7317,6 +7426,10 @@ window.__onRoadsUpdate = async (payload, contentKey) => {
     updateEnvBadge();
   } catch (error) {
     if (scene) syncRoadVisibility();
+    if (payload.source !== 'openfreemap' && osmRoadState === 'ready') {
+      osmRoadState = 'unavailable';
+      planVectorRoadFallback();
+    }
     console.warn('Yol verisi hazırlanamadı:', error);
   } finally {
     if (pending()) pendingRoadTile = null;
@@ -8651,7 +8764,6 @@ function applyEffectiveGear(gear, instantCam = false) {
   gearBadge.classList.toggle('gear-d', isDrive);
   gearBadge.classList.toggle('gear-p', !isDrive);
 
-  if (parkGroup) parkGroup.visible = !isDrive;
   syncRoadVisibility();
   updateNightLightingVisibility();
   updateSpeedLimitHud();
@@ -9538,8 +9650,8 @@ function startCarLoop() {
           updateDynamicRoadWorld(speedMps, dt);
         }
       }
-    } else {
-      yawRateDegPerSec = 0;
+    } else if (showParkedOsm() && !osmHasSimPose) {
+      updateOsmMotion(0, 0);
     }
 
     const steering = effectiveGear === 'drive' && isOsmRoadEffective()
@@ -9625,13 +9737,25 @@ function stopCarLoop() {
 
 window.__setHostRenderPaused = (paused) => {
   hostRenderPaused = paused;
-  if (paused) stopCarLoop();
-  else startCarLoop();
+  if (paused) {
+    stopCarLoop();
+    cancelVectorRoadTimer();
+    vectorRoadRequest?.controller.abort();
+  } else {
+    startCarLoop();
+    planVectorRoadFallback();
+  }
 };
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) stopCarLoop();
-  else startCarLoop();
+  if (document.hidden) {
+    stopCarLoop();
+    cancelVectorRoadTimer();
+    vectorRoadRequest?.controller.abort();
+  } else {
+    startCarLoop();
+    planVectorRoadFallback();
+  }
 });
 
 function onCarResize() {

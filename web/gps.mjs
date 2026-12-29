@@ -5,6 +5,9 @@ export function classifyGpsFix(fix, previous, outlier, lastSpeedKmh, now, limits
       !Number.isFinite(timestamp) || now - timestamp > limits.stale ||
       timestamp > now + 1000 || (previous && timestamp <= previous.timestamp)) return null;
   if (!previous) return { accepted: true };
+  if (fix.mock === true && isGpsRelocation(fix, previous, 140)) {
+    return { accepted: true, relocated: true };
+  }
 
   const metersPerLon = 111320 * Math.cos(lat * Math.PI / 180);
   const east = (lon - previous.lon) * metersPerLon;
@@ -20,5 +23,14 @@ export function classifyGpsFix(fix, previous, outlier, lastSpeedKmh, now, limits
   const gap = outlier ? Math.hypot((lon - outlier.lon) * metersPerLon, (lat - outlier.lat) * 111320) : Infinity;
   const consistent = seconds <= 3 && gap <= Math.max(12, accuracy + outlier.accuracy) + speed * seconds;
   const candidate = { lat, lon, accuracy, timestamp, count: consistent ? outlier.count + 1 : 1 };
-  return { accepted: candidate.count >= 3, candidate };
+  const accepted = candidate.count >= 3;
+  return { accepted, candidate, relocated: accepted };
+}
+
+export function isGpsRelocation(fix, previous, thresholdM) {
+  if (!previous || !Number.isFinite(fix.lat) || !Number.isFinite(fix.lon) ||
+      !Number.isFinite(previous.lat) || !Number.isFinite(previous.lon)) return false;
+  const east = (fix.lon - previous.lon) * 111320 * Math.cos(fix.lat * Math.PI / 180);
+  const north = (fix.lat - previous.lat) * 111320;
+  return Math.hypot(east, north) > thresholdM;
 }
