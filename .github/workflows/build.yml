@@ -566,6 +566,7 @@ jobs:
               private double poseLat = Double.NaN;
               private double poseLon = Double.NaN;
               private double poseBearing = -1.0;
+              private float poseBearingAccuracy = -1f;
               private volatile double lastLat = Double.NaN;
               private volatile double lastLon = Double.NaN;
               private boolean gpsListening = false;
@@ -942,6 +943,7 @@ jobs:
                   poseLat = loc.getLatitude();
                   poseLon = loc.getLongitude();
                   poseBearing = loc.hasBearing() ? normalizeBearing(loc.getBearing()) : -1.0;
+                  poseBearingAccuracy = loc.hasBearingAccuracy() ? loc.getBearingAccuracyDegrees() : -1f;
                   pushGpsToJs(kmh, true, acc);
                   pushPoseToJs();
               }
@@ -1715,8 +1717,8 @@ jobs:
                   if (lastFixTimeMs <= 0 || Double.isNaN(poseLat) || Double.isNaN(poseLon)) return;
                   String js = String.format(
                           Locale.US,
-                          "if(window.__onGpsPose)window.__onGpsPose(%.7f,%.7f,%.2f,%.2f,%.1f,%d);",
-                          poseLat, poseLon, poseBearing, lastKmh, lastAccuracy, lastFixTimeMs
+                          "if(window.__onGpsPose)window.__onGpsPose(%.7f,%.7f,%.2f,%.2f,%.1f,%d,%.1f);",
+                          poseLat, poseLon, poseBearing, lastKmh, lastAccuracy, lastFixTimeMs, poseBearingAccuracy
                   );
                   evalJs(js);
               }
