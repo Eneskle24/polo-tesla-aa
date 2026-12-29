@@ -86,3 +86,13 @@ test('spatial road matching keeps heading, one-way restrictions and locked road 
   assert.equal(locked.seg.wayIdx, 0);
   assert.deepEqual(exits.get('0,0').map((exit) => exit.way.wayIdx), [0]);
 });
+
+test('explicit Android mock fix can move to another district without weakening real GPS filtering', () => {
+  const limits = { accuracy: 30, stale: 5000 };
+  const previous = { lat: 41.0369, lon: 28.9868, timestamp: 1000, accuracy: 6, speedKmh: 0 };
+  const preset = { lat: 40.9936, lon: 29.0210, timestamp: 2000, accuracy: 6, speedKmh: 0 };
+  assert.equal(classifyGpsFix(preset, previous, null, 0, 2000, limits).accepted, false);
+  assert.deepEqual(classifyGpsFix({ ...preset, mock: true }, previous, null, 0, 2000, limits),
+    { accepted: true, relocated: true });
+  assert.equal(classifyGpsFix({ ...preset, timestamp: 1000, mock: true }, previous, null, 0, 2000, limits), null);
+});
