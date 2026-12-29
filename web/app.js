@@ -150,7 +150,20 @@ const DRIVE_TRIGGER_KMH = 4.0;
 const DRIVE_HOLD_MS = 1200;
 const PARK_TRIGGER_KMH = 1.5;
 const PARK_HOLD_MS = 3000;
-const GPS_STALE_MS = 6000;
+const GPS_STALE_MS = 5000;
+const MAX_GPS_ACCURACY_M = 30;
+const MAX_DPR = 1.25;
+const TARGET_FPS = 30;
+const IDLE_FPS = 20;
+const MAX_CORRECTION_MPS = 3;
+const LANE_DEADZONE_M = 0.5;
+const HEADING_MIN_KMH = 6;
+const GPS_COAST_SEC = 2;
+const ROUTE_UPDATE_MS = 180;
+const ROAD_SWITCH_MARGIN_M = 3;
+const ROAD_SWITCH_HEADING_DEG = 45;
+const ROAD_SWITCH_FIXES = 3;
+const ROAD_TANGENT_HALF_SPAN_M = 1.25;
 const FP_IDLE_MS = 3500;
 
 const OSM_MATCH_MAX_DIST_M = 30.0;
@@ -775,21 +788,20 @@ let osmAnchorLon = NaN;
 let osmCosLat = 1.0;
 let osmWays = [];
 let osmSegments = [];
-let osmRawGpsE = 0;
-let osmRawGpsN = 0;
-let osmRawGpsValid = false;
-let osmLastPoseTimeMs = 0;
-let osmPrevFixLat = NaN;
-let osmPrevFixLon = NaN;
+let acceptedPose = null;
+let outlierPose = null;
+let roadTrack = null;
+let roadCandidate = null;
+let osmTravelM = 0;
+let routeUpdatedAt = -Infinity;
+let hostRenderPaused = false;
 let osmSimE = 0;
 let osmSimN = 0;
 let osmSimY = 0;
 let osmSimHeadingDeg = 0;
 let osmHasSimPose = false;
 let osmMatchedWayIdx = -1;
-let osmMatchedSegIdx = -1;
 let osmMatchedTravelSign = 1;
-let osmCurrentLaneOffset = null;
 
 let speedLimitPillEl = null;
 let navHudEl = null;
@@ -6525,10 +6537,6 @@ function rebuildOsmGeometry() {
   if (!Number.isNaN(osmAnchorLat) && !Number.isNaN(osmAnchorLon)) {
     const dE = (nextAnchorLon - osmAnchorLon) * 111320.0 * osmCosLat;
     const dN = (nextAnchorLat - osmAnchorLat) * 111320.0;
-    if (osmRawGpsValid) {
-      osmRawGpsE -= dE;
-      osmRawGpsN -= dN;
-    }
     if (osmHasSimPose) {
       osmSimE -= dE;
       osmSimN -= dN;
@@ -6543,7 +6551,8 @@ function rebuildOsmGeometry() {
   osmWays = [];
   osmSegments = [];
   osmMatchedWayIdx = -1;
-  osmMatchedSegIdx = -1;
+  roadTrack = null;
+  roadCandidate = null;
 
   // 1) Önce sahil şeridi ve bina ayak izlerini hazırla (spline yol bina çakışma kontrolü için)
   buildOsmCoastGeometry(osmData.coast);
@@ -6797,52 +6806,24 @@ function rebuildOsmGeometry() {
   buildOsmRouteRibbon();
   refreshOsmCoastFallback();
 
-  if (gpsLat !== null && gpsLon !== null) {
-    const [e, n] = latLonToAnchorEN(gpsLat, gpsLon);
-    osmRawGpsE = e;
-    osmRawGpsN = n;
-    osmRawGpsValid = true;
-    if (!osmHasSimPose) {
-      const m = matchOsmSegment(e, n, hasGpsHeading ? gpsHeadingDeg : 0, hasGpsHeading, gpsKmh >= GPS_ZERO_KMH_THRESHOLD);
-      if (m) {
-        const laneOff = computeTargetLaneOffset(m, true);
-        osmSimE = m.projE + m.rgtE * laneOff;
-        osmSimN = m.projN + m.rgtN * laneOff;
-        osmSimHeadingDeg = m.travelBearingDeg;
-        osmMatchedWayIdx = m.seg.wayIdx;
-        osmMatchedSegIdx = m.seg.segIdx;
-        osmMatchedTravelSign = m.travelSign;
-        osmCurrentLaneOffset = laneOff;
-        matchedRoadName = m.seg.name || '';
-        matchedMaxSpeed = m.seg.maxSpeed || getDefaultMaxSpeedKmh(m.seg.hw, m.seg.lanes);
-      } else {
-        osmSimE = e;
-        osmSimN = n;
-        osmSimHeadingDeg = hasGpsHeading ? gpsHeadingDeg : 0;
-        matchedRoadName = '';
-        matchedMaxSpeed = 50;
-      }
-      osmHasSimPose = true;
-      smoothedHeadingDeg = osmSimHeadingDeg;
-      updateSpeedLimitHud();
-    }
-  }
+  refreshRoadMatch();
 
   if (osmRotGroup && osmWorldGroup && osmHasSimPose) {
     osmRotGroup.rotation.y = (osmSimHeadingDeg * Math.PI) / 180;
-    osmWorldGroup.position.set(osmSimE, 0, -osmSimN);
+    osmWorldGroup.position.set(osmSimE, -osmSimY, -osmSimN);
   }
 
   updateEnvBadge();
 }
 
-function matchOsmSegment(e, n, refHeadingDeg, useHeading, isMoving) {
+function matchOsmSegment(e, n, refHeadingDeg, useHeading, isMoving, lock = null) {
   if (!osmSegments.length) return null;
   let best = null;
   let bestScore = Infinity;
 
   for (let i = 0; i < osmSegments.length; i++) {
     const seg = osmSegments[i];
+    if (lock && seg.wayIdx !== lock.wayIdx) continue;
     const tRaw = ((e - seg.e0) * seg.ux + (n - seg.n0) * seg.uz) / seg.len;
     const t = Math.max(0, Math.min(1, tRaw));
     const projE = seg.e0 + t * seg.len * seg.ux;
@@ -6852,10 +6833,10 @@ function matchOsmSegment(e, n, refHeadingDeg, useHeading, isMoving) {
 
     let travelSign = 1;
     let travelBearingDeg = seg.bearingDeg;
-    if (seg.oneway === -1) {
+    if (seg.oneway === -1 || lock?.sign === -1) {
       travelSign = -1;
       travelBearingDeg = normalizeDeg(seg.bearingDeg + 180);
-    } else if (seg.oneway === 0) {
+    } else if (seg.oneway === 0 && !lock) {
       if (useHeading) {
         const revBearing = normalizeDeg(seg.bearingDeg + 180);
         const dFwd = Math.abs(shortestAngleDiffDeg(refHeadingDeg, seg.bearingDeg));
@@ -6938,224 +6919,198 @@ function getLaneCorridor(seg) {
   return { minLat, maxLat, centers };
 }
 
-function computeTargetLaneOffset(match, snapHard) {
-  const corridor = getLaneCorridor(match.seg);
-  const clampedRaw = Math.max(corridor.minLat, Math.min(corridor.maxLat, match.rawLatOffset));
-  let bestCenter = corridor.centers[0];
-  let bestDiff = Infinity;
-  for (let i = 0; i < corridor.centers.length; i++) {
-    const d = Math.abs(clampedRaw - corridor.centers[i]);
-    if (d < bestDiff) {
-      bestDiff = d;
-      bestCenter = corridor.centers[i];
-    }
-  }
-  const target = snapHard ? bestCenter : (bestCenter * 0.82 + clampedRaw * 0.18);
-  return Math.max(corridor.minLat, Math.min(corridor.maxLat, target));
+function roadDistance(match) {
+  return match.seg.cumStart + match.t * match.seg.len;
 }
 
-function advancePointAlongWay(startMatch, distM) {
-  let e = startMatch.projE;
-  let n = startMatch.projN;
-  const way = osmWays[startMatch.seg.wayIdx];
-  if (!way || !way.segs.length || distM <= 0) return [e, n];
+function sampleTrackedWay(way, distance) {
+  const along = way.isClosedLoop
+    ? ((distance % way.totalLen) + way.totalLen) % way.totalLen
+    : distance;
+  return sampleWayAtDistance(way, along);
+}
 
-  let segIdx = startMatch.seg.segIdx;
-  let sign = startMatch.travelSign;
-  let t = startMatch.t;
-  let rem = distM;
+function selectRoad(match, entry = match) {
+  const { centers } = getLaneCorridor(match.seg);
+  const center = centers.reduce((best, lane) =>
+    Math.abs(lane - match.rawLatOffset) < Math.abs(best - match.rawLatOffset) ? lane : best);
+  roadTrack = {
+    wayIdx: match.seg.wayIdx,
+    sign: match.travelSign,
+    distance: roadDistance(entry),
+    fixDistance: roadDistance(match),
+    center,
+    lane: center,
+    targetLane: center,
+    joining: osmHasSimPose
+  };
+  osmMatchedWayIdx = roadTrack.wayIdx;
+  osmMatchedTravelSign = roadTrack.sign;
+  matchedRoadName = match.seg.name || '';
+  matchedMaxSpeed = match.seg.maxSpeed || getDefaultMaxSpeedKmh(match.seg.hw, match.seg.lanes);
+  updateEnvBadge();
+  updateSpeedLimitHud();
+}
 
-  for (let guard = 0; guard < 42 && rem > 0.001; guard++) {
-    const seg = way.segs[segIdx];
-    if (!seg) break;
-    const avail = sign === 1 ? (1 - t) * seg.len : t * seg.len;
-    let nextIdx = segIdx + sign;
-    if (way.isClosedLoop) {
-      if (nextIdx >= way.segs.length) nextIdx = 0;
-      else if (nextIdx < 0) nextIdx = way.segs.length - 1;
+function refreshRoadMatch() {
+  if (!acceptedPose || !osmSegments.length || Date.now() - acceptedPose.timestamp > GPS_STALE_MS) return;
+  const [e, n] = latLonToAnchorEN(acceptedPose.lat, acceptedPose.lon);
+  const moving = gpsKmh >= GPS_ZERO_KMH_THRESHOLD;
+  const best = matchOsmSegment(e, n, gpsHeadingDeg, hasGpsHeading, moving);
+  if (!roadTrack) {
+    if (!best) return;
+    const previous = osmHasSimPose
+      ? matchOsmSegment(osmSimE, osmSimN, osmSimHeadingDeg, true, moving)
+      : null;
+    if (previous?.dist <= 5) {
+      const lock = { wayIdx: previous.seg.wayIdx, sign: previous.travelSign };
+      const fix = matchOsmSegment(e, n, gpsHeadingDeg, hasGpsHeading, moving, lock);
+      selectRoad(fix || previous, previous);
+    } else {
+      selectRoad(best);
     }
-    if (rem <= avail || nextIdx < 0 || nextIdx >= way.segs.length) {
-      const step = Math.min(rem, avail);
-      const frac = step / seg.len;
-      const nextT = Math.max(0, Math.min(1, t + sign * frac));
-      e = seg.e0 + nextT * seg.len * seg.ux;
-      n = seg.n0 + nextT * seg.len * seg.uz;
-      rem -= step;
-      if (rem > 0.001) {
-        e += seg.ux * sign * rem;
-        n += seg.uz * sign * rem;
+    return;
+  }
+
+  const current = matchOsmSegment(e, n, gpsHeadingDeg, hasGpsHeading, moving, roadTrack);
+  if (best && (best.seg.wayIdx !== roadTrack.wayIdx || best.travelSign !== roadTrack.sign)) {
+    const fitsHeading = !hasGpsHeading ||
+      Math.abs(shortestAngleDiffDeg(gpsHeadingDeg, best.travelBearingDeg)) <= ROAD_SWITCH_HEADING_DEG;
+    const improves = !current || best.dist + ROAD_SWITCH_MARGIN_M < current.dist;
+    const way = osmWays[roadTrack.wayIdx];
+    const sample = sampleTrackedWay(way, roadTrack.distance);
+    const entry = matchOsmSegment(sample.e, sample.n, best.travelBearingDeg, true, moving,
+      { wayIdx: best.seg.wayIdx, sign: best.travelSign });
+    const remaining = roadTrack.sign === 1 ? way.totalLen - roadTrack.distance : roadTrack.distance;
+    const sameWay = best.seg.wayIdx === roadTrack.wayIdx;
+    const connected = !sameWay && entry?.dist <= 4 && (way.isClosedLoop || remaining <= 10);
+    const turnsBack = sameWay && hasGpsHeading && current &&
+      Math.abs(shortestAngleDiffDeg(gpsHeadingDeg, current.travelBearingDeg)) > 120;
+    if (moving && fitsHeading && (improves || connected || turnsBack)) {
+      const sameCandidate = roadCandidate?.wayIdx === best.seg.wayIdx && roadCandidate.sign === best.travelSign;
+      const count = sameCandidate
+        ? roadCandidate.count + Number(roadCandidate.timestamp !== acceptedPose.timestamp) : 1;
+      roadCandidate = { wayIdx: best.seg.wayIdx, sign: best.travelSign, count, timestamp: acceptedPose.timestamp };
+      if (count >= (connected ? 2 : ROAD_SWITCH_FIXES)) {
+        selectRoad(best, entry || best);
+        roadCandidate = null;
+        return;
       }
-      break;
+    } else {
+      roadCandidate = null;
     }
-    rem -= avail;
-    segIdx = nextIdx;
-    t = sign === 1 ? 0 : 1;
+  } else {
+    roadCandidate = null;
   }
 
-  return [e, n];
-}
-
-// Spline alt-segmentleri boyunca çok adımlı teğet ağırlıklı yumuşak yönelim öngörüsü
-function getSmoothedRoadBearing(match, lookAheadM) {
-  const way = osmWays[match.seg.wayIdx];
-  if (!way || way.segs.length <= 1) return match.travelBearingDeg;
-
-  const [aheadE, aheadN] = advancePointAlongWay(match, lookAheadM);
-  const de = aheadE - match.projE;
-  const dn = aheadN - match.projN;
-  const chord = Math.hypot(de, dn);
-  if (chord < 0.35) return match.travelBearingDeg;
-
-  const chordBearing = normalizeDeg((Math.atan2(de, dn) * 180) / Math.PI);
-  const diff = shortestAngleDiffDeg(chordBearing, match.travelBearingDeg);
-  return normalizeDeg(match.travelBearingDeg + diff * 0.62);
+  if (!current) return;
+  roadTrack.fixDistance = roadDistance(current);
+  const deviation = current.rawLatOffset - roadTrack.center;
+  const correction = Math.sign(deviation) * Math.max(0, Math.abs(deviation) - LANE_DEADZONE_M);
+  roadTrack.targetLane = roadTrack.center + Math.max(-0.4, Math.min(0.4, correction * 0.18));
 }
 
 function updateOsmMotion(dt, speedMps) {
-  if (!osmRotGroup || !osmWorldGroup || Number.isNaN(osmAnchorLat)) return 0;
+  osmTravelM = 0;
+  if (!osmRotGroup || !osmWorldGroup || !acceptedPose) return 0;
+  const now = Date.now();
+  const age = Math.max(0, (now - acceptedPose.timestamp) / 1000);
+  const coast = Math.max(0, 1 - Math.max(0, age - GPS_COAST_SEC) / 1.5);
+  const previousHeading = osmSimHeadingDeg;
+  const previousE = osmSimE, previousN = osmSimN;
+  const hadPose = osmHasSimPose;
+  const speed = speedMps * coast;
+  const predictionSeconds = Math.min(age, GPS_COAST_SEC) + 0.75 * (1 - coast * coast);
 
-  if (!osmRawGpsValid && gpsLat !== null && gpsLon !== null) {
-    const [e, n] = latLonToAnchorEN(gpsLat, gpsLon);
-    osmRawGpsE = e;
-    osmRawGpsN = n;
-    osmRawGpsValid = true;
-    osmLastPoseTimeMs = performance.now();
-  }
-  if (!osmRawGpsValid) return 0;
+  if (roadTrack) {
+    const way = osmWays[roadTrack.wayIdx];
+    const { sign } = roadTrack;
+    const predicted = roadTrack.fixDistance + sign * speedMps * predictionSeconds;
+    let error = predicted - roadTrack.distance;
+    if (way.isClosedLoop) error -= Math.round(error / way.totalLen) * way.totalLen;
+    const correction = speed > 0
+      ? Math.max(-MAX_CORRECTION_MPS, Math.min(MAX_CORRECTION_MPS, sign * error * 1.6))
+      : 0;
+    if (!roadTrack.joining) roadTrack.distance += sign * Math.max(0, speed + correction) * dt;
+    if (!way.isClosedLoop) roadTrack.distance = Math.max(0, Math.min(way.totalLen, roadTrack.distance));
 
-  const isMoving = gpsHasFix && gpsKmh >= 1.5;
-  const moveSpeed = isMoving ? speedMps : 0;
-
-  if (!osmHasSimPose) {
-    const initMatch = matchOsmSegment(osmRawGpsE, osmRawGpsN, hasGpsHeading ? gpsHeadingDeg : 0, hasGpsHeading, isMoving);
-    if (initMatch) {
-      const laneOff = computeTargetLaneOffset(initMatch, true);
-      osmSimE = initMatch.projE + initMatch.rgtE * laneOff;
-      osmSimN = initMatch.projN + initMatch.rgtN * laneOff;
-      osmSimHeadingDeg = initMatch.travelBearingDeg;
-      osmCurrentLaneOffset = laneOff;
-      osmMatchedWayIdx = initMatch.seg.wayIdx;
-      osmMatchedSegIdx = initMatch.seg.segIdx;
-      osmMatchedTravelSign = initMatch.travelSign;
+    const sample = sampleTrackedWay(way, roadTrack.distance);
+    const before = sampleTrackedWay(way, roadTrack.distance - sign * ROAD_TANGENT_HALF_SPAN_M);
+    const after = sampleTrackedWay(way, roadTrack.distance + sign * ROAD_TANGENT_HALF_SPAN_M);
+    const de = after.e - before.e, dn = after.n - before.n;
+    const length = Math.hypot(de, dn);
+    const rightE = length > 1e-5 ? dn / length : sample.seg.uz * sign;
+    const rightN = length > 1e-5 ? -de / length : -sample.seg.ux * sign;
+    if (speed > 0) roadTrack.lane += (roadTrack.targetLane - roadTrack.lane) * (1 - Math.exp(-3 * dt));
+    const halfW = Math.max(0, sample.seg.halfW - OSM_CAR_MARGIN_M);
+    const lane = Math.max(-halfW, Math.min(halfW, roadTrack.lane));
+    const laneE = sample.e + rightE * lane;
+    const laneN = sample.n + rightN * lane;
+    const tangent = normalizeDeg(Math.atan2(-rightN, rightE) * 180 / Math.PI);
+    if (roadTrack.joining) {
+      const offsetE = laneE - osmSimE, offsetN = laneN - osmSimN;
+      const gap = Math.hypot(offsetE, offsetN);
+      const budget = (speed + MAX_CORRECTION_MPS) * dt;
+      if (gap <= budget) {
+        roadTrack.joining = false;
+        osmSimE = laneE;
+        osmSimN = laneN;
+      } else {
+        const bearing = normalizeDeg(Math.atan2(offsetE, offsetN) * 180 / Math.PI);
+        const angle = shortestAngleDiffDeg(bearing, osmSimHeadingDeg);
+        const turn = Math.max(-145 * dt, Math.min(145 * dt, angle));
+        osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + turn);
+        const radians = osmSimHeadingDeg * Math.PI / 180;
+        const step = budget * Math.max(0, Math.cos(angle * Math.PI / 180));
+        osmSimE += Math.sin(radians) * step;
+        osmSimN += Math.cos(radians) * step;
+      }
+      const delta = shortestAngleDiffDeg(tangent, osmSimHeadingDeg);
+      if (!roadTrack.joining && Math.abs(delta) > 5) {
+        roadTrack.joining = true;
+        osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + Math.max(-145 * dt, Math.min(145 * dt, delta)));
+      }
     } else {
-      osmSimE = osmRawGpsE;
-      osmSimN = osmRawGpsN;
-      osmSimHeadingDeg = hasGpsHeading ? gpsHeadingDeg : 0;
+      osmSimE = laneE;
+      osmSimN = laneN;
+      osmSimHeadingDeg = tangent;
     }
-    osmHasSimPose = true;
-  }
-
-  let predE = osmRawGpsE;
-  let predN = osmRawGpsN;
-  const fixAgeSec = Math.min(1.6, Math.max(0, (performance.now() - osmLastPoseTimeMs) / 1000));
-  const rawMatch = matchOsmSegment(osmRawGpsE, osmRawGpsN, hasGpsHeading ? gpsHeadingDeg : osmSimHeadingDeg, hasGpsHeading || osmHasSimPose, isMoving);
-
-  if (isMoving && fixAgeSec > 0.001) {
-    if (rawMatch) {
-      [predE, predN] = advancePointAlongWay(rawMatch, moveSpeed * fixAgeSec);
-    } else {
-      const hRad = ((hasGpsHeading ? gpsHeadingDeg : osmSimHeadingDeg) * Math.PI) / 180;
-      predE += Math.sin(hRad) * moveSpeed * fixAgeSec;
-      predN += Math.cos(hRad) * moveSpeed * fixAgeSec;
-    }
-  }
-
-  const targetMatch = matchOsmSegment(predE, predN, hasGpsHeading ? gpsHeadingDeg : osmSimHeadingDeg, hasGpsHeading || osmHasSimPose, isMoving);
-
-  const simRad = (osmSimHeadingDeg * Math.PI) / 180;
-  osmSimE += Math.sin(simRad) * moveSpeed * dt;
-  osmSimN += Math.cos(simRad) * moveSpeed * dt;
-
-  let yawRateDegPerSec = 0;
-
-  if (targetMatch) {
-    const nextName = targetMatch.seg.name || '';
-    const nextMs = targetMatch.seg.maxSpeed || getDefaultMaxSpeedKmh(targetMatch.seg.hw, targetMatch.seg.lanes);
-    if (nextName !== matchedRoadName) {
-      matchedRoadName = nextName;
-      updateEnvBadge();
-    }
-    if (nextMs !== matchedMaxSpeed) {
-      matchedMaxSpeed = nextMs;
-    }
-    updateSpeedLimitHud();
-
-    const targetWay = osmWays[targetMatch.seg.wayIdx];
-    const distOnWay = (targetMatch.seg.cumStart || 0) + targetMatch.t * targetMatch.seg.len;
-    const targetY = getBridgeElevation(targetWay, distOnWay);
-    osmSimY += (targetY - osmSimY) * (1 - Math.exp(-7.0 * dt));
-
-    const prevWayIdx = osmMatchedWayIdx;
-    osmMatchedWayIdx = targetMatch.seg.wayIdx;
-    osmMatchedSegIdx = targetMatch.seg.segIdx;
-    osmMatchedTravelSign = targetMatch.travelSign;
-
-    const targetLaneOff = computeTargetLaneOffset(targetMatch, prevWayIdx !== osmMatchedWayIdx);
-    if (osmCurrentLaneOffset === null || prevWayIdx !== osmMatchedWayIdx) {
-      osmCurrentLaneOffset = targetLaneOff;
-    } else {
-      osmCurrentLaneOffset += (targetLaneOff - osmCurrentLaneOffset) * (1 - Math.exp(-5.8 * dt));
-    }
-
-    const corridor = getLaneCorridor(targetMatch.seg);
-    osmCurrentLaneOffset = Math.max(corridor.minLat, Math.min(corridor.maxLat, osmCurrentLaneOffset));
-
-    const laneTargetE = targetMatch.projE + targetMatch.rgtE * osmCurrentLaneOffset;
-    const laneTargetN = targetMatch.projN + targetMatch.rgtN * osmCurrentLaneOffset;
-
-    const pullAlpha = 1 - Math.exp(-(isMoving ? 5.8 : 4.2) * dt);
-    osmSimE += (laneTargetE - osmSimE) * pullAlpha;
-    osmSimN += (laneTargetN - osmSimN) * pullAlpha;
-
-    const simT = Math.max(0, Math.min(1, ((osmSimE - targetMatch.seg.e0) * targetMatch.seg.ux + (osmSimN - targetMatch.seg.n0) * targetMatch.seg.uz) / targetMatch.seg.len));
-    const simProjE = targetMatch.seg.e0 + simT * targetMatch.seg.len * targetMatch.seg.ux;
-    const simProjN = targetMatch.seg.n0 + simT * targetMatch.seg.len * targetMatch.seg.uz;
-    const simDist = Math.hypot(osmSimE - simProjE, osmSimN - simProjN);
-
-    if (prevWayIdx === osmMatchedWayIdx || simDist <= targetMatch.seg.halfW + 3.0) {
-      const simLatOff = (osmSimE - simProjE) * targetMatch.rgtE + (osmSimN - simProjN) * targetMatch.rgtN;
-      const clampedSimLat = Math.max(corridor.minLat, Math.min(corridor.maxLat, simLatOff));
-      osmSimE = simProjE + targetMatch.rgtE * clampedSimLat;
-      osmSimN = simProjN + targetMatch.rgtN * clampedSimLat;
-    }
-
-    const lookAhead = Math.min(12.5, Math.max(4.8, 3.8 + moveSpeed * 0.42));
-    const desiredBearing = getSmoothedRoadBearing(targetMatch, lookAhead);
-    const hDiff = shortestAngleDiffDeg(desiredBearing, osmSimHeadingDeg);
-    const maxStep = (isMoving ? 88.0 : 52.0) * dt;
-    const rawStep = hDiff * (1 - Math.exp(-(isMoving ? 7.2 : 4.8) * dt));
-    const stepDeg = Math.max(-maxStep, Math.min(maxStep, rawStep));
-    osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + stepDeg);
-    yawRateDegPerSec = dt > 0 ? stepDeg / dt : 0;
+    const meters = roadDistance({ seg: sample.seg, t: sample.localT });
+    osmSimY += (getBridgeElevation(way, meters) - osmSimY) * (1 - Math.exp(-7 * dt));
   } else {
-    if (matchedRoadName !== '') {
-      matchedRoadName = '';
-      updateEnvBadge();
-    }
-    if (matchedMaxSpeed !== 0) {
-      matchedMaxSpeed = 0;
-      updateSpeedLimitHud();
-    }
-    osmSimY += (0 - osmSimY) * (1 - Math.exp(-6.0 * dt));
-    const pullAlpha = 1 - Math.exp(-4.5 * dt);
-    osmSimE += (predE - osmSimE) * pullAlpha;
-    osmSimN += (predN - osmSimN) * pullAlpha;
-    if (hasGpsHeading) {
-      const hDiff = shortestAngleDiffDeg(gpsHeadingDeg, osmSimHeadingDeg);
-      const maxStep = 75.0 * dt;
-      const rawStep = hDiff * (1 - Math.exp(-6.0 * dt));
-      const stepDeg = Math.max(-maxStep, Math.min(maxStep, rawStep));
-      osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + stepDeg);
-      yawRateDegPerSec = dt > 0 ? stepDeg / dt : 0;
+    const [e, n] = latLonToAnchorEN(acceptedPose.lat, acceptedPose.lon);
+    if (!osmHasSimPose) {
+      osmSimE = e;
+      osmSimN = n;
+      osmSimHeadingDeg = hasGpsHeading ? gpsHeadingDeg : 0;
+    } else if (speed > 0) {
+      const delta = hasGpsHeading ? shortestAngleDiffDeg(gpsHeadingDeg, osmSimHeadingDeg) : 0;
+      osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + delta * (1 - Math.exp(-7 * dt)));
+      const radians = osmSimHeadingDeg * Math.PI / 180;
+      const forwardE = Math.sin(radians), forwardN = Math.cos(radians);
+      const offsetE = e - osmSimE, offsetN = n - osmSimN;
+      const forwardError = offsetE * forwardE + offsetN * forwardN;
+      const sideError = offsetE * forwardN - offsetN * forwardE;
+      const correction = Math.max(-MAX_CORRECTION_MPS,
+        Math.min(MAX_CORRECTION_MPS, forwardError + speedMps * predictionSeconds));
+      const step = Math.max(0, speed + correction) * dt;
+      const side = Math.max(-1, Math.min(1, sideError)) * dt;
+      osmSimE += forwardE * step + forwardN * side;
+      osmSimN += forwardN * step - forwardE * side;
     }
   }
 
+  if (hadPose) osmTravelM = Math.hypot(osmSimE - previousE, osmSimN - previousN);
+  osmHasSimPose = true;
   smoothedHeadingDeg = osmSimHeadingDeg;
   osmRotGroup.rotation.y = (osmSimHeadingDeg * Math.PI) / 180;
   osmWorldGroup.position.set(osmSimE, -osmSimY, -osmSimN);
   updateOsmTraffic(dt);
-  updateOsmRouteProgress();
-  return yawRateDegPerSec;
+  if (now - routeUpdatedAt >= ROUTE_UPDATE_MS) {
+    routeUpdatedAt = now;
+    updateOsmRouteProgress();
+  }
+  return dt > 0 && speed > 0 ? shortestAngleDiffDeg(osmSimHeadingDeg, previousHeading) / dt : 0;
 }
 
 function syncRoadVisibility() {
@@ -7168,52 +7123,54 @@ function syncRoadVisibility() {
   syncXmasVisibility();
 }
 
-window.__onGpsPose = (lat, lon, headingDeg, speedKmh) => {
-  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp) => {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) ||
+      !Number.isFinite(accuracy) || accuracy < 0 || accuracy > MAX_GPS_ACCURACY_M ||
+      !Number.isFinite(timestamp) || Date.now() - timestamp > GPS_STALE_MS ||
+      timestamp > Date.now() + 1000 || (acceptedPose && timestamp <= acceptedPose.timestamp)) return;
+
+  let previous = acceptedPose;
+  let east = 0, north = 0, distance = 0;
+  if (previous) {
+    const metersPerLon = 111320 * Math.cos(lat * Math.PI / 180);
+    east = (lon - previous.lon) * metersPerLon;
+    north = (lat - previous.lat) * 111320;
+    distance = Math.hypot(east, north);
+    const elapsed = (timestamp - previous.timestamp) / 1000;
+    const speed = Math.max((speedKmh || 0) / 3.6, gpsKmh / 3.6);
+    if (distance > Math.min(140, speed * elapsed * 1.8 + Math.max(12, accuracy + previous.accuracy))) {
+      if (outlierPose && timestamp <= outlierPose.timestamp) return;
+      const seconds = outlierPose ? (timestamp - outlierPose.timestamp) / 1000 : Infinity;
+      const gap = outlierPose
+        ? Math.hypot((lon - outlierPose.lon) * metersPerLon, (lat - outlierPose.lat) * 111320)
+        : Infinity;
+      const consistent = seconds <= 3 && gap <= Math.max(12, accuracy + outlierPose.accuracy) + speed * seconds;
+      outlierPose = { lat, lon, accuracy, timestamp, count: consistent ? outlierPose.count + 1 : 1 };
+      if (outlierPose.count < 3) return;
+      previous = null;
+    }
+  }
+
+  if (speedKmh >= HEADING_MIN_KMH) {
+    const heading = Number.isFinite(headingDeg) && headingDeg >= 0 ? headingDeg
+      : previous && distance >= Math.max(1.5, Math.min(6, accuracy * 0.4))
+        ? Math.atan2(east, north) * 180 / Math.PI : NaN;
+    if (Number.isFinite(heading)) {
+      gpsHeadingDeg = normalizeDeg(heading);
+      if (!hasGpsHeading) smoothedHeadingDeg = gpsHeadingDeg;
+      hasGpsHeading = true;
+    }
+  }
+
+  outlierPose = null;
+  acceptedPose = { lat, lon, accuracy, timestamp };
   gpsLat = lat;
   gpsLon = lon;
-
-  if (Number.isFinite(headingDeg) && headingDeg >= 0) {
-    const norm = normalizeDeg(headingDeg);
-    if (!hasGpsHeading) smoothedHeadingDeg = norm;
-    gpsHeadingDeg = norm;
-    hasGpsHeading = true;
-    osmPrevFixLat = lat;
-    osmPrevFixLon = lon;
-  } else if (!Number.isNaN(osmPrevFixLat) && !Number.isNaN(osmPrevFixLon)) {
-    const cosL = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
-    const dE = (lon - osmPrevFixLon) * 111320.0 * cosL;
-    const dN = (lat - osmPrevFixLat) * 111320.0;
-    if (Math.hypot(dE, dN) >= 2.5) {
-      const norm = normalizeDeg((Math.atan2(dE, dN) * 180) / Math.PI);
-      if (!hasGpsHeading) smoothedHeadingDeg = norm;
-      gpsHeadingDeg = norm;
-      hasGpsHeading = true;
-      osmPrevFixLat = lat;
-      osmPrevFixLon = lon;
-    }
-  } else {
-    osmPrevFixLat = lat;
-    osmPrevFixLon = lon;
-  }
-
-  if (Number.isFinite(speedKmh) && speedKmh >= 0) {
-    const nextKmh = speedKmh < GPS_ZERO_KMH_THRESHOLD ? 0 : speedKmh;
-    if (Math.abs(nextKmh - gpsKmh) >= 0.5) {
-      gpsKmh = nextKmh;
-      if (gpsHasFix) updateSpeedDisplay();
-    } else {
-      gpsKmh = nextKmh;
-    }
-  }
-
-  if (!Number.isNaN(osmAnchorLat) && !Number.isNaN(osmAnchorLon)) {
-    const [e, n] = latLonToAnchorEN(lat, lon);
-    osmRawGpsE = e;
-    osmRawGpsN = n;
-    osmRawGpsValid = true;
-    osmLastPoseTimeMs = performance.now();
-  }
+  gpsLastUpdateMs = timestamp;
+  gpsHasFix = true;
+  gpsKmh = Number.isFinite(speedKmh) && speedKmh >= GPS_ZERO_KMH_THRESHOLD ? speedKmh : 0;
+  updateSpeedDisplay();
+  if (effectiveGear === 'drive' && activeTab === 'car' && !document.hidden && !hostRenderPaused) refreshRoadMatch();
 };
 
 window.__onRoadsUpdate = (payload) => {
@@ -8548,6 +8505,7 @@ window.__onWeatherUpdate = (code, tempC, isDay, windKmh, updatedMs) => {
 function applyEffectiveGear(gear, instantCam = false) {
   const isDrive = gear === 'drive';
   effectiveGear = gear;
+  if (isDrive) refreshRoadMatch();
   if (isDrive) userPickedCamInPark = false;
   gearBadge.textContent = isDrive ? 'D' : 'P';
   gearBadge.classList.toggle('gear-d', isDrive);
@@ -8632,12 +8590,12 @@ function evaluateAutoGear(now) {
   }
 }
 
-window.__onGpsUpdate = (rawKmh, hasFix, _accuracy, permState) => {
+window.__onGpsUpdate = (_rawKmh, hasFix, _accuracy, permState) => {
   gpsPermState = permState || gpsPermState;
-  gpsHasFix = Boolean(hasFix);
-  const safeVal = Number.isFinite(rawKmh) && rawKmh > 0 ? rawKmh : 0;
-  gpsKmh = safeVal < GPS_ZERO_KMH_THRESHOLD ? 0 : safeVal;
-  gpsLastUpdateMs = Date.now();
+  if (!hasFix) {
+    gpsHasFix = false;
+    gpsKmh = 0;
+  }
   updateSpeedDisplay();
 };
 
@@ -8649,7 +8607,8 @@ function initFallbackGeolocation() {
       window.__onGpsUpdate(Math.max(0, mps * 3.6), true, pos.coords.accuracy || 0, 'granted');
       if (pos.coords && Number.isFinite(pos.coords.latitude) && Number.isFinite(pos.coords.longitude)) {
         const h = Number.isFinite(pos.coords.heading) ? pos.coords.heading : -1;
-        window.__onGpsPose(pos.coords.latitude, pos.coords.longitude, h, Math.max(0, mps * 3.6));
+        window.__onGpsPose(pos.coords.latitude, pos.coords.longitude, h, Math.max(0, mps * 3.6),
+          pos.coords.accuracy, pos.timestamp);
       }
     },
     (err) => {
@@ -8671,8 +8630,8 @@ function initCarScene() {
     camera = new THREE.PerspectiveCamera(39, Math.max(1, carWrap.clientWidth) / Math.max(1, carWrap.clientHeight), 0.1, 450);
     camera.position.set(...VIEW_PRESETS.park.pos);
 
-    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'default' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAX_DPR));
     renderer.setSize(carWrap.clientWidth, carWrap.clientHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -9270,11 +9229,18 @@ function updateAmbientWeather(dt, driveSpeedMps) {
 }
 
 function startCarLoop() {
-  if (rafId !== null || !renderer) return;
+  if (rafId !== null || !renderer || activeTab !== 'car' || document.hidden || hostRenderPaused) return;
+  if (effectiveGear === 'drive') refreshRoadMatch();
   lastTime = performance.now();
+  let nextFrame = lastTime;
   const loop = (now) => {
     rafId = requestAnimationFrame(loop);
-    const dt = Math.min(0.05, (now - lastTime) / 1000);
+    const fps = effectiveGear === 'drive' && (gpsKmh >= 1 || (!acceptedPose && controlMode === 'drive'))
+      ? TARGET_FPS : IDLE_FPS;
+    const frameMs = 1000 / fps;
+    if (now + 0.5 < nextFrame) return;
+    nextFrame += frameMs * Math.max(1, Math.floor((now - nextFrame) / frameMs) + 1);
+    const dt = Math.min(0.1, (now - lastTime) / 1000);
     lastTime = now;
 
     if (gpsHasFix && Date.now() - gpsLastUpdateMs > GPS_STALE_MS) { gpsHasFix = false; gpsKmh = 0; updateSpeedDisplay(); }
@@ -9299,12 +9265,12 @@ function startCarLoop() {
       const osmOn = isOsmRoadEffective();
       speedMps = gpsHasFix && gpsKmh >= 1.5
         ? gpsKmh / 3.6
-        : (!osmOn && controlMode === 'drive' ? MANUAL_PREVIEW_SPEED_MPS : 0);
+        : (!osmOn && !acceptedPose && controlMode === 'drive' ? MANUAL_PREVIEW_SPEED_MPS : 0);
 
       if (osmOn) {
         yawRateDegPerSec = updateOsmMotion(dt, speedMps);
         for (let i = 0; i < wheelPivots.length; i++) {
-          wheelPivots[i].spin += (speedMps * dt) / wheelPivots[i].radius;
+          wheelPivots[i].spin += osmTravelM / wheelPivots[i].radius;
         }
       } else {
         if (hasGpsHeading) {
@@ -9396,6 +9362,17 @@ function startCarLoop() {
 function stopCarLoop() {
   if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
 }
+
+window.__setHostRenderPaused = (paused) => {
+  hostRenderPaused = paused;
+  if (paused) stopCarLoop();
+  else startCarLoop();
+};
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopCarLoop();
+  else startCarLoop();
+});
 
 function onCarResize() {
   if (!renderer || !camera) return;
