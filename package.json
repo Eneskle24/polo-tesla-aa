@@ -1,0 +1,13 @@
+{
+  "name": "polo-kokpit",
+  "version": "1.8.0",
+  "private": true,
+  "scripts": {
+    "build:android-assets": "node web/build-android.mjs",
+    "test": "node --test web/tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.24.0",
+    "three": "0.170.0"
+  }
+}
