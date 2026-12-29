@@ -398,8 +398,7 @@ function getXmasCountdownText() {
 
 function isOsmRoadEffective() {
   if (roadMode === 'classic') return false;
-  const hasWays = Boolean(osmData && Array.isArray(osmData.ways) && osmData.ways.length > 0);
-  if (!hasWays) return false;
+  if (!osmRoadMesh || !osmData) return false;
   if (roadMode === 'osm') return true;
   if (gpsLat !== null && gpsLon !== null && Number.isFinite(osmData.lat) && Number.isFinite(osmData.lon)) {
     const cosL = Math.max(0.2, Math.cos((gpsLat * Math.PI) / 180));
@@ -6639,7 +6638,7 @@ function rebuildOsmGeometry(prepared) {
   const dashIdx = [];
 
   for (let rw = 0; rw < rawWaysConverted.length; rw++) {
-    const { way, wOrder, metrics, wayPts } = rawWaysConverted[rw];
+    const { way, wOrder, rawPts, metrics, wayPts } = rawWaysConverted[rw];
     const hw = metrics.hw;
     const lanes = metrics.lanes;
     const halfW = metrics.halfW;
@@ -7303,6 +7302,7 @@ window.__onRoadsUpdate = async (payload, contentKey) => {
     if (!projected || !pending()) return;
     const prepared = await prepareOsmSceneData(payload, projected, pending);
     if (!prepared || !pending()) return;
+    if (!prepared.rawWaysConverted.some(({ wayPts }) => wayPts.length >= 2)) return;
     osmData = payload;
     if (gpsLat === null) {
       gpsLat = lat;
@@ -7316,6 +7316,7 @@ window.__onRoadsUpdate = async (payload, contentKey) => {
     lastRoadTileKey = key;
     updateEnvBadge();
   } catch (error) {
+    if (scene) syncRoadVisibility();
     console.warn('Yol verisi hazırlanamadı:', error);
   } finally {
     if (pending()) pendingRoadTile = null;
