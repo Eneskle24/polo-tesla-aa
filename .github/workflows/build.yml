@@ -563,6 +563,9 @@ jobs:
               private volatile double lastKmh = 0.0;
               private volatile float lastAccuracy = 0f;
               private volatile long lastFixTimeMs = 0L;
+              private double poseLat = Double.NaN;
+              private double poseLon = Double.NaN;
+              private double poseBearing = -1.0;
               private volatile double lastLat = Double.NaN;
               private volatile double lastLon = Double.NaN;
               private boolean gpsListening = false;
@@ -646,7 +649,6 @@ jobs:
                       if (lastFixTimeMs > 0 && age > 5500) {
                           lastKmh = 0.0;
                           pushGpsToJs(0.0, false, 0f);
-                          pushPoseToJs();
                       } else if (!hasFineLocation()) {
                           pushGpsToJs(0.0, false, 0f);
                       }
@@ -927,14 +929,19 @@ jobs:
                   updateEnvFromLocation(loc, true);
 
                   float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
-                  if (acc > 35f) return;
+                  if (acc > 30f) return;
+                  long timestamp = loc.getTime();
+                  if (timestamp <= lastFixTimeMs || System.currentTimeMillis() - timestamp > 5000L) return;
 
                   double kmh = loc.hasSpeed() ? Math.max(0.0, loc.getSpeed() * 3.6) : 0.0;
                   lastLat = loc.getLatitude();
                   lastLon = loc.getLongitude();
                   lastKmh = kmh;
                   lastAccuracy = acc;
-                  lastFixTimeMs = System.currentTimeMillis();
+                  lastFixTimeMs = timestamp;
+                  poseLat = loc.getLatitude();
+                  poseLon = loc.getLongitude();
+                  poseBearing = loc.hasBearing() ? normalizeBearing(loc.getBearing()) : -1.0;
                   pushGpsToJs(kmh, true, acc);
                   pushPoseToJs();
               }
@@ -1705,12 +1712,11 @@ jobs:
               }
 
               private void pushPoseToJs() {
-                  if (Double.isNaN(lastLat) || Double.isNaN(lastLon)) return;
-                  double heading = Double.isNaN(lastHeadingDeg) ? -1.0 : lastHeadingDeg;
+                  if (lastFixTimeMs <= 0 || Double.isNaN(poseLat) || Double.isNaN(poseLon)) return;
                   String js = String.format(
                           Locale.US,
-                          "if(window.__onGpsPose)window.__onGpsPose(%.6f,%.6f,%.2f,%.2f);",
-                          lastLat, lastLon, heading, lastKmh
+                          "if(window.__onGpsPose)window.__onGpsPose(%.7f,%.7f,%.2f,%.2f,%.1f,%d);",
+                          poseLat, poseLon, poseBearing, lastKmh, lastAccuracy, lastFixTimeMs
                   );
                   evalJs(js);
               }
@@ -2044,6 +2050,7 @@ jobs:
 
               public void onResume() {
                   if (webView != null) webView.onResume();
+                  evalJs("window.__setHostRenderPaused?.(false)");
                   if (hasFineLocation()) startGpsUpdates();
                   else if (hasAnyLocation()) seedEnvFromCoarseLocation();
                   pushUiPrefsToJs();
@@ -2059,7 +2066,10 @@ jobs:
               public void onPause() {
                   mainHandler.removeCallbacks(gpsHeartbeat);
                   stopGpsUpdates();
-                  if (webView != null) webView.onPause();
+                  if (webView != null) {
+                      webView.evaluateJavascript("window.__setHostRenderPaused?.(true)", null);
+                      webView.onPause();
+                  }
               }
 
               public void onDestroy() {
