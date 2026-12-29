@@ -85,7 +85,7 @@ body.zen-mode #app {
   height: 100dvh;
 }
 
-body.zen-mode #bottom-dock {
+#bottom-dock.is-idle {
   transform: translateY(100%);
   opacity: 0;
   pointer-events: none;
@@ -146,16 +146,13 @@ body.zen-mode #bottom-dock {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  min-height: 42px;
-  padding: 8px 14px;
-  border-radius: 12px;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, 0.18);
   background: var(--surface);
   color: var(--text);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
   cursor: pointer;
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
@@ -296,17 +293,6 @@ html.theme-light .hud-toggle-btn {
   display: none;
 }
 
-.credit-tag {
-  position: absolute;
-  bottom: 6px;
-  left: 50%;
-  transform: translateX(-50%);
-  font-size: 9px;
-  color: var(--credit);
-  letter-spacing: 0.3px;
-  pointer-events: none;
-}
-
 .floating-panel {
   position: absolute;
   display: flex;
@@ -333,8 +319,7 @@ html.theme-light .hud-toggle-btn {
 #view-car.hud-hidden .panel-left,
 #view-car.hud-hidden .panel-right,
 #view-car.hud-hidden #gear-badge,
-#view-car.hud-hidden #gps-badge,
-#view-car.hud-hidden .credit-tag {
+#view-car.hud-hidden #gps-badge {
   display: none !important;
 }
 
@@ -911,6 +896,14 @@ html.theme-light .hud-toggle-btn {
   background: var(--dock-bg);
   border-top: 1px solid var(--border);
   transition: transform 0.25s ease, opacity 0.25s ease;
+}
+
+.hud-toggle-slash {
+  display: none;
+}
+
+.hud-toggle-btn.is-hidden-mode .hud-toggle-slash {
+  display: initial;
 }
 
 .dock-btn {
