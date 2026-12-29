@@ -79,8 +79,17 @@
         <button id="btn-config" class="chip-btn" type="button">Konfigürasyon</button>
         <button id="btn-doors" class="chip-btn toggle-btn" type="button">Kapılar</button>
         <button id="btn-trunk" class="chip-btn toggle-btn" type="button">Bagaj</button>
+        <button id="btn-dance" class="chip-btn toggle-btn" type="button">Dans Modu</button>
         <button id="btn-theme" class="chip-btn toggle-btn" type="button">Tema: Oto</button>
       </div>
+
+      <audio
+        id="dance-audio"
+        class="hidden"
+        src="../assets/sounds/efekt_5.mp3"
+        loop
+        preload="none"
+      ></audio>
 
       <!-- Araç Konfigürasyonu Paneli (Renk Seçimi) -->
       <div id="config-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Araç Konfigürasyonu">

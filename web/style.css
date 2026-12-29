@@ -408,6 +408,12 @@ html.theme-light .hud-toggle-btn {
   color: var(--text);
 }
 
+#btn-dance.active {
+  background: rgba(236, 72, 153, 0.24);
+  border-color: rgba(244, 114, 182, 0.72);
+  color: var(--text);
+}
+
 .chip-btn:disabled {
   opacity: 0.36;
   pointer-events: none;
