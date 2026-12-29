@@ -1337,24 +1337,31 @@ jobs:
 
               private static JSONArray extractRingPoints(JSONArray geom, double scale) {
                   if (geom == null || geom.length() < 3) return null;
-                  JSONArray pts = new JSONArray();
-                  double firstLat = Double.NaN, firstLon = Double.NaN;
-                  for (int j = 0; j < geom.length(); j++) {
-                      JSONObject p = geom.optJSONObject(j);
-                      if (p == null) continue;
-                      double la = Math.round(p.optDouble("lat") * scale) / scale;
-                      double lo = Math.round(p.optDouble("lon") * scale) / scale;
-                      if (j == 0) {
-                          firstLat = la;
-                          firstLon = lo;
-                      } else if (j == geom.length() - 1
-                              && Math.abs(la - firstLat) < 1e-6
-                              && Math.abs(lo - firstLon) < 1e-6) {
-                          continue;
+                  try {
+                      JSONArray pts = new JSONArray();
+                      double firstLat = Double.NaN, firstLon = Double.NaN;
+                      for (int j = 0; j < geom.length(); j++) {
+                          JSONObject p = geom.optJSONObject(j);
+                          if (p == null) continue;
+                          double rawLa = p.optDouble("lat");
+                          double rawLo = p.optDouble("lon");
+                          if (!Double.isFinite(rawLa) || !Double.isFinite(rawLo)) continue;
+                          double la = Math.round(rawLa * scale) / scale;
+                          double lo = Math.round(rawLo * scale) / scale;
+                          if (j == 0) {
+                              firstLat = la;
+                              firstLon = lo;
+                          } else if (j == geom.length() - 1
+                                  && Math.abs(la - firstLat) < 1e-6
+                                  && Math.abs(lo - firstLon) < 1e-6) {
+                              continue;
+                          }
+                          pts.put(new JSONArray().put(la).put(lo));
                       }
-                      pts.put(new JSONArray().put(la).put(lo));
+                      return pts.length() >= 3 ? pts : null;
+                  } catch (Exception ignored) {
+                      return null;
                   }
-                  return pts.length() >= 3 ? pts : null;
               }
 
               private String compactOverpassRoads(String rawJson, double centerLat, double centerLon) {
