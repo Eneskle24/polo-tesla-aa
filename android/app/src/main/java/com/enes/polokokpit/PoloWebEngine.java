@@ -96,9 +96,8 @@ public class PoloWebEngine implements LocationListener {
     private static final long TILE_CACHE_TTL_MS = 30L * 60L * 1000L;
     private static final int MAX_TILE_CACHE = 5;
     private static final String[] OVERPASS_ENDPOINTS = {
-            "https://overpass-api.de/api/interpreter",
-            "https://overpass.kumi.systems/api/interpreter",
-            "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
+            "https://overpass.private.coffee/api/interpreter",
+            "https://maps.vk.com/osm/tools/overpass/api/interpreter"
     };
 
     private static final class RoadTile {
@@ -320,7 +319,17 @@ public class PoloWebEngine implements LocationListener {
     private volatile double wxLat = Double.NaN;
     private volatile double wxLon = Double.NaN;
 
-    private volatile long overpassLastAttemptMs = 0L;
+    private long nextRoadAttemptMs;
+    private long roadRateLimitUntilMs;
+    private double lastRoadAttemptLat = Double.NaN;
+    private double lastRoadAttemptLon = Double.NaN;
+    private volatile double roadTargetLat = Double.NaN;
+    private volatile double roadTargetLon = Double.NaN;
+    private boolean roadRequestsActive;
+    private long lastMockFixMs;
+    private boolean poseMock;
+    private String roadLoadState = "waiting";
+    private final Runnable retryRoads = () -> fetchOverpassRoadsIfNeeded(roadTargetLat, roadTargetLon);
     private volatile double overpassLat = Double.NaN;
     private volatile double overpassLon = Double.NaN;
     private volatile String lastRoadsJson = null;
@@ -339,7 +348,7 @@ public class PoloWebEngine implements LocationListener {
         public void onLocationChanged(Location location) {
             if (location == null) return;
             float acc = location.hasAccuracy() ? location.getAccuracy() : 999f;
-            if (acc <= 25f && (System.currentTimeMillis() - lastFixTimeMs) > 600L) {
+            if (location.isFromMockProvider() || (acc <= 25f && (System.currentTimeMillis() - lastFixTimeMs) > 600L)) {
                 handleLocation(location);
             }
         }
@@ -430,7 +439,21 @@ public class PoloWebEngine implements LocationListener {
                 }
             }
             if (baos.size() > 0) {
-                lastRoadsJson = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+                String json = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+                JSONObject tile = new JSONObject(json);
+                JSONArray ways = tile.optJSONArray("ways");
+                double lat = tile.optDouble("lat"), lon = tile.optDouble("lon");
+                if (ways != null && ways.length() > 0 && Double.isFinite(lat) && Double.isFinite(lon)) {
+                    lastRoadsJson = json;
+                    long savedAt = tile.optLong("ts", f.lastModified());
+                    synchronized (roadTileCache) {
+                        roadTileCache.add(new RoadTile(lat, lon, savedAt, json));
+                    }
+                    if (System.currentTimeMillis() - savedAt <= TILE_CACHE_TTL_MS) {
+                        overpassLat = lat;
+                        overpassLon = lon;
+                    }
+                }
             }
         } catch (Exception ignored) {
         }
@@ -496,7 +519,13 @@ public class PoloWebEngine implements LocationListener {
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                if (isLocal(request.getUrl())) return null;
+                Uri url = request.getUrl();
+                String path = url.getPath();
+                boolean mapTile = !request.isForMainFrame() && "GET".equals(request.getMethod())
+                        && "https".equals(url.getScheme()) && "tiles.openfreemap.org".equals(url.getHost())
+                        && (url.getPort() == -1 || url.getPort() == 443) && path != null
+                        && ("/planet".equals(path) || (path.startsWith("/planet/") && path.endsWith(".pbf")));
+                if (isLocal(url) || mapTile) return null;
                 return new WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden",
                         java.util.Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
             }
@@ -511,6 +540,7 @@ public class PoloWebEngine implements LocationListener {
                 pushPoseToJs();
                 pushCoastToJs();
                 pushWeatherToJs();
+                pushRoadStateToJs();
                 pushRoadsToJs();
                 pushRouteToJs();
                 if (forcedDarkMode != null) {
@@ -623,7 +653,6 @@ public class PoloWebEngine implements LocationListener {
                     gpsListening = true;
                     Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
                     if (last != null) {
-                        updateEnvFromLocation(last, true);
                         if (System.currentTimeMillis() - last.getTime() < 8000L) {
                             handleLocation(last);
                         }
@@ -680,12 +709,18 @@ public class PoloWebEngine implements LocationListener {
 
     private void handleLocation(Location loc) {
         if (loc == null) return;
+        long now = System.currentTimeMillis();
+        boolean mock = loc.isFromMockProvider();
+        if (!mock && now - lastMockFixMs < 15000L) return;
+        long timestamp = mock ? now : loc.getTime();
+        if (timestamp <= lastFixTimeMs || now - timestamp > 5000L || timestamp > now + 1000L) return;
+        if (mock) lastMockFixMs = now;
         updateEnvFromLocation(loc, true);
 
         float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
+        if (mock) acc = Math.min(acc, 25f);
         if (acc > 30f) return;
-        long timestamp = loc.getTime();
-        if (timestamp <= lastFixTimeMs || System.currentTimeMillis() - timestamp > 5000L) return;
+        poseMock = mock;
 
         double kmh = loc.hasSpeed() ? Math.max(0.0, loc.getSpeed() * 3.6) : 0.0;
         lastLat = loc.getLatitude();
@@ -706,7 +741,9 @@ public class PoloWebEngine implements LocationListener {
         float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
         double lat = loc.getLatitude();
         double lon = loc.getLongitude();
-        if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || (isGpsSource && acc <= 35f)) {
+        if (!isGpsSource && System.currentTimeMillis() - lastMockFixMs < 15000L) return;
+        if (!Double.isFinite(lat) || !Double.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return;
+        if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || (isGpsSource && (acc <= 35f || loc.isFromMockProvider()))) {
             lastLat = lat;
             lastLon = lon;
         }
@@ -808,7 +845,14 @@ public class PoloWebEngine implements LocationListener {
         }
 
         fetchWeatherIfNeeded(lat, lon);
-        fetchOverpassRoadsIfNeeded(lat, lon);
+        if (loc.isFromMockProvider() || (isGpsSource && acc <= 100f)
+                || (!Double.isFinite(roadTargetLat) && !isGpsSource && acc <= 1500f)) {
+            boolean moved = !Double.isFinite(roadTargetLat) || distanceMeters(lat, lon, roadTargetLat, roadTargetLon) >= 20.0;
+            roadTargetLat = lat;
+            roadTargetLon = lon;
+            if (moved) pushRoadStateToJs();
+            fetchOverpassRoadsIfNeeded(lat, lon);
+        }
     }
 
     private static int resolveSeaSide(double carBearingDeg, double segBearingDeg, int currentSide) {
@@ -921,7 +965,7 @@ public class PoloWebEngine implements LocationListener {
         });
     }
 
-    private String findCachedRoadTile(double lat, double lon) {
+    private RoadTile findCachedRoadTile(double lat, double lon) {
         long now = System.currentTimeMillis();
         synchronized (roadTileCache) {
             for (int i = roadTileCache.size() - 1; i >= 0; i--) {
@@ -931,7 +975,7 @@ public class PoloWebEngine implements LocationListener {
                     continue;
                 }
                 if (distanceMeters(lat, lon, t.lat, t.lon) <= 105.0) {
-                    return t.json;
+                    return t;
                 }
             }
         }
@@ -947,133 +991,180 @@ public class PoloWebEngine implements LocationListener {
         }
     }
 
+    private void pushRoadStateToJs() {
+        String lat = Double.isFinite(roadTargetLat) ? Double.toString(roadTargetLat) : "null";
+        String lon = Double.isFinite(roadTargetLon) ? Double.toString(roadTargetLon) : "null";
+        evalJs("window.__onRoadState?.(" + JSONObject.quote(roadLoadState) + "," + lat + "," + lon + ");");
+    }
+
+    private void setRoadState(String state) {
+        if (state.equals(roadLoadState)) return;
+        roadLoadState = state;
+        pushRoadStateToJs();
+    }
+
+    private void scheduleRoadRetry(long delay) {
+        mainHandler.removeCallbacks(retryRoads);
+        if (roadRequestsActive) mainHandler.postDelayed(retryRoads, Math.max(0L, delay));
+    }
+
     private void fetchOverpassRoadsIfNeeded(double lat, double lon) {
-        if (!Double.isNaN(overpassLat) && !Double.isNaN(overpassLon)
-                && distanceMeters(lat, lon, overpassLat, overpassLon) < OVERPASS_MIN_MOVE_M) {
+        if (!roadRequestsActive || !Double.isFinite(lat) || !Double.isFinite(lon)) return;
+        if (Double.isFinite(overpassLat) && distanceMeters(lat, lon, overpassLat, overpassLon) < OVERPASS_MIN_MOVE_M) {
+            setRoadState("ready");
             return;
         }
 
-        String cachedTile = findCachedRoadTile(lat, lon);
-        if (cachedTile != null) {
-            overpassLat = lat;
-            overpassLon = lon;
-            lastRoadsJson = cachedTile;
+        RoadTile cached = findCachedRoadTile(lat, lon);
+        if (cached != null) {
+            overpassLat = cached.lat;
+            overpassLon = cached.lon;
+            lastRoadsJson = cached.json;
+            setRoadState("ready");
             pushRoadsToJs();
             return;
         }
 
+        if (overpassFetching.get()) {
+            setRoadState("loading");
+            return;
+        }
         long now = System.currentTimeMillis();
-        if (now - overpassLastAttemptMs < OVERPASS_COOLDOWN_MS) return;
-        if (!overpassFetching.compareAndSet(false, true)) return;
-        final double prevLat = overpassLat;
-        final double prevLon = overpassLon;
-        overpassLastAttemptMs = now;
-        overpassLat = lat;
-        overpassLon = lon;
+        boolean newRegion = !Double.isFinite(lastRoadAttemptLat)
+                || distanceMeters(lat, lon, lastRoadAttemptLat, lastRoadAttemptLon) > OVERPASS_ROAD_RADIUS_M;
+        long earliest = Math.max(roadRateLimitUntilMs, newRegion ? 0L : nextRoadAttemptMs);
+        if (now < earliest) {
+            scheduleRoadRetry(earliest - now);
+            return;
+        }
 
-        netExecutor.execute(() -> {
-            boolean success = false;
-            boolean rateLimited = false;
-            try {
-                String ql = String.format(
-                        Locale.US,
-                        "[out:json][timeout:16];("
-                                + "way(around:%d,%.5f,%.5f)[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$\"];"
-                                + "way(around:%d,%.5f,%.5f)[\"landuse\"~\"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|cemetery)$\"];"
-                                + "relation(around:%d,%.5f,%.5f)[\"landuse\"~\"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|cemetery)$\"];"
-                                + "way(around:%d,%.5f,%.5f)[\"leisure\"~\"^(park|garden|pitch|playground|golf_course|nature_reserve)$\"];"
-                                + "relation(around:%d,%.5f,%.5f)[\"leisure\"~\"^(park|garden|pitch|playground|golf_course|nature_reserve)$\"];"
-                                + "way(around:%d,%.5f,%.5f)[\"natural\"~\"^(wood|scrub|grassland|heath)$\"];"
-                                + "relation(around:%d,%.5f,%.5f)[\"natural\"~\"^(wood|scrub|grassland|heath)$\"];"
-                                + "way(around:%d,%.5f,%.5f)[\"building\"];"
-                                + "relation(around:%d,%.5f,%.5f)[\"building\"];"
-                                + "node(around:%d,%.5f,%.5f)[\"natural\"=\"tree\"];"
-                                + "node(around:%d,%.5f,%.5f)[\"highway\"=\"street_lamp\"];"
-                                + "node(around:%d,%.5f,%.5f)[\"highway\"=\"traffic_signals\"];"
-                                + "node(around:%d,%.5f,%.5f)[\"highway\"=\"crossing\"];"
-                                + "way(around:%d,%.5f,%.5f)[\"natural\"=\"coastline\"];"
-                                + ");out geom;",
-                        OVERPASS_ROAD_RADIUS_M, lat, lon,
-                        OVERPASS_GREEN_RADIUS_M, lat, lon,
-                        OVERPASS_GREEN_RADIUS_M, lat, lon,
-                        OVERPASS_GREEN_RADIUS_M, lat, lon,
-                        OVERPASS_GREEN_RADIUS_M, lat, lon,
-                        OVERPASS_GREEN_RADIUS_M, lat, lon,
-                        OVERPASS_GREEN_RADIUS_M, lat, lon,
-                        OVERPASS_BLD_RADIUS_M, lat, lon,
-                        OVERPASS_BLD_RADIUS_M, lat, lon,
-                        OVERPASS_DETAIL_RADIUS_M, lat, lon,
-                        OVERPASS_DETAIL_RADIUS_M, lat, lon,
-                        OVERPASS_DETAIL_RADIUS_M, lat, lon,
-                        OVERPASS_DETAIL_RADIUS_M, lat, lon,
-                        OVERPASS_COAST_RADIUS_M, lat, lon
-                );
-                String body = "data=" + URLEncoder.encode(ql, "UTF-8");
-                byte[] outBytes = body.getBytes(StandardCharsets.UTF_8);
+        mainHandler.removeCallbacks(retryRoads);
+        overpassFetching.set(true);
+        lastRoadAttemptLat = lat;
+        lastRoadAttemptLon = lon;
+        nextRoadAttemptMs = now + OVERPASS_COOLDOWN_MS;
+        setRoadState("loading");
+        netExecutor.execute(() -> requestRoadTile(lat, lon));
+    }
 
-                for (String endpoint : OVERPASS_ENDPOINTS) {
-                    HttpURLConnection conn = null;
-                    try {
-                        conn = (HttpURLConnection) new URL(endpoint).openConnection();
-                        conn.setConnectTimeout(7000);
-                        conn.setReadTimeout(13000);
-                        conn.setRequestMethod("POST");
-                        conn.setDoOutput(true);
-                        conn.setRequestProperty("Accept-Encoding", "gzip");
-                        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
-                        conn.setRequestProperty("User-Agent", "PoloKokpit/1.8 (Android Auto)");
-
-                        conn.getOutputStream().write(outBytes);
-                        conn.getOutputStream().flush();
-
-                        int respCode = conn.getResponseCode();
-                        if (respCode == 200) {
-                            InputStream rawIn = conn.getInputStream();
-                            String enc = conn.getContentEncoding();
-                            InputStream in = (enc != null && enc.toLowerCase(Locale.US).contains("gzip"))
-                                    ? new GZIPInputStream(rawIn) : rawIn;
-
-                            StringBuilder sb = new StringBuilder();
-                            try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-                                String line;
-                                while ((line = br.readLine()) != null) sb.append(line);
-                            }
-
-                            String compact = compactOverpassRoads(sb.toString(), lat, lon);
-                            if (compact != null) {
-                                lastRoadsJson = compact;
-                                putCachedRoadTile(lat, lon, compact);
-                                saveRoadsCacheToDisk(compact);
-                                pushRoadsToJs();
-                                success = true;
-                                break;
-                            }
-                        } else {
-                            Log.w(TAG, "Overpass HTTP " + respCode + " @ " + endpoint);
-                            if (respCode == 429 || respCode == 503 || respCode == 504) {
-                                rateLimited = true;
-                            }
+    private void requestRoadTile(double lat, double lon) {
+        String compact = null;
+        boolean rateLimited = false;
+        try {
+            String ql = String.format(
+                    Locale.US,
+                    "[out:json][timeout:10];("
+                            + "way(around:%d,%.5f,%.5f)[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$\"];"
+                            + "way(around:%d,%.5f,%.5f)[\"landuse\"~\"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|cemetery)$\"];"
+                            + "relation(around:%d,%.5f,%.5f)[\"landuse\"~\"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|cemetery)$\"];"
+                            + "way(around:%d,%.5f,%.5f)[\"leisure\"~\"^(park|garden|pitch|playground|golf_course|nature_reserve)$\"];"
+                            + "relation(around:%d,%.5f,%.5f)[\"leisure\"~\"^(park|garden|pitch|playground|golf_course|nature_reserve)$\"];"
+                            + "way(around:%d,%.5f,%.5f)[\"natural\"~\"^(wood|scrub|grassland|heath)$\"];"
+                            + "relation(around:%d,%.5f,%.5f)[\"natural\"~\"^(wood|scrub|grassland|heath)$\"];"
+                            + "way(around:%d,%.5f,%.5f)[\"building\"];"
+                            + "relation(around:%d,%.5f,%.5f)[\"building\"];"
+                            + "node(around:%d,%.5f,%.5f)[\"natural\"=\"tree\"];"
+                            + "node(around:%d,%.5f,%.5f)[\"highway\"=\"street_lamp\"];"
+                            + "node(around:%d,%.5f,%.5f)[\"highway\"=\"traffic_signals\"];"
+                            + "node(around:%d,%.5f,%.5f)[\"highway\"=\"crossing\"];"
+                            + "way(around:%d,%.5f,%.5f)[\"natural\"=\"coastline\"];"
+                            + ");out geom;",
+                    OVERPASS_ROAD_RADIUS_M, lat, lon,
+                    OVERPASS_GREEN_RADIUS_M, lat, lon,
+                    OVERPASS_GREEN_RADIUS_M, lat, lon,
+                    OVERPASS_GREEN_RADIUS_M, lat, lon,
+                    OVERPASS_GREEN_RADIUS_M, lat, lon,
+                    OVERPASS_GREEN_RADIUS_M, lat, lon,
+                    OVERPASS_GREEN_RADIUS_M, lat, lon,
+                    OVERPASS_BLD_RADIUS_M, lat, lon,
+                    OVERPASS_BLD_RADIUS_M, lat, lon,
+                    OVERPASS_DETAIL_RADIUS_M, lat, lon,
+                    OVERPASS_DETAIL_RADIUS_M, lat, lon,
+                    OVERPASS_DETAIL_RADIUS_M, lat, lon,
+                    OVERPASS_DETAIL_RADIUS_M, lat, lon,
+                    OVERPASS_COAST_RADIUS_M, lat, lon
+            );
+            String core = String.format(Locale.US,
+                    "[out:json][timeout:8];(way(around:%d,%.5f,%.5f)[highway];"
+                            + "way(around:%d,%.5f,%.5f)[building];"
+                            + "relation(around:%d,%.5f,%.5f)[building];"
+                            + "way(around:%d,%.5f,%.5f)[natural=coastline];);out geom;",
+                    OVERPASS_ROAD_RADIUS_M, lat, lon,
+                    OVERPASS_BLD_RADIUS_M, lat, lon,
+                    OVERPASS_BLD_RADIUS_M, lat, lon,
+                    OVERPASS_COAST_RADIUS_M, lat, lon);
+            for (int i = 0; i < OVERPASS_ENDPOINTS.length; i++) {
+                if (distanceMeters(lat, lon, roadTargetLat, roadTargetLon) > OVERPASS_ROAD_RADIUS_M) break;
+                String endpoint = OVERPASS_ENDPOINTS[i];
+                HttpURLConnection conn = null;
+                try {
+                    // A compact GET avoids form POST failures on public Overpass proxies.
+                    String data = URLEncoder.encode(i == 0 ? ql : core, "UTF-8");
+                    conn = (HttpURLConnection) new URL(endpoint + "?data=" + data).openConnection();
+                    conn.setConnectTimeout(5500);
+                    conn.setReadTimeout(12500);
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setRequestProperty("Accept-Encoding", "gzip");
+                    conn.setRequestProperty("User-Agent", "PoloKokpit/1.8 (Android Auto)");
+                    int code = conn.getResponseCode();
+                    if (code != 200) {
+                        rateLimited |= code == 429 || code == 503;
+                        Log.w(TAG, "Overpass HTTP " + code + " @ " + endpoint);
+                        continue;
+                    }
+                    String enc = conn.getContentEncoding();
+                    InputStream stream = conn.getInputStream();
+                    InputStream decoded = enc != null && enc.toLowerCase(Locale.US).contains("gzip")
+                            ? new GZIPInputStream(stream) : stream;
+                    StringBuilder json = new StringBuilder();
+                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(decoded, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            json.append(line);
+                            if (json.length() > 8_000_000) throw new IOException("Overpass response exceeds limit");
                         }
-                    } catch (Exception e) {
-                        Log.w(TAG, "Overpass hatasi @ " + endpoint + ": " + e.getMessage());
-                    } finally {
-                        if (conn != null) conn.disconnect();
                     }
+                    compact = compactOverpassRoads(json.toString(), lat, lon);
+                    if (compact != null) break;
+                } catch (Exception error) {
+                    Log.w(TAG, "Overpass hatasi @ " + endpoint + ": " + error.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
                 }
-            } catch (Exception e) {
-                Log.w(TAG, "Overpass hazirlik hatasi: " + e.getMessage());
-            } finally {
-                if (!success) {
-                    overpassLat = prevLat;
-                    overpassLon = prevLon;
-                    if (rateLimited) {
-                        overpassLastAttemptMs = System.currentTimeMillis()
-                                + (OVERPASS_RATE_LIMIT_COOLDOWN_MS - OVERPASS_COOLDOWN_MS);
-                    }
-                }
-                overpassFetching.set(false);
             }
-        });
+        } catch (Exception error) {
+            Log.w(TAG, "Overpass hazirlik hatasi: " + error.getMessage());
+        } finally {
+            final String result = compact;
+            final boolean delayed = rateLimited;
+            mainHandler.post(() -> completeRoadRequest(lat, lon, result, delayed));
+        }
+    }
+
+    private void completeRoadRequest(double lat, double lon, String result, boolean rateLimited) {
+        overpassFetching.set(false);
+        if (!roadRequestsActive) return;
+        long now = System.currentTimeMillis();
+        if (result == null && rateLimited) roadRateLimitUntilMs = now + OVERPASS_RATE_LIMIT_COOLDOWN_MS;
+        double distance = distanceMeters(lat, lon, roadTargetLat, roadTargetLon);
+        if (result != null) {
+            putCachedRoadTile(lat, lon, result);
+            if (distance <= OVERPASS_ROAD_RADIUS_M * 0.65) {
+                overpassLat = lat;
+                overpassLon = lon;
+                lastRoadsJson = result;
+                setRoadState("ready");
+                pushRoadsToJs();
+                netExecutor.execute(() -> saveRoadsCacheToDisk(result));
+                if (distance < OVERPASS_MIN_MOVE_M) return;
+            }
+        } else if (distance <= OVERPASS_ROAD_RADIUS_M) {
+            nextRoadAttemptMs = Math.max(nextRoadAttemptMs, now + OVERPASS_COOLDOWN_MS);
+            setRoadState("unavailable");
+        }
+
+        // A single GPS update is enough, including a stationary mock fix after a long jump.
+        fetchOverpassRoadsIfNeeded(roadTargetLat, roadTargetLon);
     }
 
     private static int parseMaxSpeedKmh(String raw) {
@@ -1448,6 +1539,7 @@ public class PoloWebEngine implements LocationListener {
                 ways.put(way);
             }
 
+            if (ways.length() == 0) return null;
             JSONObject out = new JSONObject();
             out.put("lat", centerLat);
             out.put("lon", centerLon);
@@ -1470,8 +1562,8 @@ public class PoloWebEngine implements LocationListener {
         if (lastFixTimeMs <= 0 || Double.isNaN(poseLat) || Double.isNaN(poseLon)) return;
         String js = String.format(
                 Locale.US,
-                "if(window.__onGpsPose)window.__onGpsPose(%.7f,%.7f,%.2f,%.2f,%.1f,%d,%.1f);",
-                poseLat, poseLon, poseBearing, lastKmh, lastAccuracy, lastFixTimeMs, poseBearingAccuracy
+                "if(window.__onGpsPose)window.__onGpsPose(%.7f,%.7f,%.2f,%.2f,%.1f,%d,%.1f,%s);",
+                poseLat, poseLon, poseBearing, lastKmh, lastAccuracy, lastFixTimeMs, poseBearingAccuracy, poseMock
         );
         evalJs(js);
     }
@@ -1824,6 +1916,7 @@ public class PoloWebEngine implements LocationListener {
     }
 
     public void onResume() {
+        roadRequestsActive = true;
         if (webView != null) webView.onResume();
         evalJs("window.__setHostRenderPaused?.(false)");
         if (hasFineLocation()) startGpsUpdates();
@@ -1831,7 +1924,9 @@ public class PoloWebEngine implements LocationListener {
         pushUiPrefsToJs();
         pushCoastToJs();
         pushWeatherToJs();
+        pushRoadStateToJs();
         pushRoadsToJs();
+        fetchOverpassRoadsIfNeeded(roadTargetLat, roadTargetLon);
         lastRouteJson = prefs.getString(KEY_ACTIVE_ROUTE, null);
         pushRouteToJs();
         mainHandler.removeCallbacks(gpsHeartbeat);
@@ -1839,6 +1934,8 @@ public class PoloWebEngine implements LocationListener {
     }
 
     public void onPause() {
+        roadRequestsActive = false;
+        mainHandler.removeCallbacks(retryRoads);
         mainHandler.removeCallbacks(gpsHeartbeat);
         stopGpsUpdates();
         if (webView != null) {
@@ -1848,6 +1945,8 @@ public class PoloWebEngine implements LocationListener {
     }
 
     public void onDestroy() {
+        roadRequestsActive = false;
+        mainHandler.removeCallbacks(retryRoads);
         mainHandler.removeCallbacks(gpsHeartbeat);
         stopGpsUpdates();
         routeGeneration++;
