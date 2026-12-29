@@ -81,7 +81,8 @@ body {
   overflow: hidden;
 }
 
-body.zen-mode #app {
+body.zen-mode #app,
+body.dock-idle #app {
   height: 100dvh;
 }
 
@@ -134,11 +135,11 @@ body.zen-mode #app {
   right: 16px;
   z-index: 8;
   display: flex;
-  flex-direction: row;
+  flex-flow: row wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
-  max-width: 52vw;
+  gap: 5px;
+  max-width: calc(100% - clamp(116px, 24vw, 270px));
 }
 
 .hud-toggle-btn {
@@ -301,12 +302,6 @@ html.theme-light .hud-toggle-btn {
   z-index: 5;
 }
 
-.panel-left {
-  left: 16px;
-  bottom: 16px;
-  align-items: flex-start;
-}
-
 .panel-right {
   right: 16px;
   bottom: 16px;
@@ -316,14 +311,14 @@ html.theme-light .hud-toggle-btn {
 }
 
 /* HUD Gizli Modu: Yalnızca Hava/Sokak (#env-badge), Hız/Tabela (#speed-hud), Navigasyon (#nav-hud) ve HUD Aç/Kapa görünür */
-#view-car.hud-hidden .panel-left,
+#view-car.hud-hidden .gear-switch,
 #view-car.hud-hidden .panel-right,
 #view-car.hud-hidden #gear-badge,
 #view-car.hud-hidden #gps-badge {
   display: none !important;
 }
 
-/* Sol Kamera Seçici & P/D/Oto Tesla Vites Seçici */
+/* Kamera ve vites kontrolleri */
 .cam-switch,
 .gear-switch {
   display: flex;
@@ -339,9 +334,10 @@ html.theme-light .hud-toggle-btn {
 .cam-btn,
 .gear-btn {
   appearance: none;
-  min-width: 48px;
-  min-height: 36px;
-  padding: 8px 11px;
+  min-width: 29px;
+  min-height: 32px;
+  padding: 4px clamp(5px, 1vw, 10px);
+  white-space: nowrap;
   border-radius: 9px;
   border: 1px solid transparent;
   background: transparent;
@@ -627,135 +623,101 @@ html.theme-light .hud-toggle-btn {
   height: 100%;
   padding: 14px;
   display: grid;
-  grid-template-columns: minmax(260px, 1fr) minmax(300px, 1.15fr);
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 14px;
   background: var(--fart-bg);
 }
 
-.car-diagram-card,
+.cabin-card,
 .fart-controls-card {
   background: var(--surface-solid);
   border: 1px solid var(--border);
   border-radius: 18px;
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+}
+
+.cabin-card {
+  container-type: size;
+  display: grid;
+  place-items: center;
   overflow: hidden;
+  background: #0c0e13;
 }
 
-.car-diagram-card {
-  align-items: center;
-  gap: 6px;
+.cabin-view {
+  position: relative;
+  width: min(100%, calc(100cqh * 2 / 3));
+  aspect-ratio: 2 / 3;
 }
 
-.diagram-hint {
-  font-size: 12px;
-  color: var(--muted);
-  text-align: center;
-}
-
-#seat-svg {
+.cabin-view img {
+  display: block;
   width: 100%;
   height: 100%;
-  max-height: calc(100% - 22px);
-  max-width: 280px;
-}
-
-.car-outline {
-  fill: var(--car-outline-fill);
-  stroke: var(--car-outline-stroke);
-  stroke-width: 3;
-}
-
-.car-part {
-  fill: var(--surface-alt);
-  stroke: var(--car-outline-stroke);
-  stroke-width: 1.5;
-}
-
-.car-glass {
-  fill: var(--car-glass-fill);
-  stroke: var(--car-glass-stroke);
-  stroke-width: 1.5;
-}
-
-.car-lamp-front {
-  fill: none;
-  stroke: var(--car-lamp-front);
-  stroke-width: 4;
-  stroke-linecap: round;
-}
-
-.car-lamp-rear {
-  fill: none;
-  stroke: #ef4444;
-  stroke-width: 4;
-  stroke-linecap: round;
-}
-
-.steering-icon {
-  fill: none;
-  stroke: #94a3b8;
-  stroke-width: 2;
+  object-fit: fill;
+  pointer-events: none;
 }
 
 .seat-zone {
-  cursor: pointer;
-}
-
-.seat-box {
-  fill: var(--seat-fill);
-  stroke: var(--seat-stroke);
-  stroke-width: 2;
-  transition: fill 0.14s ease, stroke 0.14s ease;
-}
-
-.seat-zone:active .seat-box,
-.seat-zone.firing .seat-box {
-  fill: rgba(132, 204, 22, 0.34);
-  stroke: var(--accent-fart);
-}
-
-.seat-title {
-  fill: var(--seat-title);
-  font-size: 11px;
+  position: absolute;
+  display: flex;
+  align-items: end;
+  justify-content: center;
+  padding: 4px;
+  width: 44%;
+  height: 32%;
+  border: 1px solid transparent;
+  border-radius: 18px;
+  background: transparent;
+  color: #fff;
+  font-family: inherit;
+  font-size: clamp(11px, 1.8vw, 17px);
   font-weight: 700;
-  text-anchor: middle;
+  cursor: pointer;
+  transition: background-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.seat-zone[data-seat="FL"],
+.seat-zone[data-seat="RL"] { left: 5%; }
+.seat-zone[data-seat="FR"],
+.seat-zone[data-seat="RR"] { right: 5%; }
+.seat-zone[data-seat="FL"],
+.seat-zone[data-seat="FR"] { top: 33%; height: 35%; }
+.seat-zone[data-seat="RL"],
+.seat-zone[data-seat="RR"] { top: 70%; height: 29%; }
+
+.seat-zone span {
+  border-radius: 999px;
+  padding: 3px 8px;
+  background: rgba(6, 9, 14, 0.78);
   pointer-events: none;
 }
 
-.seat-sub {
-  fill: var(--seat-sub);
-  font-size: 10px;
-  text-anchor: middle;
-  pointer-events: none;
+.seat-zone:focus-visible,
+.seat-zone:active,
+.seat-zone.firing {
+  outline: 2px solid var(--accent-fart);
+  outline-offset: -2px;
+  background: rgba(132, 204, 22, 0.20);
+  box-shadow: inset 0 0 25px rgba(132, 204, 22, 0.34);
 }
 
-.puff-ring {
-  fill: rgba(132, 204, 22, 0.45);
-  opacity: 0;
-  transform-box: fill-box;
-  transform-origin: center;
-  pointer-events: none;
-}
-
-.seat-zone.firing .puff-ring {
-  animation: puffWave 0.75s ease-out forwards;
-}
-
-@keyframes puffWave {
-  0% {
-    opacity: 0.9;
-    transform: scale(0.95);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(2.8);
+@media (max-width: 600px) and (orientation: portrait) {
+  .fart-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 0.64fr);
+    gap: 8px;
+    padding: 8px;
   }
 }
 
 .fart-controls-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: safe center;
+  overflow-y: auto;
   gap: 16px;
   padding: 18px 20px;
 }
@@ -986,8 +948,8 @@ html.theme-light .hud-toggle-btn {
   }
   .cam-btn,
   .gear-btn {
-    min-height: 34px;
-    padding: 7px 9px;
+    min-height: 30px;
+    padding: 4px 6px;
     font-size: 11px;
   }
   .fart-controls-card {

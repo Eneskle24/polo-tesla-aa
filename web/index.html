@@ -38,6 +38,17 @@
             <path class="hud-toggle-slash" d="M4 4l16 16" />
           </svg>
         </button>
+        <div id="cam-switch" class="cam-switch" role="group" aria-label="Kamera Açısı Seçimi">
+          <button class="cam-btn active" data-cam="follow" type="button">Takip</button>
+          <button class="cam-btn" data-cam="overview" type="button">Kuşbakışı</button>
+          <button class="cam-btn" data-cam="frontLeft" type="button">Sol Ön</button>
+          <button class="cam-btn" data-cam="frontRight" type="button">Sağ Ön</button>
+        </div>
+        <div class="gear-switch" role="group" aria-label="Görünüm ve Vites Modu">
+          <button id="btn-mode-auto" class="gear-btn active" type="button">Oto</button>
+          <button id="btn-mode-park" class="gear-btn" type="button">P</button>
+          <button id="btn-mode-drive" class="gear-btn" type="button">D</button>
+        </div>
       </div>
 
       <!-- Hız göstergesi: Sadece D (Sürüş) modunda görünür -->
@@ -54,21 +65,6 @@
         <div id="loader-text">3D Polo yükleniyor...</div>
         <div class="progress-track">
           <div id="loader-bar" class="progress-fill"></div>
-        </div>
-      </div>
-
-      <!-- Sol Panel: Kamera Açıları ve Vites Modu -->
-      <div class="floating-panel panel-left">
-        <div id="cam-switch" class="cam-switch" role="group" aria-label="Kamera Açısı Seçimi">
-          <button class="cam-btn active" data-cam="follow" type="button">Takip</button>
-          <button class="cam-btn" data-cam="overview" type="button">Kuşbakışı</button>
-          <button class="cam-btn" data-cam="frontLeft" type="button">Sol Ön</button>
-          <button class="cam-btn" data-cam="frontRight" type="button">Sağ Ön</button>
-        </div>
-        <div class="gear-switch" role="group" aria-label="Görünüm ve Vites Modu">
-          <button id="btn-mode-auto" class="gear-btn active" type="button">Oto</button>
-          <button id="btn-mode-park" class="gear-btn" type="button">P</button>
-          <button id="btn-mode-drive" class="gear-btn" type="button">D</button>
         </div>
       </div>
 
@@ -129,61 +125,17 @@
       </div>
     </section>
 
-    <!-- Sekme 3: Osuruk Modu (2D Üstten Koltuk Şeması) -->
+    <!-- Sekme 3: Osuruk Modu -->
     <section id="view-fart" class="view" aria-label="Osuruk Modu">
       <div class="fart-layout">
-        <div class="car-diagram-card">
-          <div class="diagram-hint">Koltuk seç (ön = net, arka = hafif yankılı)</div>
-
-          <svg id="seat-svg" viewBox="0 0 260 400" role="img" aria-label="VW Polo üstten koltuk şeması">
-            <rect x="26" y="138" width="22" height="14" rx="6" class="car-part" />
-            <rect x="212" y="138" width="22" height="14" rx="6" class="car-part" />
-
-            <path
-              id="svg-car-body"
-              d="M66 36 Q130 16 194 36 Q216 44 216 74 L216 334 Q216 368 188 374 Q130 382 72 374 Q44 368 44 334 L44 74 Q44 44 66 36 Z"
-              class="car-outline"
-            />
-
-            <path d="M58 46 Q82 36 102 44" class="car-lamp-front" />
-            <path d="M158 44 Q178 36 202 46" class="car-lamp-front" />
-
-            <path d="M62 126 Q130 108 198 126 L190 166 Q130 156 70 166 Z" class="car-glass" />
-            <path d="M72 316 Q130 326 188 316 L194 344 Q130 352 66 344 Z" class="car-glass" />
-
-            <path d="M58 362 Q82 370 102 365" class="car-lamp-rear" />
-            <path d="M158 365 Q178 370 202 362" class="car-lamp-rear" />
-
-            <circle cx="94" cy="176" r="10" class="steering-icon" />
-
-            <g class="seat-zone" data-seat="FL" role="button" tabindex="0" aria-label="Ön Sol Koltuk">
-              <circle cx="94" cy="212" r="24" class="puff-ring" />
-              <rect x="64" y="182" width="60" height="60" rx="14" class="seat-box" />
-              <text x="94" y="210" class="seat-title">ÖN SOL</text>
-              <text x="94" y="226" class="seat-sub">Sürücü</text>
-            </g>
-
-            <g class="seat-zone" data-seat="FR" role="button" tabindex="0" aria-label="Ön Sağ Koltuk">
-              <circle cx="166" cy="212" r="24" class="puff-ring" />
-              <rect x="136" y="182" width="60" height="60" rx="14" class="seat-box" />
-              <text x="166" y="210" class="seat-title">ÖN SAĞ</text>
-              <text x="166" y="226" class="seat-sub">Yolcu</text>
-            </g>
-
-            <g class="seat-zone" data-seat="RL" role="button" tabindex="0" aria-label="Arka Sol Koltuk">
-              <circle cx="94" cy="284" r="24" class="puff-ring" />
-              <rect x="64" y="254" width="60" height="60" rx="14" class="seat-box" />
-              <text x="94" y="282" class="seat-title">ARKA</text>
-              <text x="94" y="298" class="seat-sub">Sol</text>
-            </g>
-
-            <g class="seat-zone" data-seat="RR" role="button" tabindex="0" aria-label="Arka Sağ Koltuk">
-              <circle cx="166" cy="284" r="24" class="puff-ring" />
-              <rect x="136" y="254" width="60" height="60" rx="14" class="seat-box" />
-              <text x="166" y="282" class="seat-title">ARKA</text>
-              <text x="166" y="298" class="seat-sub">Sağ</text>
-            </g>
-          </svg>
+        <div class="cabin-card">
+          <div class="cabin-view" role="group" aria-label="Polo kokpitindeki koltuklar">
+            <img src="../assets/images/polo-cabin-digital.webp" alt="" draggable="false" />
+            <button class="seat-zone" data-seat="FL" type="button" aria-label="Ön sol koltuk"><span>Ön sol</span></button>
+            <button class="seat-zone" data-seat="FR" type="button" aria-label="Ön sağ koltuk"><span>Ön sağ</span></button>
+            <button class="seat-zone" data-seat="RL" type="button" aria-label="Arka sol koltuk"><span>Arka sol</span></button>
+            <button class="seat-zone" data-seat="RR" type="button" aria-label="Arka sağ koltuk"><span>Arka sağ</span></button>
+          </div>
         </div>
 
         <div class="fart-controls-card">

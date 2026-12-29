@@ -1,0 +1,24 @@
+export function classifyGpsFix(fix, previous, outlier, lastSpeedKmh, now, limits) {
+  const { lat, lon, accuracy, timestamp, speedKmh } = fix;
+  if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lon) || Math.abs(lon) > 180 ||
+      !Number.isFinite(accuracy) || accuracy < 0 || accuracy > limits.accuracy ||
+      !Number.isFinite(timestamp) || now - timestamp > limits.stale ||
+      timestamp > now + 1000 || (previous && timestamp <= previous.timestamp)) return null;
+  if (!previous) return { accepted: true };
+
+  const metersPerLon = 111320 * Math.cos(lat * Math.PI / 180);
+  const east = (lon - previous.lon) * metersPerLon;
+  const north = (lat - previous.lat) * 111320;
+  const distance = Math.hypot(east, north);
+  const elapsed = (timestamp - previous.timestamp) / 1000;
+  const speed = Math.max((speedKmh || 0) / 3.6, lastSpeedKmh / 3.6);
+  if (distance <= Math.min(140, speed * elapsed * 1.8 + Math.max(12, accuracy + previous.accuracy))) {
+    return { accepted: true, east, north, distance };
+  }
+  if (outlier && timestamp <= outlier.timestamp) return null;
+  const seconds = outlier ? (timestamp - outlier.timestamp) / 1000 : Infinity;
+  const gap = outlier ? Math.hypot((lon - outlier.lon) * metersPerLon, (lat - outlier.lat) * 111320) : Infinity;
+  const consistent = seconds <= 3 && gap <= Math.max(12, accuracy + outlier.accuracy) + speed * seconds;
+  const candidate = { lat, lon, accuracy, timestamp, count: consistent ? outlier.count + 1 : 1 };
+  return { accepted: candidate.count >= 3, candidate };
+}
