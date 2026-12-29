@@ -8,6 +8,8 @@
   },
   "devDependencies": {
     "esbuild": "0.24.0",
-    "three": "0.170.0"
+    "three": "0.170.0",
+    "@mapbox/vector-tile": "2.0.4",
+    "pbf": "4.0.1"
   }
 }

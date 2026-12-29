@@ -11,3 +11,7 @@ Android kaynakları `android/` dizininde, web kaynakları `web/` dizinindedir. N
 - GitHub Actions, web dosyalarını paketler, şömine videosunu dönüştürür ve `polo-kokpit-apk` çıktısını üretir.
 - Web testleri için depo kökünde `node --test web/tests/*.test.mjs` çalıştır.
 - Yerel Android derlemesi için `npm install`, `npm run build:android-assets` ve `gradle -p android assembleDebug` komutlarını sırayla çalıştır. APK, `android/app/build/outputs/apk/debug/` altında oluşur. GitHub Actions ile aynı şömine kodlamasını yerelde kullanmak için Gradle öncesinde workflow’daki FFmpeg adımını da çalıştır.
+
+## Harita verileri
+
+© [OpenStreetMap katkıcıları](https://www.openstreetmap.org/copyright). Overpass verisi alınamadığında vektör karoları [OpenFreeMap](https://openfreemap.org/) üzerinden sağlanır. © [OpenMapTiles](https://openmaptiles.org/).
