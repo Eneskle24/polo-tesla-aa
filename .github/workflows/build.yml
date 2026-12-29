@@ -352,8 +352,8 @@ jobs:
               private static final long WEATHER_RETRY_MS = 2L * 60L * 1000L;
               private static final float WEATHER_REFRESH_DIST_M = 5000f;
 
-              private static final int OVERPASS_RADIUS_M = 600;
-              private static final double OVERPASS_MIN_MOVE_M = 350.0;
+              private static final int OVERPASS_RADIUS_M = 750;
+              private static final double OVERPASS_MIN_MOVE_M = 300.0;
               private static final long OVERPASS_COOLDOWN_MS = 15_000L;
 
               private static final class CoastSegment {
@@ -856,8 +856,10 @@ jobs:
                   float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
                   double lat = loc.getLatitude();
                   double lon = loc.getLongitude();
-                  lastLat = lat;
-                  lastLon = lon;
+                  if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || (isGpsSource && acc <= 35f)) {
+                      lastLat = lat;
+                      lastLon = lon;
+                  }
 
                   if (isGpsSource && acc <= 45f) {
                       if (loc.hasBearing() && loc.getSpeed() >= 1.2f) {
@@ -867,7 +869,7 @@ jobs:
                           hasPrevHeadingLoc = true;
                       } else if (hasPrevHeadingLoc) {
                           double stepM = distanceMeters(prevHeadingLat, prevHeadingLon, lat, lon);
-                          if (stepM >= 12.0) {
+                          if (stepM >= 4.0) {
                               lastHeadingDeg = bearingBetween(prevHeadingLat, prevHeadingLon, lat, lon);
                               prevHeadingLat = lat;
                               prevHeadingLon = lon;
@@ -1165,8 +1167,8 @@ jobs:
                               JSONObject p = geom.optJSONObject(j);
                               if (p == null) continue;
                               pts.put(new JSONArray()
-                                      .put(Math.round(p.optDouble("lat") * 100000.0) / 100000.0)
-                                      .put(Math.round(p.optDouble("lon") * 100000.0) / 100000.0));
+                                      .put(Math.round(p.optDouble("lat") * 1000000.0) / 1000000.0)
+                                      .put(Math.round(p.optDouble("lon") * 1000000.0) / 1000000.0));
                           }
                           if (pts.length() < 2) continue;
 
@@ -2056,6 +2058,16 @@ jobs:
                   View view = webEngine != null ? webEngine.getWebView() : null;
                   if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0) return;
 
+                  if (isScrolling) {
+                      mainHandler.removeCallbacks(endScrollRunnable);
+                      isScrolling = false;
+                      long now = SystemClock.uptimeMillis();
+                      MotionEvent cancelScroll = MotionEvent.obtain(scrollDownTime, now, MotionEvent.ACTION_UP, scrollX, scrollY, 0);
+                      cancelScroll.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                      view.dispatchTouchEvent(cancelScroll);
+                      cancelScroll.recycle();
+                  }
+
                   float lx = Math.max(0f, Math.min(view.getWidth() - 1f, x - view.getLeft()));
                   float ly = Math.max(0f, Math.min(view.getHeight() - 1f, y - view.getTop()));
                   view.requestFocus();
@@ -2094,8 +2106,29 @@ jobs:
                       down.recycle();
                   }
 
-                  scrollX = Math.max(2f, Math.min(view.getWidth() - 2f, scrollX - distanceX));
-                  scrollY = Math.max(2f, Math.min(view.getHeight() - 2f, scrollY - distanceY));
+                  float nextX = scrollX - distanceX;
+                  float nextY = scrollY - distanceY;
+                  float margin = 24f;
+                  if (nextX < margin || nextX > view.getWidth() - margin || nextY < margin || nextY > view.getHeight() - margin) {
+                      MotionEvent up = MotionEvent.obtain(scrollDownTime, now, MotionEvent.ACTION_UP, scrollX, scrollY, 0);
+                      up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                      view.dispatchTouchEvent(up);
+                      up.recycle();
+
+                      scrollDownTime = now;
+                      scrollX = view.getWidth() * 0.5f;
+                      scrollY = view.getHeight() * 0.5f;
+                      MotionEvent reDown = MotionEvent.obtain(scrollDownTime, now, MotionEvent.ACTION_DOWN, scrollX, scrollY, 0);
+                      reDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                      view.dispatchTouchEvent(reDown);
+                      reDown.recycle();
+
+                      nextX = Math.max(margin, Math.min(view.getWidth() - margin, scrollX - distanceX));
+                      nextY = Math.max(margin, Math.min(view.getHeight() - margin, scrollY - distanceY));
+                  }
+
+                  scrollX = nextX;
+                  scrollY = nextY;
                   MotionEvent move = MotionEvent.obtain(scrollDownTime, now, MotionEvent.ACTION_MOVE, scrollX, scrollY, 0);
                   move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
                   view.dispatchTouchEvent(move);
