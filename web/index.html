@@ -16,15 +16,27 @@
       <div id="car-canvas-wrap"></div>
 
       <div class="top-left-stack">
-        <div class="top-badge">
-          <span class="dot"></span>
-          <span>VW Polo 1.0 TSI</span>
-          <span id="gear-badge" class="gear-pill gear-p">P</span>
-        </div>
+        <span id="gear-badge" class="gear-pill gear-p">P</span>
 
         <button id="gps-badge" class="gps-pill" type="button">
           <span class="gps-dot"></span>
           <span id="gps-text">GPS bekleniyor</span>
+        </button>
+      </div>
+
+      <div id="top-right-stack" class="top-right-stack">
+        <button
+          id="btn-hud-toggle"
+          class="hud-toggle-btn"
+          type="button"
+          aria-pressed="false"
+          aria-label="Kontrol panellerini gizle veya göster"
+        >
+          <svg viewBox="0 0 24 24" class="hud-toggle-icon" aria-hidden="true">
+            <path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+          <span id="hud-toggle-label">HUD Gizle</span>
         </button>
       </div>
 
@@ -47,8 +59,14 @@
         </div>
       </div>
 
-      <!-- Sol Panel: Vites / Kamera Modu -->
+      <!-- Sol Panel: Kamera Açıları ve Vites Modu -->
       <div class="floating-panel panel-left">
+        <div id="cam-switch" class="cam-switch" role="group" aria-label="Kamera Açısı Seçimi">
+          <button class="cam-btn active" data-cam="follow" type="button">Takip</button>
+          <button class="cam-btn" data-cam="overview" type="button">Kuşbakışı</button>
+          <button class="cam-btn" data-cam="frontLeft" type="button">Sol Ön</button>
+          <button class="cam-btn" data-cam="frontRight" type="button">Sağ Ön</button>
+        </div>
         <div class="gear-switch" role="group" aria-label="Görünüm ve Vites Modu">
           <button id="btn-mode-auto" class="gear-btn active" type="button">Oto</button>
           <button id="btn-mode-park" class="gear-btn" type="button">P</button>

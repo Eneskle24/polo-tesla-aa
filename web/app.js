@@ -30,7 +30,18 @@ const SEAT_META = {
 const VIEW_PRESETS = {
   park: { pos: [3.9, 1.65, 4.45], look: [0, 0.72, 0.1] },
   drive: { pos: [0, 2.35, -6.1], look: [0, 0.85, 0.45] },
-  overview: { pos: [0, 7.2, -7.8], look: [0, 0.3, 4.0] }
+  follow: { pos: [0, 2.35, -6.1], look: [0, 0.85, 0.45] },
+  overview: { pos: [0, 7.2, -7.8], look: [0, 0.3, 4.0] },
+  frontLeft: { pos: [3.15, 1.32, 3.85], look: [0.12, 0.62, 0.38] },
+  frontRight: { pos: [-3.15, 1.32, 3.85], look: [-0.12, 0.62, 0.38] }
+};
+
+const CAM_MODE_ORDER = ['follow', 'overview', 'frontLeft', 'frontRight'];
+const CAM_MODE_LABELS = {
+  follow: 'Takip',
+  overview: 'Kuşbakışı',
+  frontLeft: 'Sol Ön',
+  frontRight: 'Sağ Ön'
 };
 
 const WEATHER_LABELS = {
@@ -145,9 +156,14 @@ const FP_IDLE_MS = 3500;
 const OSM_MATCH_MAX_DIST_M = 30.0;
 const OSM_CAR_MARGIN_M = 0.92;
 const GPS_ZERO_KMH_THRESHOLD = 2.0;
-const OSM_TRAFFIC_MAX_CARS = 14;
-const OSM_NEUTRAL_CAR_COLORS = [0x64748b, 0x475569, 0x52525b, 0x71717a, 0x334155, 0x78716c];
-const MAX_STEER_RAD = 0.42;
+const OSM_PARKED_MAX_CARS = 152;
+const OSM_TRAFFIC_MAX_CARS = 32;
+const OSM_GREEN_MAX_TREES = 320;
+const OSM_NEUTRAL_CAR_COLORS = [
+  0xe2e8f0, 0xcbd5e1, 0x94a3b8, 0x64748b, 0x475569, 0x334155,
+  0x1e293b, 0x1e3a5f, 0x7f1d1d, 0x3f4f3e, 0x78716c, 0xa8a29e
+];
+const MAX_STEER_RAD = 0.52;
 
 const WHEEL_CORNERS = ['FL', 'FR', 'RL', 'RR'];
 const WHEEL_EXCLUDE_RE =
@@ -157,10 +173,36 @@ const WHEEL_NAME_RE =
 const WHEEL_MERGED_RE =
   /\b(rims?|tires?|tyres?|wheels?|alloys?|rubber|kaucuk|jants?|teker|tekerlek|lastik|pneu|rodas?|ruedas?|felge|felgen)\b/i;
 
+function readUiPref(key, allowed, fallback) {
+  try {
+    if (window.AndroidBridge && typeof window.AndroidBridge.getUiPref === 'function') {
+      const nv = window.AndroidBridge.getUiPref(key, '');
+      if (nv && (!allowed || allowed.includes(nv))) return nv;
+    }
+  } catch (_) {}
+  try {
+    const lv = localStorage.getItem('polo_' + key);
+    if (lv && (!allowed || allowed.includes(lv))) return lv;
+  } catch (_) {}
+  return fallback;
+}
+
+function writeUiPref(key, val) {
+  const str = String(val);
+  try {
+    if (window.AndroidBridge && typeof window.AndroidBridge.saveUiPref === 'function') {
+      window.AndroidBridge.saveUiPref(key, str);
+    }
+  } catch (_) {}
+  try {
+    localStorage.setItem('polo_' + key, str);
+  } catch (_) {}
+}
+
 let activeTab = 'car';
 let controlMode = 'auto';
 let effectiveGear = 'park';
-let themeMode = 'auto';
+let themeMode = readUiPref('theme_mode', ['auto', 'dark', 'light'], 'auto');
 let carDarkMode = null;
 const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
@@ -175,23 +217,9 @@ let coastDistM = -1;
 let weatherOverride = 'auto';
 let wxData = null;
 
-function readSavedXmasMode() {
-  try {
-    const v = localStorage.getItem('polo_xmas_mode');
-    if (v === 'on' || v === 'snow' || v === 'off') return v;
-  } catch (_) {}
-  return 'off';
-}
-let xmasMode = readSavedXmasMode();
-
-function readSavedRoadMode() {
-  try {
-    const v = localStorage.getItem('polo_road_mode');
-    if (v === 'auto' || v === 'osm' || v === 'classic') return v;
-  } catch (_) {}
-  return 'auto';
-}
-let roadMode = readSavedRoadMode();
+let xmasMode = readUiPref('xmas_mode', ['off', 'on', 'snow'], 'off');
+let roadMode = readUiPref('road_mode', ['auto', 'osm', 'classic'], 'auto');
+let hudHidden = readUiPref('hud_hidden', ['0', '1'], '0') === '1';
 
 let gpsKmh = 0;
 let gpsHasFix = false;
@@ -209,7 +237,8 @@ let currentSteerRad = 0;
 let osmData = null;
 let matchedRoadName = '';
 let matchedMaxSpeed = 0;
-let driveCamStyle = 'follow';
+let driveCamStyle = readUiPref('drive_cam_style', CAM_MODE_ORDER, 'follow');
+let userPickedCamInPark = false;
 let prevCarSpeedMps = 0;
 let smoothCarAccelMps2 = 0;
 let isCarBraking = false;
@@ -567,6 +596,9 @@ let osmRotGroup = null;
 let osmWorldGroup = null;
 let osmGroundMesh = null;
 let osmGroundMat = null;
+let osmPaverTex = null;
+let osmSidewalkMat = null;
+let osmSidewalkMesh = null;
 let osmAsphaltTex = null;
 let osmRoadMesh = null;
 let osmRoadMat = null;
@@ -576,6 +608,23 @@ let osmCenterMesh = null;
 let osmCenterMat = null;
 let osmLaneDashMesh = null;
 let osmLaneDashMat = null;
+let osmArrowMesh = null;
+let osmArrowMat = null;
+
+let osmForestTex = null;
+let osmGrassTex = null;
+let osmPitchTex = null;
+let osmForestMat = null;
+let osmGrassMat = null;
+let osmPitchMat = null;
+let osmGreenForestMesh = null;
+let osmGreenGrassMesh = null;
+let osmGreenPitchMesh = null;
+let osmGreenPolys = [];
+let osmRoundaboutIslands = [];
+let osmPlacedCrossings = [];
+let osmSignalPoints = [];
+let osmSignalLastPhaseKey = '';
 
 let osmSeaTex = null;
 let osmSeaMat = null;
@@ -588,8 +637,50 @@ let osmSeaSegs = [];
 let osmBldDiffuseTex = null;
 let osmBldEmissiveTex = null;
 let osmBldMat = null;
+let osmBldMats = [];
+let osmBldTexList = [];
 let osmBldMesh = null;
 let osmBldAABBs = [];
+let osmParsedBlds = [];
+
+let skyGroup = null;
+let skyDomeMesh = null;
+let skyColAttr = null;
+let skyBaseDirs = null;
+let starPoints = null;
+let starMat = null;
+let starColAttr = null;
+let starMeta = [];
+let moonGroup = null;
+let moonDiscMat = null;
+let moonHaloMat = null;
+let moonLight = null;
+let sunGroup = null;
+let sunDiscMat = null;
+let sunHaloMat = null;
+let cloudDomeA = null;
+let cloudDomeB = null;
+let cloudMatA = null;
+let cloudMatB = null;
+const skyState = {
+  initialized: false,
+  zenith: new THREE.Color(0x081126),
+  mid: new THREE.Color(0x102042),
+  horizon: new THREE.Color(0x1d355e),
+  fogCol: new THREE.Color(0x162847),
+  fogNear: 42,
+  fogFar: 155,
+  hemiInt: 0.5,
+  keyInt: 1.15,
+  keyCol: new THREE.Color(0xffffff),
+  moonInt: 0.45,
+  starOp: 0.9,
+  moonOp: 0.95,
+  sunOp: 0.0,
+  cloudOpA: 0.25,
+  cloudOpB: 0.16,
+  cloudCol: new THREE.Color(0xdbeafe)
+};
 
 let osmLampPoleGeo = null;
 let osmLampBulbGeo = null;
@@ -680,6 +771,9 @@ let navHudEl = null;
 let btnCamModeEl = null;
 let btnNavOpenEl = null;
 let navModalEl = null;
+let btnHudToggleEl = null;
+let hudToggleLabelEl = null;
+let camSwitchButtons = [];
 
 let shadowMat;
 let headlightDriveGroup, headlightParkGroup, headlightLensGlowGroup;
@@ -707,38 +801,125 @@ function updateEnvBadge() {
   const coastOn = effRegion !== null;
   const effSide = getEffectiveCoastSide();
   const weather = getEffectiveWeather();
-  const hasWx = Boolean(wxData) || weatherOverride !== 'auto';
   const parts = [];
 
   if (isXmasActive()) {
     parts.push(`🎄 ${getXmasCountdownText()}`);
   }
   if (isOsmRoadEffective()) {
-    parts.push(matchedRoadName ? `OSM • ${matchedRoadName}` : 'OSM Sokak');
+    parts.push(matchedRoadName ? matchedRoadName : 'OSM Sokak');
   } else if (coastOn) {
     const showSpot = coastOverride === 'auto' && coastActive && coastSpot;
     const baseText = showSpot ? `${effRegion} • ${coastSpot}` : effRegion;
     parts.push(effSide === 1 ? `← ${baseText}` : `${baseText} →`);
-  }
-  if (hasWx) {
-    const condLabel = WEATHER_LABELS[weather] || 'Açık';
-    if (weatherOverride === 'auto' && wxData && Number.isFinite(wxData.tempC)) {
-      parts.push(`${Math.round(wxData.tempC)}° ${condLabel}`);
-    } else {
-      parts.push(condLabel);
-    }
+  } else {
+    parts.push(matchedRoadName ? matchedRoadName : 'Şehir Sürüşü');
   }
 
-  if (!parts.length) {
-    envBadgeEl.classList.add('hidden');
-    return;
+  const condLabel = WEATHER_LABELS[weather] || 'Açık';
+  if (weatherOverride === 'auto' && wxData && Number.isFinite(wxData.tempC)) {
+    parts.push(`${Math.round(wxData.tempC)}° ${condLabel}`);
+  } else {
+    parts.push(condLabel);
   }
 
-  envBadgeEl.textContent = parts.join('  |  ');
+  envBadgeEl.textContent = parts.join('  •  ');
   envBadgeEl.classList.remove('hidden');
   envBadgeEl.classList.toggle('is-coast', coastOn && !isOsmRoadEffective());
   envBadgeEl.classList.toggle('is-xmas', isXmasActive());
 }
+
+function applyHudHiddenState() {
+  if (views.car) {
+    views.car.classList.toggle('hud-hidden', hudHidden);
+  }
+  if (btnHudToggleEl) {
+    btnHudToggleEl.classList.toggle('is-hidden-mode', hudHidden);
+    btnHudToggleEl.setAttribute('aria-pressed', hudHidden ? 'true' : 'false');
+  }
+  if (hudToggleLabelEl) {
+    hudToggleLabelEl.textContent = hudHidden ? 'HUD Aç' : 'HUD Gizle';
+  }
+  if (hudHidden) {
+    if (configModal) configModal.classList.add('hidden');
+    if (navModalEl) navModalEl.classList.add('hidden');
+  }
+  if (speedHud) {
+    speedHud.classList.toggle('hidden', !(effectiveGear === 'drive' || hudHidden));
+  }
+  updateSpeedLimitHud();
+  updateEnvBadge();
+}
+
+function setHudHidden(next, silent = false) {
+  hudHidden = Boolean(next);
+  writeUiPref('hud_hidden', hudHidden ? '1' : '0');
+  applyHudHiddenState();
+  if (!silent) {
+    showToast(hudHidden ? 'Kontrol menüsü gizlendi' : 'Kontrol menüsü açıldı', 1400);
+  }
+}
+
+function updateCamButtonsUI() {
+  const label = CAM_MODE_LABELS[driveCamStyle] || 'Takip';
+  if (btnCamModeEl) btnCamModeEl.textContent = `Kamera: ${label}`;
+  camSwitchButtons.forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.cam === driveCamStyle);
+  });
+}
+
+function getActiveCameraPreset() {
+  if (effectiveGear === 'park' && !userPickedCamInPark && driveCamStyle === 'follow') {
+    return VIEW_PRESETS.park;
+  }
+  return VIEW_PRESETS[driveCamStyle] || VIEW_PRESETS.drive;
+}
+
+function setCameraStyle(style, save = true) {
+  if (!CAM_MODE_ORDER.includes(style)) return;
+  driveCamStyle = style;
+  if (effectiveGear === 'park') userPickedCamInPark = true;
+  if (save) writeUiPref('drive_cam_style', style);
+  updateCamButtonsUI();
+  if (camera && controls) {
+    const preset = VIEW_PRESETS[style] || VIEW_PRESETS.drive;
+    camTargetPos = new THREE.Vector3(...preset.pos);
+    camTargetLook = new THREE.Vector3(...preset.look);
+  }
+}
+
+window.__onUiPrefsSync = (prefsObj) => {
+  if (!prefsObj || typeof prefsObj !== 'object') return;
+  let needTheme = false;
+  if (typeof prefsObj.xmas_mode === 'string' && ['off', 'on', 'snow'].includes(prefsObj.xmas_mode) && prefsObj.xmas_mode !== xmasMode) {
+    xmasMode = prefsObj.xmas_mode;
+    xmasGroupButtons.forEach((b) => b.classList.toggle('active', b.dataset.envXmas === xmasMode));
+    syncXmasVisibility();
+    needTheme = true;
+  }
+  if (typeof prefsObj.road_mode === 'string' && ['auto', 'osm', 'classic'].includes(prefsObj.road_mode) && prefsObj.road_mode !== roadMode) {
+    roadMode = prefsObj.road_mode;
+    roadModeButtons.forEach((b) => b.classList.toggle('active', b.dataset.envRoad === roadMode));
+    syncRoadVisibility();
+    needTheme = true;
+  }
+  if (typeof prefsObj.theme_mode === 'string' && ['auto', 'dark', 'light'].includes(prefsObj.theme_mode) && prefsObj.theme_mode !== themeMode) {
+    themeMode = prefsObj.theme_mode;
+    needTheme = true;
+  }
+  if (typeof prefsObj.drive_cam_style === 'string' && CAM_MODE_ORDER.includes(prefsObj.drive_cam_style) && prefsObj.drive_cam_style !== driveCamStyle) {
+    setCameraStyle(prefsObj.drive_cam_style, false);
+  }
+  if (typeof prefsObj.hud_hidden === 'string') {
+    const nh = prefsObj.hud_hidden === '1';
+    if (nh !== hudHidden) {
+      hudHidden = nh;
+      applyHudHiddenState();
+    }
+  }
+  if (needTheme && scene) applyTheme();
+  updateEnvBadge();
+};
 
 function buildEnvUI() {
   const styleId = 'polo-env-style';
@@ -750,22 +931,24 @@ function buildEnvUI() {
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        margin-top: 6px;
-        padding: 5px 11px;
-        border-radius: 999px;
-        font-size: 11px;
-        font-weight: 600;
+        min-height: 32px;
+        margin-top: 0;
+        padding: 6px 13px;
+        border-radius: 11px;
+        font-size: 12px;
+        font-weight: 700;
         letter-spacing: 0.01em;
-        color: #e2e8f0;
-        background: rgba(15, 23, 42, 0.72);
-        border: 1px solid rgba(148, 163, 184, 0.28);
-        backdrop-filter: blur(8px);
-        -webkit-backdrop-filter: blur(8px);
+        color: #f1f5f9;
+        background: rgba(16, 20, 29, 0.82);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        backdrop-filter: blur(16px);
+        -webkit-backdrop-filter: blur(16px);
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
         cursor: pointer;
         user-select: none;
         white-space: nowrap;
         width: fit-content;
-        max-width: 66vw;
+        max-width: 52vw;
         overflow: hidden;
         text-overflow: ellipsis;
       }
@@ -850,25 +1033,22 @@ function buildEnvUI() {
         to { transform: scale(1.08); }
       }
       .nav-hud {
-        position: absolute;
-        top: 14px;
-        right: 16px;
-        left: auto;
-        transform: none;
+        position: relative;
         z-index: 7;
         display: flex;
         align-items: center;
         gap: 10px;
-        padding: 9px 13px;
-        border-radius: 14px;
-        background: rgba(16, 20, 29, 0.84);
-        border: 1px solid rgba(255, 255, 255, 0.14);
+        min-height: 42px;
+        padding: 8px 13px;
+        border-radius: 13px;
+        background: rgba(16, 20, 29, 0.86);
+        border: 1px solid rgba(255, 255, 255, 0.16);
         border-left: 3px solid #3e8eff;
         color: #f4f6f9;
         backdrop-filter: blur(18px);
         -webkit-backdrop-filter: blur(18px);
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
-        max-width: min(320px, 44vw);
+        max-width: min(310px, 38vw);
       }
       .theme-light .nav-hud {
         background: rgba(255, 255, 255, 0.88);
@@ -978,12 +1158,34 @@ function buildEnvUI() {
     speedHud.appendChild(speedLimitPillEl);
   }
 
+  btnHudToggleEl = document.getElementById('btn-hud-toggle');
+  hudToggleLabelEl = document.getElementById('hud-toggle-label');
+  if (btnHudToggleEl && !btnHudToggleEl.dataset.bound) {
+    btnHudToggleEl.dataset.bound = '1';
+    btnHudToggleEl.addEventListener('click', () => setHudHidden(!hudHidden));
+  }
+
+  camSwitchButtons = Array.from(document.querySelectorAll('#cam-switch .cam-btn'));
+  camSwitchButtons.forEach((btn) => {
+    if (!btn.dataset.bound) {
+      btn.dataset.bound = '1';
+      btn.addEventListener('click', () => setCameraStyle(btn.dataset.cam));
+    }
+  });
+
   if (views.car && !document.getElementById('nav-hud')) {
     navHudEl = document.createElement('div');
     navHudEl.id = 'nav-hud';
     navHudEl.className = 'nav-hud hidden';
     navHudEl.innerHTML = '<div id="nav-arrow" class="nav-arrow">↑</div><div class="nav-text-col"><div id="nav-step-main" class="nav-step-main">Rota aktif</div><div id="nav-step-sub" class="nav-step-sub"></div></div><button id="btn-nav-stop" class="nav-stop-btn" type="button">Bitir</button>';
-    views.car.appendChild(navHudEl);
+    const topRightStack = document.getElementById('top-right-stack');
+    if (topRightStack && btnHudToggleEl) {
+      topRightStack.insertBefore(navHudEl, btnHudToggleEl);
+    } else if (topRightStack) {
+      topRightStack.appendChild(navHudEl);
+    } else {
+      views.car.appendChild(navHudEl);
+    }
     const stopBtn = document.getElementById('btn-nav-stop');
     if (stopBtn) stopBtn.addEventListener('click', () => cancelActiveRoute());
   }
@@ -994,7 +1196,7 @@ function buildEnvUI() {
     btnCamModeEl.id = 'btn-cam-mode';
     btnCamModeEl.className = 'chip-btn';
     btnCamModeEl.type = 'button';
-    btnCamModeEl.textContent = 'Kamera: Takip';
+    btnCamModeEl.textContent = `Kamera: ${CAM_MODE_LABELS[driveCamStyle] || 'Takip'}`;
     btnCamModeEl.addEventListener('click', () => cycleOrResetCamera());
     rightPanel.insertBefore(btnCamModeEl, rightPanel.firstChild);
 
@@ -1013,20 +1215,16 @@ function buildEnvUI() {
     envBadgeEl = document.createElement('button');
     envBadgeEl.type = 'button';
     envBadgeEl.id = 'env-badge';
-    envBadgeEl.className = 'env-badge hidden';
-    const parentStyle = window.getComputedStyle(gpsBadge.parentElement);
-    if (!parentStyle.display.includes('flex')) {
-      envBadgeEl.style.position = 'absolute';
-      envBadgeEl.style.left = '14px';
-      envBadgeEl.style.top = '90px';
-      envBadgeEl.style.zIndex = '12';
-      envBadgeEl.style.marginTop = '0';
-    }
-    gpsBadge.parentElement.insertBefore(envBadgeEl, gpsBadge.nextSibling);
+    envBadgeEl.className = 'env-badge';
+    gpsBadge.parentElement.insertBefore(envBadgeEl, gpsBadge.parentElement.firstChild);
     envBadgeEl.addEventListener('click', () => {
+      if (hudHidden) setHudHidden(false, true);
       if (configModal) configModal.classList.remove('hidden');
     });
   }
+
+  updateCamButtonsUI();
+  applyHudHiddenState();
 
   if (colorGrid && colorGrid.parentElement && !document.getElementById('env-config-section')) {
     const host = colorGrid.parentElement;
@@ -1141,7 +1339,7 @@ function buildEnvUI() {
 
 function setRoadMode(mode) {
   roadMode = mode;
-  try { localStorage.setItem('polo_road_mode', mode); } catch (_) {}
+  writeUiPref('road_mode', mode);
   roadModeButtons.forEach((b) => b.classList.toggle('active', b.dataset.envRoad === mode));
   if (mode === 'osm' && (!osmData || !osmData.ways || !osmData.ways.length)) {
     showToast('OSM sokak verisi henüz gelmedi, GPS bekleniyor', 2200);
@@ -1175,7 +1373,7 @@ function setWeatherOverride(mode) {
 
 function setXmasMode(mode) {
   xmasMode = mode;
-  try { localStorage.setItem('polo_xmas_mode', mode); } catch (_) {}
+  writeUiPref('xmas_mode', mode);
   xmasGroupButtons.forEach((b) => b.classList.toggle('active', b.dataset.envXmas === mode));
   syncXmasVisibility();
   applyTheme();
@@ -1198,9 +1396,9 @@ function getDefaultMaxSpeedKmh(hw, lanes) {
 
 function updateSpeedLimitHud() {
   if (!speedLimitPillEl) return;
-  const isDrive = effectiveGear === 'drive';
-  const activeLimit = matchedMaxSpeed > 0 ? matchedMaxSpeed : (isDrive ? 50 : 0);
-  const show = isDrive && activeLimit > 0;
+  const showSpeedArea = effectiveGear === 'drive' || hudHidden;
+  const activeLimit = matchedMaxSpeed > 0 ? matchedMaxSpeed : (showSpeedArea ? 50 : 0);
+  const show = showSpeedArea && activeLimit > 0;
   speedLimitPillEl.classList.toggle('hidden', !show);
   if (!show) return;
   speedLimitPillEl.textContent = String(activeLimit);
@@ -1209,26 +1407,17 @@ function updateSpeedLimitHud() {
 
 function cycleOrResetCamera() {
   if (!camera || !controls) return;
-  if (effectiveGear === 'drive') {
-    const curPos = camera.position;
-    const followPos = VIEW_PRESETS.drive.pos;
-    const distToFollow = Math.hypot(curPos.x - followPos[0], curPos.y - followPos[1], curPos.z - followPos[2]);
-    if (distToFollow > 1.2 && driveCamStyle === 'follow') {
-      const p = VIEW_PRESETS.drive;
-      camTargetPos = new THREE.Vector3(...p.pos);
-      camTargetLook = new THREE.Vector3(...p.look);
-      return;
-    }
-    driveCamStyle = driveCamStyle === 'follow' ? 'overview' : 'follow';
-    const preset = driveCamStyle === 'overview' ? VIEW_PRESETS.overview : VIEW_PRESETS.drive;
-    if (btnCamModeEl) btnCamModeEl.textContent = driveCamStyle === 'overview' ? 'Kamera: Kuşbakışı' : 'Kamera: Takip';
-    camTargetPos = new THREE.Vector3(...preset.pos);
-    camTargetLook = new THREE.Vector3(...preset.look);
-  } else {
-    const p = VIEW_PRESETS.park;
-    camTargetPos = new THREE.Vector3(...p.pos);
-    camTargetLook = new THREE.Vector3(...p.look);
+  const curPreset = getActiveCameraPreset();
+  const curPos = camera.position;
+  const distToPreset = Math.hypot(curPos.x - curPreset.pos[0], curPos.y - curPreset.pos[1], curPos.z - curPreset.pos[2]);
+  if (distToPreset > 1.35) {
+    camTargetPos = new THREE.Vector3(...curPreset.pos);
+    camTargetLook = new THREE.Vector3(...curPreset.look);
+    return;
   }
+  const idx = CAM_MODE_ORDER.indexOf(driveCamStyle);
+  const nextStyle = CAM_MODE_ORDER[(idx + 1) % CAM_MODE_ORDER.length];
+  setCameraStyle(nextStyle);
 }
 
 /* =========================
@@ -1339,7 +1528,7 @@ function renderNavLists() {
   if (clearBtn) clearBtn.classList.toggle('hidden', !osmRouteData);
   if (!host) return;
   const store = readNavStore();
-  host.innerHTML = '';
+  host.textContent = '';
 
   const items = [];
   store.favs.forEach((f) => items.push({ ...f, tag: 'Favori' }));
@@ -1357,7 +1546,13 @@ function renderNavLists() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'nav-item-btn';
-    btn.innerHTML = `<span>${it.name}</span><span class="nav-item-sub">${it.tag}</span>`;
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = String(it.name || 'Hedef');
+    const tagSpan = document.createElement('span');
+    tagSpan.className = 'nav-item-sub';
+    tagSpan.textContent = String(it.tag || '');
+    btn.appendChild(nameSpan);
+    btn.appendChild(tagSpan);
     btn.addEventListener('click', () => startRouteTo(it.lat, it.lon, it.name));
     host.appendChild(btn);
   });
@@ -1379,7 +1574,11 @@ function triggerPlaceSearch() {
   const resWrap = document.getElementById('nav-results-wrap');
   if (resWrap) {
     resWrap.classList.remove('hidden');
-    resWrap.innerHTML = '<div class="nav-item-sub">Aranıyor...</div>';
+    resWrap.textContent = '';
+    const loadingEl = document.createElement('div');
+    loadingEl.className = 'nav-item-sub';
+    loadingEl.textContent = 'Aranıyor...';
+    resWrap.appendChild(loadingEl);
   }
   if (window.AndroidBridge && typeof window.AndroidBridge.searchPlaces === 'function') {
     window.AndroidBridge.searchPlaces(q);
@@ -1405,17 +1604,27 @@ window.__onPlaceSearchResults = (list) => {
   const resWrap = document.getElementById('nav-results-wrap');
   if (!resWrap) return;
   resWrap.classList.remove('hidden');
-  resWrap.innerHTML = '';
+  resWrap.textContent = '';
   if (!Array.isArray(list) || !list.length) {
-    resWrap.innerHTML = '<div class="nav-item-sub">Sonuç bulunamadı.</div>';
+    const emptyEl = document.createElement('div');
+    emptyEl.className = 'nav-item-sub';
+    emptyEl.textContent = 'Sonuç bulunamadı.';
+    resWrap.appendChild(emptyEl);
     return;
   }
   list.forEach((item) => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'nav-item-btn';
-    const sub = item.sub ? `<span class="nav-item-sub">${item.sub}</span>` : '';
-    btn.innerHTML = `<span>${item.name}</span>${sub}`;
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = String(item.name || 'Konum');
+    btn.appendChild(titleSpan);
+    if (item.sub) {
+      const subSpan = document.createElement('span');
+      subSpan.className = 'nav-item-sub';
+      subSpan.textContent = String(item.sub);
+      btn.appendChild(subSpan);
+    }
     btn.addEventListener('click', () => startRouteTo(item.lat, item.lon, item.name));
     resWrap.appendChild(btn);
   });
@@ -1557,27 +1766,31 @@ function buildOsmRouteRibbon() {
   if (!osmRouteData || !Array.isArray(osmRouteData.pts) || osmRouteData.pts.length < 2) return;
 
   const pts = osmRouteData.pts;
+  const rawRouteEN = [];
   for (let i = 0; i < pts.length; i++) {
     const [e, n] = latLonToAnchorEN(pts[i][0], pts[i][1]);
-    if (osmRoutePtsEN.length && Math.hypot(e - osmRoutePtsEN[osmRoutePtsEN.length - 1].e, n - osmRoutePtsEN[osmRoutePtsEN.length - 1].n) < 0.8) continue;
-    osmRoutePtsEN.push({ e, n });
+    if (rawRouteEN.length && Math.hypot(e - rawRouteEN[rawRouteEN.length - 1].e, n - rawRouteEN[rawRouteEN.length - 1].n) < 0.8) continue;
+    rawRouteEN.push({ e, n });
   }
+  if (rawRouteEN.length < 2) return;
+
+  osmRoutePtsEN = smoothWayPolyline(rawRouteEN, false, 1.1, () => false);
   if (osmRoutePtsEN.length < 2) return;
 
   const pos = [];
   const idx = [];
-  const halfRibbon = 0.62;
-  for (let i = 0; i < osmRoutePtsEN.length - 1; i++) {
-    const p0 = osmRoutePtsEN[i];
-    const p1 = osmRoutePtsEN[i + 1];
-    const vx0 = -p0.e, vz0 = p0.n;
-    const vx1 = -p1.e, vz1 = p1.n;
-    const dx = vx1 - vx0, dz = vz1 - vz0;
-    const len = Math.hypot(dx, dz);
-    if (len < 0.05) continue;
-    const nx = dz / len, nz = -dx / len;
-    pushStripQuad(pos, idx, vx0, vz0, vx1, vz1, nx, nz, halfRibbon, 0.036);
+  const halfRibbon = 0.64;
+  const vPts = new Array(osmRoutePtsEN.length);
+  const yVals = new Array(osmRoutePtsEN.length);
+  for (let i = 0; i < osmRoutePtsEN.length; i++) {
+    const p = osmRoutePtsEN[i];
+    vPts[i] = { vx: -p.e, vz: p.n };
+    const m = osmSegments.length ? matchOsmSegment(p.e, p.n, 0, false, false) : null;
+    yVals[i] = (m && m.dist < m.seg.halfW + 3.0)
+      ? getBridgeElevation(osmWays[m.seg.wayIdx], (m.seg.cumStart || 0) + m.t * m.seg.len)
+      : 0;
   }
+  pushMiteredRibbon(pos, null, idx, vPts, yVals, halfRibbon, -halfRibbon, 0, 0, 0.036, false);
 
   if (pos.length > 0) {
     const geo = new THREE.BufferGeometry();
@@ -1595,7 +1808,7 @@ function updateOsmRouteProgress() {
 
   let bestIdx = osmRouteLastIdx;
   let minDist = Infinity;
-  const searchEnd = Math.min(osmRoutePtsEN.length - 1, osmRouteLastIdx + 35);
+  const searchEnd = Math.min(osmRoutePtsEN.length - 1, osmRouteLastIdx + 90);
   for (let i = Math.max(0, osmRouteLastIdx - 2); i <= searchEnd; i++) {
     const d = Math.hypot(osmSimE - osmRoutePtsEN[i].e, osmSimN - osmRoutePtsEN[i].n);
     if (d < minDist) {
@@ -2778,82 +2991,458 @@ function updateXmasAnimations(dt) {
 }
 
 /* =========================
-   OSM / TESLA SOKAK AĞI (60 FPS + ŞERİT KİLİDİ + BİNA + ÇEVRE + TRAFİK)
+   OSM / TESLA SOKAK AĞI V2 (SPLINE YOLLAR + DÖNER KAVŞAK + YEŞİL ALAN + MİMARİ BİNA + TRAFİK)
 ========================= */
-function createOsmBuildingTextures() {
-  const diffC = document.createElement('canvas');
-  diffC.width = 256; diffC.height = 512;
-  const dCtx = diffC.getContext('2d');
-  dCtx.fillStyle = '#dde3ea';
-  dCtx.fillRect(0, 0, 256, 512);
-  // Alt sol köşe (0..32, 480..512 -> UV 0..0.125, 0..0.0625) çatı alanıdır, penceresiz beton/kiremit dokusu
-  dCtx.fillStyle = '#9ea8b6';
-  dCtx.fillRect(0, 476, 36, 36);
-  dCtx.fillStyle = 'rgba(0,0,0,0.08)';
-  for (let ry = 480; ry < 512; ry += 6) dCtx.fillRect(0, ry, 34, 2);
+function createUrbanPaverTexture() {
+  const c = document.createElement('canvas');
+  c.width = 128; c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#aeb7c4';
+  ctx.fillRect(0, 0, 128, 128);
 
-  const emC = document.createElement('canvas');
-  emC.width = 256; emC.height = 512;
-  const eCtx = emC.getContext('2d');
-  eCtx.fillStyle = '#000000';
-  eCtx.fillRect(0, 0, 256, 512);
+  for (let y = 0; y < 128; y += 16) {
+    const rowShift = ((y / 16) % 2) * 16;
+    for (let x = -16; x < 144; x += 32) {
+      const n = hashNoise(x * 0.37, y * 0.53);
+      const v = Math.round(166 + (n - 0.5) * 20);
+      ctx.fillStyle = `rgb(${v},${v + 3},${v + 8})`;
+      ctx.fillRect(x + rowShift + 1, y + 1, 30, 14);
+    }
+    ctx.fillStyle = 'rgba(30, 41, 59, 0.16)';
+    ctx.fillRect(0, y, 128, 1);
+  }
+  for (let i = 0; i < 240; i++) {
+    const gx = Math.floor(hashNoise(i, 1.9) * 128);
+    const gy = Math.floor(hashNoise(i, 4.7) * 128);
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.07)';
+    ctx.fillRect(gx, gy, 2, 2);
+  }
 
-  // Kat bantları, denizlikler ve çerçeveli camlar
-  for (let y = 18; y < 462; y += 40) {
-    // Kat döşeme bandı / gölge
-    dCtx.fillStyle = 'rgba(15, 23, 42, 0.14)';
-    dCtx.fillRect(0, y + 29, 256, 4);
-    dCtx.fillStyle = 'rgba(255, 255, 255, 0.22)';
-    dCtx.fillRect(0, y + 27, 256, 2);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(220, 220);
+  return tex;
+}
 
-    for (let x = 22; x < 242; x += 32) {
-      // Dış pencere çerçevesi + cam gradyanı
-      dCtx.fillStyle = '#64748b';
-      dCtx.fillRect(x - 1, y - 1, 22, 24);
-      const wg = dCtx.createLinearGradient(x, y, x, y + 22);
-      wg.addColorStop(0.0, '#1e293b');
-      wg.addColorStop(0.45, '#334155');
-      wg.addColorStop(1.0, '#475569');
-      dCtx.fillStyle = wg;
-      dCtx.fillRect(x, y, 20, 22);
-      // Hafif gökyüzü yansıması
-      dCtx.fillStyle = 'rgba(186, 230, 253, 0.18)';
-      dCtx.fillRect(x + 2, y + 2, 7, 14);
-      // Pencere pervazı
-      dCtx.fillStyle = '#cbd5e1';
-      dCtx.fillRect(x - 2, y + 22, 24, 2);
+function createGrassTexture(kind) {
+  const c = document.createElement('canvas');
+  c.width = 128; c.height = 128;
+  const ctx = c.getContext('2d');
 
-      // Gece pencere ışığı (perde/oda sıcaklığı varyasyonlu)
-      const r = hashNoise(x * 1.9, y * 3.3);
-      if (r > 0.48) {
-        const eg = eCtx.createLinearGradient(x, y, x, y + 21);
-        if (r > 0.86) {
-          eg.addColorStop(0.0, '#fff3c4');
-          eg.addColorStop(1.0, '#f59e0b');
-        } else if (r > 0.68) {
-          eg.addColorStop(0.0, '#fde68a');
-          eg.addColorStop(1.0, '#d97706');
-        } else {
-          eg.addColorStop(0.0, '#bae6fd');
-          eg.addColorStop(1.0, '#38bdf8');
+  if (kind === 'forest') {
+    ctx.fillStyle = '#2d5a34';
+    ctx.fillRect(0, 0, 128, 128);
+  } else if (kind === 'pitch') {
+    ctx.fillStyle = '#3f8545';
+    ctx.fillRect(0, 0, 128, 128);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.065)';
+    for (let y = 0; y < 128; y += 32) {
+      ctx.fillRect(0, y, 128, 16);
+    }
+  } else {
+    ctx.fillStyle = '#3d7640';
+    ctx.fillRect(0, 0, 128, 128);
+  }
+
+  for (let i = 0; i < 420; i++) {
+    const x = hashNoise(i * 1.3, 2.1) * 128;
+    const y = hashNoise(i * 2.7, 5.9) * 128;
+    const r = 1.5 + hashNoise(i, 8.4) * (kind === 'forest' ? 6.5 : 4.2);
+    const bright = hashNoise(i, 3.3) > 0.5;
+    if (kind === 'forest') {
+      ctx.fillStyle = bright ? 'rgba(66, 118, 64, 0.22)' : 'rgba(20, 48, 28, 0.26)';
+    } else if (kind === 'pitch') {
+      ctx.fillStyle = bright ? 'rgba(104, 182, 92, 0.14)' : 'rgba(36, 92, 42, 0.14)';
+    } else {
+      ctx.fillStyle = bright ? 'rgba(95, 164, 82, 0.20)' : 'rgba(34, 78, 38, 0.20)';
+    }
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+
+function createOsmFacadeMaterials() {
+  const texList = [];
+  const mats = [];
+
+  // 4 Üst Kat Cephe Stili (512x512 -> 12.8m genişlik = 4 aks x 3.2m, 12.0m yükseklik = 4 kat x 3.0m)
+  const styles = [
+    {
+      name: 'ModernApartman',
+      bg: '#dfd9cf',
+      band: '#c9c2b6',
+      frame: '#334155',
+      sill: '#f1ede6',
+      balcony: 'rgba(30, 41, 59, 0.58)',
+      rail: '#1e293b',
+      winW: 74, winH: 76, hasBalcony: true, mullion: true
+    },
+    {
+      name: 'KlasikIstanbul',
+      bg: '#e5d4be',
+      band: '#cfb99d',
+      frame: '#f8fafc',
+      sill: '#fffbeb',
+      balcony: 'rgba(71, 56, 44, 0.48)',
+      rail: '#292524',
+      winW: 54, winH: 72, hasBalcony: true, mullion: false
+    },
+    {
+      name: 'TuglaKonut',
+      bg: '#cfa78e',
+      band: '#b88c72',
+      frame: '#f1f5f9',
+      sill: '#e7e5e4',
+      balcony: 'rgba(41, 37, 36, 0.45)',
+      rail: '#27272a',
+      winW: 58, winH: 70, hasBalcony: false, mullion: true
+    },
+    {
+      name: 'OfisRezidans',
+      bg: '#cbd5e1',
+      band: '#94a3b8',
+      frame: '#1e293b',
+      sill: '#475569',
+      balcony: 'rgba(15, 23, 42, 0.35)',
+      rail: '#0f172a',
+      winW: 96, winH: 84, hasBalcony: false, mullion: true
+    }
+  ];
+
+  for (let s = 0; s < styles.length; s++) {
+    const st = styles[s];
+    const dc = document.createElement('canvas');
+    dc.width = 512; dc.height = 512;
+    const d = dc.getContext('2d');
+
+    const ec = document.createElement('canvas');
+    ec.width = 512; ec.height = 512;
+    const e = ec.getContext('2d');
+    e.fillStyle = '#000000';
+    e.fillRect(0, 0, 512, 512);
+
+    d.fillStyle = st.bg;
+    d.fillRect(0, 0, 512, 512);
+
+    // Hafif sıva / tuğla mikro dokusu
+    for (let y = 0; y < 512; y += 8) {
+      d.fillStyle = (y / 8) % 2 === 0 ? 'rgba(255,255,255,0.03)' : 'rgba(15,23,42,0.035)';
+      d.fillRect(0, y, 512, 4);
+    }
+
+    // 4 kat (her kat 128px = 3.0m) x 4 pencere aksı (her aks 128px = 3.2m)
+    for (let fl = 0; fl < 4; fl++) {
+      const fy = fl * 128;
+      // Kat silmesi & döşeme gölgesi
+      d.fillStyle = st.band;
+      d.fillRect(0, fy + 114, 512, 14);
+      d.fillStyle = 'rgba(15, 23, 42, 0.18)';
+      d.fillRect(0, fy + 123, 512, 5);
+      d.fillStyle = 'rgba(255, 255, 255, 0.24)';
+      d.fillRect(0, fy + 113, 512, 2);
+
+      for (let bay = 0; bay < 4; bay++) {
+        const bx = bay * 128;
+        const wx = bx + Math.round((128 - st.winW) * 0.5);
+        const wy = fy + 20;
+
+        // Pencere dış sövesi / çerçevesi
+        d.fillStyle = st.frame;
+        d.fillRect(wx - 3, wy - 3, st.winW + 6, st.winH + 6);
+
+        // Cam gradyanı
+        const wg = d.createLinearGradient(wx, wy, wx, wy + st.winH);
+        wg.addColorStop(0.0, '#162130');
+        wg.addColorStop(0.5, '#273649');
+        wg.addColorStop(1.0, '#3b4e63');
+        d.fillStyle = wg;
+        d.fillRect(wx, wy, st.winW, st.winH);
+
+        // Cam gökyüzü yansıması + kayıtlar
+        d.fillStyle = 'rgba(186, 230, 253, 0.18)';
+        d.fillRect(wx + 4, wy + 4, Math.round(st.winW * 0.34), st.winH - 10);
+        if (st.mullion) {
+          d.fillStyle = st.frame;
+          d.fillRect(wx + Math.round(st.winW * 0.5) - 1, wy, 3, st.winH);
         }
-        eCtx.fillStyle = eg;
-        eCtx.fillRect(x + 1, y + 1, 18, 20);
+        d.fillStyle = st.frame;
+        d.fillRect(wx, wy + Math.round(st.winH * 0.38), st.winW, 2);
+
+        // Denizlik
+        d.fillStyle = st.sill;
+        d.fillRect(wx - 5, wy + st.winH + 2, st.winW + 10, 5);
+
+        // Balkon korkuluk bandı
+        if (st.hasBalcony && (bay % 2 === (fl % 2) || s === 0)) {
+          const by = fy + 84;
+          d.fillStyle = st.balcony;
+          d.fillRect(bx + 10, by, 108, 30);
+          d.fillStyle = st.rail;
+          d.fillRect(bx + 8, by, 112, 3);
+          for (let rx = bx + 14; rx <= bx + 114; rx += 10) {
+            d.fillRect(rx, by + 3, 2, 27);
+          }
+        }
+
+        // Gece pencere ışığı (~%34 doluluk: sıcak amber + hafif soğuk beyaz)
+        const rnd = hashNoise((s + 1) * 19.7 + bay * 7.3, fl * 11.1 + s * 3.9);
+        if (rnd > 0.65) {
+          const eg = e.createLinearGradient(wx, wy, wx, wy + st.winH);
+          if (rnd > 0.89) {
+            eg.addColorStop(0.0, '#e0f2fe');
+            eg.addColorStop(1.0, '#93c5fd');
+          } else if (rnd > 0.76) {
+            eg.addColorStop(0.0, '#fff4cc');
+            eg.addColorStop(1.0, '#f59e0b');
+          } else {
+            eg.addColorStop(0.0, '#fde68a');
+            eg.addColorStop(1.0, '#d97706');
+          }
+          e.fillStyle = eg;
+          e.fillRect(wx + 2, wy + 2, st.winW - 4, st.winH - 6);
+          if (st.mullion) {
+            e.fillStyle = '#000000';
+            e.fillRect(wx + Math.round(st.winW * 0.5) - 1, wy, 3, st.winH);
+          }
+        }
+      }
+    }
+
+    const diffTex = new THREE.CanvasTexture(dc);
+    diffTex.colorSpace = THREE.SRGBColorSpace;
+    diffTex.wrapS = THREE.RepeatWrapping;
+    diffTex.wrapT = THREE.RepeatWrapping;
+
+    const emTex = new THREE.CanvasTexture(ec);
+    emTex.colorSpace = THREE.SRGBColorSpace;
+    emTex.wrapS = THREE.RepeatWrapping;
+    emTex.wrapT = THREE.RepeatWrapping;
+
+    texList.push(diffTex, emTex);
+    mats.push(new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: diffTex,
+      emissive: new THREE.Color(0xffe4a8),
+      emissiveMap: emTex,
+      emissiveIntensity: 0.0,
+      vertexColors: true,
+      roughness: s === 3 ? 0.48 : 0.82,
+      metalness: s === 3 ? 0.24 : 0.06,
+      fog: true
+    }));
+  }
+
+  // Materyal 4: Zemin Kat (Alt yarı v=0..0.48 -> Ticari Dükkan/Vitrin, Üst yarı v=0.52..1.0 -> Konut Taş Subasman/Giriş)
+  // Not: Canvas y=0 -> UV v=1.0, Canvas y=256 -> UV v=0.0
+  const gc = document.createElement('canvas');
+  gc.width = 512; gc.height = 256;
+  const gd = gc.getContext('2d');
+  const gec = document.createElement('canvas');
+  gec.width = 512; gec.height = 256;
+  const ge = gec.getContext('2d');
+  ge.fillStyle = '#000000';
+  ge.fillRect(0, 0, 512, 256);
+
+  // Üst yarı (Canvas y=0..124 -> UV v=0.52..1.0): Konut taş subasman + bina girişi
+  gd.fillStyle = '#9ca3af';
+  gd.fillRect(0, 0, 512, 128);
+  for (let y = 4; y < 124; y += 20) {
+    for (let x = 0; x < 512; x += 48) {
+      const sh = ((y / 20) % 2) * 24;
+      gd.fillStyle = hashNoise(x, y) > 0.5 ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)';
+      gd.fillRect((x + sh) % 512, y, 46, 18);
+    }
+  }
+  for (let bx = 0; bx < 512; bx += 128) {
+    if (bx === 128 || bx === 384) {
+      // Apartman giriş kapısı
+      gd.fillStyle = '#1e293b';
+      gd.fillRect(bx + 38, 22, 52, 102);
+      gd.fillStyle = '#334155';
+      gd.fillRect(bx + 44, 28, 40, 92);
+      gd.fillStyle = '#93c5fd';
+      gd.fillRect(bx + 48, 34, 32, 26);
+      ge.fillStyle = '#fde68a';
+      ge.fillRect(bx + 48, 34, 32, 26);
+    } else {
+      // Zemin kat yüksek pencere
+      gd.fillStyle = '#334155';
+      gd.fillRect(bx + 36, 26, 56, 56);
+      gd.fillStyle = '#1e293b';
+      gd.fillRect(bx + 40, 30, 48, 48);
+      if (bx === 0) {
+        ge.fillStyle = '#fcd34d';
+        ge.fillRect(bx + 41, 31, 46, 46);
       }
     }
   }
+  // Taban AO gölgesi (y=98..126 -> v=0.51..0.62)
+  const aoRes = gd.createLinearGradient(0, 96, 0, 127);
+  aoRes.addColorStop(0.0, 'rgba(15,23,42,0.0)');
+  aoRes.addColorStop(1.0, 'rgba(15,23,42,0.44)');
+  gd.fillStyle = aoRes;
+  gd.fillRect(0, 96, 512, 32);
 
-  const diffTex = new THREE.CanvasTexture(diffC);
-  diffTex.colorSpace = THREE.SRGBColorSpace;
-  diffTex.wrapS = THREE.RepeatWrapping;
-  diffTex.wrapT = THREE.RepeatWrapping;
+  // Alt yarı (Canvas y=128..256 -> UV v=0.0..0.50): Ticari Dükkan / Vitrin / Tente
+  gd.fillStyle = '#334155';
+  gd.fillRect(0, 128, 512, 128);
+  const awningCols = ['#991b1b', '#1e3a8a', '#065f46', '#92400e'];
+  for (let bx = 0; bx < 512; bx += 128) {
+    const idx = bx / 128;
+    // Tabela bandı + tente
+    gd.fillStyle = '#1e293b';
+    gd.fillRect(bx + 6, 134, 116, 18);
+    gd.fillStyle = awningCols[idx % 4];
+    gd.fillRect(bx + 6, 152, 116, 14);
+    // Geniş dükkan vitrin camı
+    const sg = gd.createLinearGradient(bx, 166, bx, 244);
+    sg.addColorStop(0.0, '#1e293b');
+    sg.addColorStop(0.4, '#334155');
+    sg.addColorStop(1.0, '#475569');
+    gd.fillStyle = sg;
+    gd.fillRect(bx + 10, 166, 108, 76);
+    gd.fillStyle = '#0f172a';
+    gd.fillRect(bx + 62, 166, 4, 76);
 
-  const emTex = new THREE.CanvasTexture(emC);
-  emTex.colorSpace = THREE.SRGBColorSpace;
-  emTex.wrapS = THREE.RepeatWrapping;
-  emTex.wrapT = THREE.RepeatWrapping;
+    // Gece aydınlık ticari vitrin ışığı (%85 aktif, üst katlardan daha sıcak/parlak)
+    const segG = ge.createLinearGradient(bx, 168, bx, 242);
+    segG.addColorStop(0.0, idx % 2 === 0 ? '#fffbeb' : '#fef3c7');
+    segG.addColorStop(1.0, idx % 2 === 0 ? '#fbbf24' : '#f59e0b');
+    ge.fillStyle = segG;
+    ge.fillRect(bx + 12, 168, 48, 70);
+    ge.fillRect(bx + 68, 168, 48, 70);
+  }
+  const aoShop = gd.createLinearGradient(0, 228, 0, 256);
+  aoShop.addColorStop(0.0, 'rgba(0,0,0,0.0)');
+  aoShop.addColorStop(1.0, 'rgba(0,0,0,0.48)');
+  gd.fillStyle = aoShop;
+  gd.fillRect(0, 228, 512, 28);
 
-  return { map: diffTex, emissiveMap: emTex };
+  const gDiff = new THREE.CanvasTexture(gc);
+  gDiff.colorSpace = THREE.SRGBColorSpace;
+  gDiff.wrapS = THREE.RepeatWrapping;
+  gDiff.wrapT = THREE.ClampToEdgeWrapping;
+
+  const gEm = new THREE.CanvasTexture(gec);
+  gEm.colorSpace = THREE.SRGBColorSpace;
+  gEm.wrapS = THREE.RepeatWrapping;
+  gEm.wrapT = THREE.ClampToEdgeWrapping;
+
+  texList.push(gDiff, gEm);
+  mats.push(new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: gDiff,
+    emissive: new THREE.Color(0xffe6ad),
+    emissiveMap: gEm,
+    emissiveIntensity: 0.0,
+    vertexColors: true,
+    roughness: 0.72,
+    metalness: 0.12,
+    fog: true
+  }));
+
+  // Materyal 5: Kırma Çatı Kiremit / Metal Kenet Dokusu
+  const rc = document.createElement('canvas');
+  rc.width = 128; rc.height = 128;
+  const rd = rc.getContext('2d');
+  rd.fillStyle = '#9a4a38';
+  rd.fillRect(0, 0, 128, 128);
+  for (let y = 0; y < 128; y += 16) {
+    rd.fillStyle = 'rgba(0,0,0,0.22)';
+    rd.fillRect(0, y + 13, 128, 3);
+    rd.fillStyle = 'rgba(255,255,255,0.10)';
+    rd.fillRect(0, y, 128, 2);
+    for (let x = 0; x < 128; x += 16) {
+      rd.fillStyle = (x / 16) % 2 === 0 ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.08)';
+      rd.fillRect(x, y, 8, 13);
+    }
+  }
+  const rTex = new THREE.CanvasTexture(rc);
+  rTex.colorSpace = THREE.SRGBColorSpace;
+  rTex.wrapS = THREE.RepeatWrapping;
+  rTex.wrapT = THREE.RepeatWrapping;
+  texList.push(rTex);
+  mats.push(new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: rTex,
+    vertexColors: true,
+    roughness: 0.84,
+    metalness: 0.08,
+    fog: true
+  }));
+
+  // Materyal 6: Düz Teras Çatı & Klima/Asansör Kulesi Dokusu
+  const fc = document.createElement('canvas');
+  fc.width = 128; fc.height = 128;
+  const fd = fc.getContext('2d');
+  fd.fillStyle = '#8b95a3';
+  fd.fillRect(0, 0, 128, 128);
+  for (let y = 0; y < 128; y += 32) {
+    fd.fillStyle = 'rgba(15,23,42,0.14)';
+    fd.fillRect(0, y, 128, 2);
+    fd.fillRect(y, 0, 2, 128);
+  }
+  for (let i = 0; i < 200; i++) {
+    const gx = Math.floor(hashNoise(i, 2.3) * 128);
+    const gy = Math.floor(hashNoise(i, 6.1) * 128);
+    fd.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.09)';
+    fd.fillRect(gx, gy, 2, 2);
+  }
+  const fTex = new THREE.CanvasTexture(fc);
+  fTex.colorSpace = THREE.SRGBColorSpace;
+  fTex.wrapS = THREE.RepeatWrapping;
+  fTex.wrapT = THREE.RepeatWrapping;
+  texList.push(fTex);
+  mats.push(new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: fTex,
+    vertexColors: true,
+    roughness: 0.9,
+    metalness: 0.06,
+    fog: true
+  }));
+
+  return { mats, texList };
+}
+
+function buildFourTreeGeos() {
+  // 0: Katmanlı Konik Çam / Servi
+  const c1 = new THREE.ConeGeometry(1.15, 2.1, 8); c1.translate(0, 2.15, 0);
+  const c2 = new THREE.ConeGeometry(0.92, 1.85, 8); c2.translate(0, 3.15, 0);
+  const c3 = new THREE.ConeGeometry(0.64, 1.5, 8); c3.translate(0, 4.05, 0);
+  const pineGeo = mergeNonIndexedGeos([c1, c2, c3]);
+  c1.dispose(); c2.dispose(); c3.dispose();
+
+  // 1: Dolgun Yuvarlak Yapraklı Ağaç (3 loblu doğal taç)
+  const l1 = new THREE.IcosahedronGeometry(1.32, 1); l1.translate(0, 2.75, 0);
+  const l2 = new THREE.IcosahedronGeometry(0.95, 1); l2.translate(0.62, 2.45, 0.35);
+  const l3 = new THREE.IcosahedronGeometry(0.9, 1); l3.translate(-0.55, 2.5, -0.4);
+  const leafyGeo = mergeNonIndexedGeos([l1, l2, l3]);
+  l1.dispose(); l2.dispose(); l3.dispose();
+
+  // 2: İki Kademeli Geniş Gölgelikli Çınar / Meşe
+  const w1 = new THREE.CylinderGeometry(1.35, 1.75, 1.15, 9); w1.translate(0, 2.45, 0);
+  const w2 = new THREE.DodecahedronGeometry(1.38, 1); w2.scale(1.25, 0.78, 1.25); w2.translate(0, 3.35, 0);
+  const wideGeo = mergeNonIndexedGeos([w1, w2]);
+  w1.dispose(); w2.dispose();
+
+  // 3: Alçak Doğal Çalı Kümesi (gövdesiz, doğrudan zemine oturan 3 öbek)
+  const s1 = new THREE.DodecahedronGeometry(0.72, 1); s1.scale(1.15, 0.72, 1.15); s1.translate(0, 0.46, 0);
+  const s2 = new THREE.DodecahedronGeometry(0.54, 1); s2.scale(1.1, 0.68, 1.1); s2.translate(0.48, 0.36, 0.24);
+  const s3 = new THREE.DodecahedronGeometry(0.5, 1); s3.scale(1.1, 0.68, 1.1); s3.translate(-0.44, 0.34, -0.22);
+  const shrubGeo = mergeNonIndexedGeos([s1, s2, s3]);
+  s1.dispose(); s2.dispose(); s3.dispose();
+
+  return [pineGeo, leafyGeo, wideGeo, shrubGeo];
 }
 
 function buildLoftedMesh(stations, closeEnds = true) {
@@ -2917,7 +3506,6 @@ function mergeNonIndexedGeos(geos) {
 
 function getSculptedWheelGeo() {
   if (sculptedWheelGeoCache) return sculptedWheelGeoCache;
-  // Tekerlek ekseni X (rotation.z = Math.PI/2 ile yan durur); lastik + metalik jant vertex renkli
   const tire = new THREE.CylinderGeometry(0.295, 0.295, 0.19, 14).toNonIndexed();
   const rim = new THREE.CylinderGeometry(0.185, 0.185, 0.205, 10).toNonIndexed();
   const hub = new THREE.CylinderGeometry(0.06, 0.06, 0.22, 8).toNonIndexed();
@@ -3016,7 +3604,6 @@ function getSculptedCarGeos() {
     ];
     const cabMain = buildLoftedMesh(cabStations, true);
 
-    // Yan aynalar
     const mirrorL = new THREE.BoxGeometry(0.11, 0.075, 0.16);
     mirrorL.translate(0.51 * W, bodyTop + 0.055, cowlZ - 0.14);
     const mirrorR = new THREE.BoxGeometry(0.11, 0.075, 0.16);
@@ -3035,10 +3622,20 @@ function getSculptedCarGeos() {
 function buildOsmScene() {
   osmGroup = new THREE.Group();
 
-  osmGroundMat = new THREE.MeshBasicMaterial({ color: 0x0b1017, fog: true });
+  osmPaverTex = createUrbanPaverTexture();
+  osmGroundMat = new THREE.MeshStandardMaterial({
+    color: 0x454e5e,
+    map: osmPaverTex,
+    roughness: 0.93,
+    metalness: 0.02,
+    envMapIntensity: 0.15,
+    emissive: new THREE.Color(0x1e2430),
+    emissiveIntensity: 0.45,
+    fog: true
+  });
   osmGroundMesh = new THREE.Mesh(new THREE.PlaneGeometry(1400, 1400), osmGroundMat);
   osmGroundMesh.rotation.x = -Math.PI / 2;
-  osmGroundMesh.position.y = -0.24;
+  osmGroundMesh.position.y = -0.22;
   osmGroup.add(osmGroundMesh);
 
   osmRotGroup = new THREE.Group();
@@ -3046,21 +3643,79 @@ function buildOsmScene() {
   osmRotGroup.add(osmWorldGroup);
   osmGroup.add(osmRotGroup);
 
+  osmSidewalkMat = new THREE.MeshStandardMaterial({
+    color: 0x525c6e,
+    map: osmPaverTex,
+    roughness: 0.9,
+    metalness: 0.02,
+    envMapIntensity: 0.16,
+    emissive: new THREE.Color(0x232a37),
+    emissiveIntensity: 0.42,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+    fog: true
+  });
+
+  osmForestTex = createGrassTexture('forest');
+  osmGrassTex = createGrassTexture('park');
+  osmPitchTex = createGrassTexture('pitch');
+
+  osmForestMat = new THREE.MeshStandardMaterial({
+    color: 0x2d5e36,
+    map: osmForestTex,
+    roughness: 0.94,
+    metalness: 0.0,
+    emissive: new THREE.Color(0x0f2416),
+    emissiveIntensity: 0.42,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
+    side: THREE.DoubleSide,
+    fog: true
+  });
+  osmGrassMat = new THREE.MeshStandardMaterial({
+    color: 0x3b7a42,
+    map: osmGrassTex,
+    roughness: 0.92,
+    metalness: 0.0,
+    emissive: new THREE.Color(0x142e1b),
+    emissiveIntensity: 0.42,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
+    side: THREE.DoubleSide,
+    fog: true
+  });
+  osmPitchMat = new THREE.MeshStandardMaterial({
+    color: 0x438a4b,
+    map: osmPitchTex,
+    roughness: 0.88,
+    metalness: 0.0,
+    emissive: new THREE.Color(0x16331e),
+    emissiveIntensity: 0.4,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
+    side: THREE.DoubleSide,
+    fog: true
+  });
+
   osmAsphaltTex = createAsphaltTexture();
   osmAsphaltTex.repeat.set(1, 1);
 
   osmRoadMat = new THREE.MeshStandardMaterial({
-    color: 0x1e293b,
+    color: 0x222834,
     map: osmAsphaltTex,
-    roughness: 0.92,
+    roughness: 0.94,
     metalness: 0.0,
     envMapIntensity: 0.1,
     fog: true
   });
   osmEdgeMat = new THREE.MeshBasicMaterial({
-    color: 0xcbd5e1,
+    color: 0xdbe4ef,
     transparent: true,
-    opacity: 0.84,
+    opacity: 0.9,
     polygonOffset: true,
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2,
@@ -3070,7 +3725,7 @@ function buildOsmScene() {
   osmCenterMat = new THREE.MeshBasicMaterial({
     color: 0xf59e0b,
     transparent: true,
-    opacity: 0.9,
+    opacity: 0.92,
     polygonOffset: true,
     polygonOffsetFactor: -3,
     polygonOffsetUnits: -3,
@@ -3080,10 +3735,21 @@ function buildOsmScene() {
   osmLaneDashMat = new THREE.MeshBasicMaterial({
     color: 0xf8fafc,
     transparent: true,
-    opacity: 0.86,
+    opacity: 0.92,
     polygonOffset: true,
     polygonOffsetFactor: -3,
     polygonOffsetUnits: -3,
+    toneMapped: false,
+    fog: true
+  });
+  osmArrowMat = new THREE.MeshBasicMaterial({
+    color: 0xf8fafc,
+    transparent: true,
+    opacity: 0.95,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -4,
+    polygonOffsetUnits: -4,
     toneMapped: false,
     fog: true
   });
@@ -3115,22 +3781,11 @@ function buildOsmScene() {
   osmCoastFallbackGroup.visible = false;
   osmGroup.add(osmCoastFallbackGroup);
 
-  const bldTex = createOsmBuildingTextures();
-  osmBldDiffuseTex = bldTex.map;
-  osmBldEmissiveTex = bldTex.emissiveMap;
-  osmBldMat = new THREE.MeshStandardMaterial({
-    color: 0xdbe4ee,
-    map: osmBldDiffuseTex,
-    emissive: new THREE.Color(0xffdfa0),
-    emissiveMap: osmBldEmissiveTex,
-    emissiveIntensity: 0.0,
-    vertexColors: true,
-    roughness: 0.85,
-    metalness: 0.08,
-    fog: true
-  });
+  const fac = createOsmFacadeMaterials();
+  osmBldMats = fac.mats;
+  osmBldTexList = fac.texList;
+  osmBldMat = osmBldMats[0];
 
-  // Paylaşılan Sokak Lambası geometrileri (InstancedMesh için)
   osmLampPoleGeo = new THREE.CylinderGeometry(0.05, 0.08, 4.4, 7);
   osmLampBulbGeo = new THREE.BoxGeometry(0.48, 0.1, 0.22);
   osmLampGlowGeo = new THREE.PlaneGeometry(6.2, 6.2);
@@ -3147,44 +3802,39 @@ function buildOsmScene() {
     fog: true
   });
 
-  // Paylaşılan 3 tip Low-Poly Ağaç geometrisi (InstancedMesh için)
-  osmTreeTrunkGeo = new THREE.CylinderGeometry(0.1, 0.16, 1.7, 6);
-  osmTreeCrownGeos = [
-    new THREE.DodecahedronGeometry(1.35, 1),
-    new THREE.ConeGeometry(0.85, 4.1, 7),
-    new THREE.SphereGeometry(1.05, 7, 6)
-  ];
+  // 4 Çeşit Stilize-Gerçekçi Ağaç ve Çalı Geometrisi (InstancedMesh)
+  osmTreeTrunkGeo = new THREE.CylinderGeometry(0.09, 0.17, 1.9, 7);
+  osmTreeCrownGeos = buildFourTreeGeos();
   osmTreeTrunkMat = new THREE.MeshStandardMaterial({ color: 0x4b3626, roughness: 0.92, fog: true });
   osmTreeCrownMats = [
-    new THREE.MeshStandardMaterial({ color: 0x2d5a36, roughness: 0.86, fog: true }),
-    new THREE.MeshStandardMaterial({ color: 0x1b4332, roughness: 0.88, fog: true }),
-    new THREE.MeshStandardMaterial({ color: 0x3b6e3c, roughness: 0.85, fog: true })
+    new THREE.MeshStandardMaterial({ color: 0x1f5133, roughness: 0.87, fog: true }),
+    new THREE.MeshStandardMaterial({ color: 0x2f6b3a, roughness: 0.85, fog: true }),
+    new THREE.MeshStandardMaterial({ color: 0x39753f, roughness: 0.85, fog: true }),
+    new THREE.MeshStandardMaterial({ color: 0x458043, roughness: 0.88, fog: true })
   ];
 
-  // Paylaşılan Nötr Araç Silüetleri (Heykelimsi Park + Ambiyans Trafik + Jantlı Tekerlek)
   getSculptedCarGeos();
   osmCarBoxGeo = new THREE.BoxGeometry(1, 1, 1);
   osmCarWheelGeo = getSculptedWheelGeo();
   osmCarWheelMat = new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.48, metalness: 0.42, fog: true });
-  osmCarBodyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3, metalness: 0.32, fog: true });
+  osmCarBodyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.28, metalness: 0.34, fog: true });
   osmCarCabMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.08, metalness: 0.55, envMapIntensity: 1.35, fog: true });
   osmTrafficTailMat = new THREE.MeshBasicMaterial({ color: 0xff2b2b, toneMapped: false, fog: true });
   osmTrafficHeadMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc, toneMapped: false, fog: true });
 
-  // Paylaşılan 3 Lensli Trafik Işığı (Direk + Konsol Kol + Kutu + Kırmızı/Sarı/Yeşil) & 3D Rota
   osmSignalPoleGeo = new THREE.CylinderGeometry(0.06, 0.085, 4.3, 8);
   osmSignalArmGeo = new THREE.BoxGeometry(1.35, 0.09, 0.09);
   osmSignalBoxGeo = new THREE.BoxGeometry(0.36, 1.08, 0.28);
   osmSignalLensGeo = new THREE.SphereGeometry(0.115, 8, 6);
   osmSignalPoleMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.62, metalness: 0.45, fog: true });
   osmSignalBoxMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.55, metalness: 0.25, fog: true });
-  osmSignalRedMat = new THREE.MeshBasicMaterial({ color: 0x451212, toneMapped: false, fog: true });
-  osmSignalAmberMat = new THREE.MeshBasicMaterial({ color: 0x42300b, toneMapped: false, fog: true });
-  osmSignalGreenMat = new THREE.MeshBasicMaterial({ color: 0x22c55e, toneMapped: false, fog: true });
+  osmSignalRedMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, fog: true });
+  osmSignalAmberMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, fog: true });
+  osmSignalGreenMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, fog: true });
   osmRouteMat = new THREE.MeshBasicMaterial({
     color: 0x3e8eff,
     transparent: true,
-    opacity: 0.9,
+    opacity: 0.92,
     polygonOffset: true,
     polygonOffsetFactor: -5,
     polygonOffsetUnits: -5,
@@ -3192,7 +3842,6 @@ function buildOsmScene() {
     fog: true
   });
 
-  // Tesla Autopilot ön yol kılavuz şeridi (sürüş modunda aktif rota yokken)
   const apCanvas = document.createElement('canvas');
   apCanvas.width = 64; apCanvas.height = 256;
   const apCtx = apCanvas.getContext('2d');
@@ -3235,23 +3884,31 @@ function latLonToAnchorEN(lat, lon) {
   return [e, n];
 }
 
+function anchorENToLatLon(e, n) {
+  const lat = osmAnchorLat + n / 111320.0;
+  const lon = osmAnchorLon + e / (111320.0 * osmCosLat);
+  return [lat, lon];
+}
+
 function resolveOsmRoadMetrics(way) {
   const hw = way.h || 'residential';
   const rawLanes = (Number.isFinite(way.l) && way.l > 0) ? Math.min(8, Math.round(way.l)) : 0;
   const rawWidth = (Number.isFinite(way.w) && way.w > 0) ? way.w : 0;
   const oneway = way.o || 0;
+  const isRoundabout = way.jb === 1;
 
-  let laneW = 2.9;
-  let defaultWidth = 4.6;
+  let laneW = 2.95;
+  let defaultWidth = 5.0;
   let defaultLanes = 1;
-  if (hw === 'motorway' || hw === 'trunk') { laneW = 3.5; defaultWidth = oneway !== 0 ? 10.5 : 13.6; defaultLanes = oneway !== 0 ? 3 : 4; }
-  else if (hw === 'primary') { laneW = 3.2; defaultWidth = oneway !== 0 ? 7.0 : 9.4; defaultLanes = oneway !== 0 ? 2 : 3; }
-  else if (hw === 'secondary') { laneW = 3.2; defaultWidth = oneway !== 0 ? 6.4 : 8.0; defaultLanes = 2; }
-  else if (hw === 'tertiary') { laneW = 3.0; defaultWidth = 6.4; defaultLanes = 2; }
-  else if (hw === 'unclassified') { laneW = 2.9; defaultWidth = 4.8; defaultLanes = 1; }
-  else if (hw === 'residential' || hw === 'living_street') { laneW = 2.85; defaultWidth = 4.6; defaultLanes = 1; }
+  if (isRoundabout) { laneW = 3.35; defaultWidth = 7.2; defaultLanes = 2; }
+  else if (hw === 'motorway' || hw === 'trunk') { laneW = 3.5; defaultWidth = oneway !== 0 ? 10.5 : 13.6; defaultLanes = oneway !== 0 ? 3 : 4; }
+  else if (hw === 'primary') { laneW = 3.2; defaultWidth = oneway !== 0 ? 7.0 : 9.6; defaultLanes = oneway !== 0 ? 2 : 3; }
+  else if (hw === 'secondary') { laneW = 3.2; defaultWidth = oneway !== 0 ? 6.4 : 8.2; defaultLanes = 2; }
+  else if (hw === 'tertiary') { laneW = 3.05; defaultWidth = 6.5; defaultLanes = 2; }
+  else if (hw === 'unclassified') { laneW = 2.9; defaultWidth = 5.2; defaultLanes = 1; }
+  else if (hw === 'residential' || hw === 'living_street') { laneW = 2.85; defaultWidth = 4.9; defaultLanes = 1; }
   else if (hw === 'service') { laneW = 3.0; defaultWidth = 3.8; defaultLanes = 1; }
-  else if (hw.endsWith('_link')) { laneW = 3.2; defaultWidth = 4.8; defaultLanes = 1; }
+  else if (hw.endsWith('_link')) { laneW = 3.25; defaultWidth = 5.0; defaultLanes = 1; }
 
   let totalWidth;
   if (rawWidth > 0) {
@@ -3272,11 +3929,10 @@ function resolveOsmRoadMetrics(way) {
   }
 
   const halfW = totalWidth * 0.5;
-  // Birden fazla şerit varsa hareketli trafik; tek şerit ise park halinde araçlar
-  const isMultiLane = lanes >= 2 && hw !== 'service' && hw !== 'living_street';
-  const isSingleLane = !isMultiLane && hw !== 'motorway' && hw !== 'trunk' && hw !== 'service';
+  const isMultiLane = (lanes >= 2 || isRoundabout) && hw !== 'service' && hw !== 'living_street';
+  const isSingleLane = !isMultiLane && !isRoundabout && hw !== 'motorway' && hw !== 'trunk' && hw !== 'service';
 
-  return { hw, rawLanes, lanes, totalWidth, halfW, isMultiLane, isNarrowOrSingle: isSingleLane, isSingleLane };
+  return { hw, rawLanes, lanes, totalWidth, halfW, isMultiLane, isNarrowOrSingle: isSingleLane, isSingleLane, isRoundabout };
 }
 
 function pushStripQuad(pos, idx, x0, z0, x1, z1, nx, nz, halfStripW, y) {
@@ -3293,64 +3949,183 @@ function pushStripQuad(pos, idx, x0, z0, x1, z1, nx, nz, halfStripW, y) {
   idx.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
 }
 
-function pushDashedStripAlongSegment(pos, idx, x0, z0, x1, z1, nx, nz, segLen, latOff, halfStripW, y, phaseStart) {
-  const dashLen = 2.4;
-  const period = 5.2;
-  const cx0 = x0 + nx * latOff;
-  const cz0 = z0 + nz * latOff;
-  const ux = (x1 - x0) / segLen;
-  const uz = (z1 - z0) / segLen;
-
-  let s = 0;
-  let phase = phaseStart % period;
-  if (phase < 0) phase += period;
-
-  while (s < segLen - 0.05) {
-    if (phase < dashLen) {
-      const remDash = Math.min(dashLen - phase, segLen - s);
-      if (remDash >= 0.12) {
-        const ax = cx0 + ux * s;
-        const az = cz0 + uz * s;
-        const bx = cx0 + ux * (s + remDash);
-        const bz = cz0 + uz * (s + remDash);
-        pushStripQuad(pos, idx, ax, az, bx, bz, nx, nz, halfStripW, y);
-      }
-      s += remDash;
-      phase += remDash;
-      if (phase >= period - 0.001) phase = 0;
-    } else {
-      const remGap = Math.min(period - phase, segLen - s);
-      s += remGap;
-      phase += remGap;
-      if (phase >= period - 0.001) phase = 0;
-    }
-  }
-  return (phaseStart + segLen) % period;
+function pushUpTri(pos, idx, ax, az, bx, bz, cx, cz, y) {
+  const crossY = (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
+  const base = pos.length / 3;
+  pos.push(ax, y, az, bx, y, bz, cx, y, cz);
+  if (crossY >= 0) idx.push(base, base + 1, base + 2);
+  else idx.push(base, base + 2, base + 1);
 }
 
-function pushRoundCap(pos, uvs, idx, cx, cz, radius, y, segs = 8) {
-  const centerIdx = pos.length / 3;
-  pos.push(cx, y, cz);
-  uvs.push(0.5, 0.5);
-  for (let i = 0; i <= segs; i++) {
-    const a = (i / segs) * Math.PI * 2;
-    const x = cx + Math.cos(a) * radius;
-    const z = cz - Math.sin(a) * radius;
-    pos.push(x, y, z);
-    uvs.push(0.5 + Math.cos(a) * 0.5, 0.5 + Math.sin(a) * 0.5);
+function pushUpQuad(pos, idx, ax, az, bx, bz, cx, cz, dx, dz, y) {
+  pushUpTri(pos, idx, ax, az, bx, bz, cx, cz, y);
+  pushUpTri(pos, idx, ax, az, cx, cz, dx, dz, y);
+}
+
+// Uzun ve kalın asfalt yön okları (~5.4m boy, ~0.50m gövde, ~1.28m ok başı, 6 varyant)
+function pushRoadArrowGeometry(pos, idx, cx, cz, fwdX, fwdZ, y, variant) {
+  const lftX = fwdZ, lftZ = -fwdX;
+  const toW = (lOff, fOff) => [cx + lftX * lOff + fwdX * fOff, cz + lftZ * lOff + fwdZ * fOff];
+
+  const addLocalQuad = (l0, f0, l1, f1, l2, f2, l3, f3) => {
+    const a = toW(l0, f0), b = toW(l1, f1), c = toW(l2, f2), d = toW(l3, f3);
+    pushUpQuad(pos, idx, a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1], y);
+  };
+  const addLocalTri = (l0, f0, l1, f1, l2, f2) => {
+    const a = toW(l0, f0), b = toW(l1, f1), c = toW(l2, f2);
+    pushUpTri(pos, idx, a[0], a[1], b[0], b[1], c[0], c[1], y);
+  };
+
+  if (variant === 'straight' || variant === 'straight_left' || variant === 'straight_right') {
+    addLocalQuad(-0.25, -2.65, 0.25, -2.65, 0.25, 0.85, -0.25, 0.85);
+    addLocalTri(-0.64, 0.85, 0.64, 0.85, 0.0, 2.75);
+    if (variant === 'straight_left') {
+      addLocalQuad(0.20, -0.45, 0.20, 0.12, 0.84, 0.56, 0.84, -0.02);
+      addLocalTri(0.84, -0.34, 0.84, 0.88, 1.66, 0.27);
+    } else if (variant === 'straight_right') {
+      addLocalQuad(-0.20, 0.12, -0.20, -0.45, -0.84, -0.02, -0.84, 0.56);
+      addLocalTri(-0.84, 0.88, -0.84, -0.34, -1.66, 0.27);
+    }
+    return;
   }
-  for (let i = 0; i < segs; i++) {
-    idx.push(centerIdx, centerIdx + 1 + i, centerIdx + 2 + i);
+
+  if (variant === 'left' || variant === 'right') {
+    const s = variant === 'left' ? 1 : -1;
+    addLocalQuad(-0.25, -2.55, 0.25, -2.55, 0.25, 0.35, -0.25, 0.35);
+    addLocalQuad(-0.25 * s, 0.35, 0.25 * s, 0.35, 0.86 * s, 0.82, 0.86 * s, 1.34);
+    addLocalTri(0.86 * s, 0.42, 0.86 * s, 1.68, 1.74 * s, 1.05);
+    return;
+  }
+
+  if (variant === 'uturn') {
+    // Sağ kol yukarı + yumuşak 180° kemer + sol kol aşağı ok başı
+    addLocalQuad(-0.62, -2.45, -0.14, -2.45, -0.14, 1.05, -0.62, 1.05);
+    addLocalQuad(-0.62, 1.05, -0.14, 1.05, -0.04, 1.68, -0.48, 1.92);
+    addLocalQuad(-0.48, 1.92, -0.04, 1.68, 0.34, 1.68, 0.58, 1.98);
+    addLocalQuad(0.34, 1.68, 0.78, 1.88, 0.82, 1.05, 0.34, 1.05);
+    addLocalQuad(0.34, 0.28, 0.82, 0.28, 0.82, 1.05, 0.34, 1.05);
+    addLocalTri(0.0, 0.28, 1.16, 0.28, 0.58, -0.88);
+  }
+}
+
+function pushDashedStripAlongPolyline(pos, idx, vPts, yVals, latOff, halfStripW, yLift) {
+  const dashLen = 2.5;
+  const period = 5.4;
+  let phase = 0;
+
+  for (let i = 0; i < vPts.length - 1; i++) {
+    const x0 = vPts[i].vx, z0 = vPts[i].vz;
+    const x1 = vPts[i + 1].vx, z1 = vPts[i + 1].vz;
+    const dx = x1 - x0, dz = z1 - z0;
+    const segLen = Math.hypot(dx, dz);
+    if (segLen < 0.05) continue;
+    const ux = dx / segLen, uz = dz / segLen;
+    const nx = uz, nz = -ux;
+    const cx0 = x0 + nx * latOff, cz0 = z0 + nz * latOff;
+    const yAvg = (yVals[i] + yVals[i + 1]) * 0.5 + yLift;
+
+    let s = 0;
+    while (s < segLen - 0.02) {
+      if (phase < dashLen) {
+        const rem = Math.min(dashLen - phase, segLen - s);
+        if (rem >= 0.08) {
+          pushStripQuad(pos, idx, cx0 + ux * s, cz0 + uz * s, cx0 + ux * (s + rem), cz0 + uz * (s + rem), nx, nz, halfStripW, yAvg);
+        }
+        s += rem;
+        phase += rem;
+        if (phase >= period - 0.001) phase = 0;
+      } else {
+        const rem = Math.min(period - phase, segLen - s);
+        s += rem;
+        phase += rem;
+        if (phase >= period - 0.001) phase = 0;
+      }
+    }
+  }
+}
+
+// Clamped miter sürekli şerit üretici (virajlarda kesiksiz ve patlamasız)
+function pushMiteredRibbon(pos, uvs, idx, vPts, yVals, leftOff, rightOff, uvScaleU, uvScaleV, yLift, isClosed) {
+  const n = vPts.length;
+  if (n < 2) return;
+  const miterN = new Array(n);
+  const cumLen = new Array(n);
+  cumLen[0] = 0;
+
+  for (let i = 0; i < n - 1; i++) {
+    cumLen[i + 1] = cumLen[i] + Math.hypot(vPts[i + 1].vx - vPts[i].vx, vPts[i + 1].vz - vPts[i].vz);
+  }
+
+  const segNormal = (a, b) => {
+    const dx = b.vx - a.vx, dz = b.vz - a.vz;
+    const l = Math.hypot(dx, dz) || 1;
+    return { nx: dz / l, nz: -dx / l };
+  };
+
+  for (let i = 0; i < n; i++) {
+    let nPrev = null, nNext = null;
+    if (i > 0) nPrev = segNormal(vPts[i - 1], vPts[i]);
+    else if (isClosed && n > 2) nPrev = segNormal(vPts[n - 2], vPts[0]);
+
+    if (i < n - 1) nNext = segNormal(vPts[i], vPts[i + 1]);
+    else if (isClosed && n > 2) nNext = segNormal(vPts[n - 1], vPts[1]);
+
+    if (nPrev && nNext) {
+      let mx = nPrev.nx + nNext.nx;
+      let mz = nPrev.nz + nNext.nz;
+      const ml = Math.hypot(mx, mz);
+      if (ml < 1e-4) {
+        miterN[i] = { nx: nNext.nx, nz: nNext.nz };
+      } else {
+        mx /= ml; mz /= ml;
+        const dot = Math.max(0.42, mx * nNext.nx + mz * nNext.nz);
+        const scale = Math.min(1.62, 1.0 / dot);
+        miterN[i] = { nx: mx * scale, nz: mz * scale };
+      }
+    } else if (nNext) {
+      miterN[i] = nNext;
+    } else if (nPrev) {
+      miterN[i] = nPrev;
+    } else {
+      miterN[i] = { nx: 1, nz: 0 };
+    }
+  }
+
+  const base = pos.length / 3;
+  const widthSpan = Math.abs(leftOff - rightOff) || 1;
+  for (let i = 0; i < n; i++) {
+    const p = vPts[i];
+    const mn = miterN[i];
+    const y = yVals[i] + yLift;
+    pos.push(
+      p.vx + mn.nx * leftOff, y, p.vz + mn.nz * leftOff,
+      p.vx + mn.nx * rightOff, y, p.vz + mn.nz * rightOff
+    );
+    if (uvs) {
+      const uMax = uvScaleU > 0 ? widthSpan / uvScaleU : 1;
+      const v = uvScaleV > 0 ? cumLen[i] / uvScaleV : i;
+      uvs.push(0, v, uMax, v);
+    }
+  }
+
+  for (let i = 0; i < n - 1; i++) {
+    const a = base + i * 2;
+    idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
   }
 }
 
 function disposeOsmMeshes() {
   if (!osmWorldGroup) return;
   const disposeMeshGeo = (m) => { if (m) { osmWorldGroup.remove(m); if (m.geometry) m.geometry.dispose(); } };
+  disposeMeshGeo(osmSidewalkMesh); osmSidewalkMesh = null;
   disposeMeshGeo(osmRoadMesh); osmRoadMesh = null;
   disposeMeshGeo(osmEdgeMesh); osmEdgeMesh = null;
   disposeMeshGeo(osmCenterMesh); osmCenterMesh = null;
   disposeMeshGeo(osmLaneDashMesh); osmLaneDashMesh = null;
+  disposeMeshGeo(osmArrowMesh); osmArrowMesh = null;
+  disposeMeshGeo(osmGreenForestMesh); osmGreenForestMesh = null;
+  disposeMeshGeo(osmGreenGrassMesh); osmGreenGrassMesh = null;
+  disposeMeshGeo(osmGreenPitchMesh); osmGreenPitchMesh = null;
   disposeMeshGeo(osmCoastMesh); osmCoastMesh = null;
   disposeMeshGeo(osmBldMesh); osmBldMesh = null;
 
@@ -3384,7 +4159,25 @@ function disposeOsmMeshes() {
   osmTrafficCars.length = 0;
   osmSeaSegs = [];
   osmBldAABBs = [];
+  osmParsedBlds = [];
+  osmGreenPolys = [];
+  osmRoundaboutIslands = [];
+  osmPlacedCrossings = [];
+  osmSignalPoints = [];
+  osmSignalLastPhaseKey = '';
   osmIntersections = [];
+}
+
+function isPointInPolygonRing(e, n, ring) {
+  let inside = false;
+  for (let j = 0, k = ring.length - 1; j < ring.length; k = j++) {
+    const ej = ring[j].e, nj = ring[j].n;
+    const ek = ring[k].e, nk = ring[k].n;
+    if (((nj > n) !== (nk > n)) && (e < ((ek - ej) * (n - nj)) / (nk - nj + 1e-9) + ej)) {
+      inside = !inside;
+    }
+  }
+  return inside;
 }
 
 function isPointInOsmSea(e, n) {
@@ -3410,15 +4203,7 @@ function isPointInOsmBuilding(e, n, margin = 0.0) {
     const b = osmBldAABBs[i];
     if (e < b.minE - margin || e > b.maxE + margin || n < b.minN - margin || n > b.maxN + margin) continue;
     const ring = b.pts;
-    let inside = false;
-    for (let j = 0, k = ring.length - 1; j < ring.length; k = j++) {
-      const ej = ring[j].e, nj = ring[j].n;
-      const ek = ring[k].e, nk = ring[k].n;
-      if (((nj > n) !== (nk > n)) && (e < ((ek - ej) * (n - nj)) / (nk - nj + 1e-9) + ej)) {
-        inside = !inside;
-      }
-    }
-    if (inside) return true;
+    if (isPointInPolygonRing(e, n, ring)) return true;
     if (margin > 0) {
       for (let j = 0; j < ring.length; j++) {
         const k = (j + 1) % ring.length;
@@ -3433,6 +4218,16 @@ function isPointInOsmBuilding(e, n, margin = 0.0) {
   return false;
 }
 
+function isPointInOsmGreen(e, n, excludePitchOnly = false) {
+  for (let i = 0; i < osmGreenPolys.length; i++) {
+    const g = osmGreenPolys[i];
+    if (excludePitchOnly && g.kind !== 'pitch') continue;
+    if (e < g.minE || e > g.maxE || n < g.minN || n > g.maxN) continue;
+    if (isPointInPolygonRing(e, n, g.pts)) return true;
+  }
+  return false;
+}
+
 function isNearOsmIntersection(e, n, radiusM) {
   const r2 = radiusM * radiusM;
   for (let i = 0; i < osmIntersections.length; i++) {
@@ -3443,16 +4238,30 @@ function isNearOsmIntersection(e, n, radiusM) {
   return false;
 }
 
+function isNearOsmCrossing(e, n, radiusM) {
+  const r2 = radiusM * radiusM;
+  for (let i = 0; i < osmPlacedCrossings.length; i++) {
+    const c = osmPlacedCrossings[i];
+    const de = e - c.e, dn = n - c.n;
+    if (de * de + dn * dn <= r2) return true;
+  }
+  return false;
+}
+
 function isPointOnAnyOsmRoad(e, n, extraPad = 0.3, skipWayIdx = -1) {
   for (let i = 0; i < osmSegments.length; i++) {
     const seg = osmSegments[i];
     if (seg.wayIdx === skipWayIdx) continue;
     const t = Math.max(0, Math.min(1, ((e - seg.e0) * seg.ux + (n - seg.n0) * seg.uz) / seg.len));
-    const pe = seg.e0 + t * seg.len * seg.ux;
-    const pn = seg.n0 + t * seg.len * seg.uz;
+    const pe = seg.e0 + t * sLenSafe(seg) * seg.ux;
+    const pn = seg.n0 + t * sLenSafe(seg) * seg.uz;
     if (Math.hypot(e - pe, n - pn) < seg.halfW + extraPad) return true;
   }
   return false;
+}
+
+function sLenSafe(seg) {
+  return seg.len || 0;
 }
 
 function buildOsmCoastGeometry(coastList) {
@@ -3478,7 +4287,6 @@ function buildOsmCoastGeometry(coastList) {
       const len = Math.hypot(de, dn);
       if (len < 0.2) continue;
       const ue = de / len, un = dn / len;
-      // OSM kuralı: çizgi yönünün sağı denizdir -> East-North sağ normal = (un, -ue)
       const seaE = un, seaN = -ue;
       osmSeaSegs.push({ e0, n0, len, ue, un, seaE, seaN });
 
@@ -3525,71 +4333,12 @@ function buildOsmCoastGeometry(coastList) {
   }
 }
 
-function buildOsmIntersections() {
-  const cellMap = new Map();
-  const cellSize = 2.5;
-  const addNode = (e, n, wayIdx, isEndpoint) => {
-    const gx = Math.round(e / cellSize);
-    const gz = Math.round(n / cellSize);
-    const key = `${gx},${gz}`;
-    let entry = cellMap.get(key);
-    if (!entry) {
-      entry = { e, n, count: 0, ways: new Set(), endpoints: 0 };
-      cellMap.set(key, entry);
-    }
-    entry.count++;
-    entry.ways.add(wayIdx);
-    if (isEndpoint) entry.endpoints++;
-  };
-
-  for (let w = 0; w < osmWays.length; w++) {
-    const pts = osmWays[w].pts;
-    for (let i = 0; i < pts.length; i++) {
-      addNode(pts[i].e, pts[i].n, w, i === 0 || i === pts.length - 1);
-    }
-  }
-
-  cellMap.forEach((entry) => {
-    if (entry.ways.size >= 2 || entry.count >= 3 || entry.endpoints >= 2) {
-      let hasMajor = false;
-      const wayIdxs = [];
-      entry.ways.forEach((wIdx) => {
-        wayIdxs.push(wIdx);
-        const wObj = osmWays[wIdx];
-        if (wObj && (wObj.isMultiLane || wObj.hw === 'primary' || wObj.hw === 'secondary' || wObj.hw === 'tertiary' || wObj.hw === 'trunk')) {
-          hasMajor = true;
-        }
-      });
-      osmIntersections.push({ e: entry.e, n: entry.n, hasMajor, wayIdxs });
-    }
-  });
-}
-
-function buildOsmBuildingsGeometry(bldList) {
+// Binaların ayak izlerini yol yumuşatma öncesinde hazırlar (dar sokak taşmasını önlemek ve way+relation çakışmasını tekilleştirmek için)
+function prepareOsmBuildingFootprints(bldList) {
+  osmBldAABBs = [];
+  osmParsedBlds = [];
   if (!Array.isArray(bldList) || !bldList.length) return;
-  const pos = [];
-  const norm = [];
-  const uvs = [];
-  const cols = [];
-  const idx = [];
-  const wallTints = [0xd6d3cd, 0xcbd5e1, 0xbfb7a8, 0xb4becb, 0xc9c2b8, 0xaab4c2];
-  const slopeRoofTints = [0x8c3f32, 0x7c362c, 0x525d6b, 0x6b4438];
-
-  const pushFlatTri = (ax, ay, az, bx, by, bz, cx, cy, cz, u0, v0, u1, v1, u2, v2, r, g, bl) => {
-    const ux = bx - ax, uy = by - ay, uz = bz - az;
-    const vx = cx - ax, vy = cy - ay, vz = cz - az;
-    let nx = uy * vz - uz * vy;
-    let ny = uz * vx - ux * vz;
-    let nz = ux * vy - uy * vx;
-    const nl = Math.hypot(nx, ny, nz) || 1;
-    nx /= nl; ny /= nl; nz /= nl;
-    const base = pos.length / 3;
-    pos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
-    norm.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
-    uvs.push(u0, v0, u1, v1, u2, v2);
-    cols.push(r, g, bl, r, g, bl, r, g, bl);
-    idx.push(base, base + 1, base + 2);
-  };
+  const seenKeys = new Set();
 
   for (let b = 0; b < bldList.length; b++) {
     const bld = bldList[b];
@@ -3622,50 +4371,472 @@ function buildOsmBuildingsGeometry(bldList) {
       vec2s.reverse();
       ringEN.reverse();
     }
-
     const area = Math.abs(THREE.ShapeUtils.area(vec2s));
-    if (area < 4.0) continue;
+    if (area < 4.5) continue;
 
-    const seed = Number.isFinite(bld.id) && bld.id > 0 ? (bld.id % 10000) : (b + 1);
-    const bType = typeof bld.t === 'string' ? bld.t.toLowerCase() : '';
-    let bldH;
-    if (Number.isFinite(bld.h) && bld.h >= 2.0) {
-      bldH = Math.min(58, bld.h);
-    } else if (Number.isFinite(bld.lv) && bld.lv >= 1) {
-      bldH = Math.min(55, Math.max(2.8, bld.lv * 2.85));
-    } else if (bType && /^(garage|garages|shed|hut|kiosk|cabin|carport|roof|greenhouse|toilets)$/.test(bType)) {
-      bldH = randRange(seed, 1.4, 2.8, 4.1);
-    } else if (bType && /^(house|detached|villa|bungalow|semidetached_house|terrace|farm|static_caravan)$/.test(bType)) {
-      bldH = randRange(seed, 1.9, 4.4, 7.6);
-    } else if (bType && /^(retail|commercial|shop|supermarket|school|kindergarten|civic|public|church|mosque|warehouse|industrial)$/.test(bType)) {
-      bldH = randRange(seed, 2.3, 5.5, 10.2);
-    } else if (bType && /^(apartments|residential|dormitory|hotel|office|hospital|university)$/.test(bType)) {
-      bldH = randRange(seed, 2.9, 8.2, 15.2);
-    } else {
-      // OSM'de yükseklik/kat verisi olmayan binalar için doğal büyüklü-küçüklü dağılım
-      const tier = hashNoise(seed, 3.7);
-      if (area < 55) {
-        bldH = randRange(seed, 1.3, 3.8, 6.6);
-      } else if (tier < 0.36 && area < 240) {
-        bldH = randRange(seed, 1.7, 4.2, 7.2);
-      } else if (tier < 0.80) {
-        bldH = randRange(seed, 2.7, 7.8, 11.8);
-      } else if (area > 320) {
-        bldH = randRange(seed, 4.1, 13.5, 20.5);
-      } else {
-        bldH = randRange(seed, 4.1, 12.2, 16.8);
-      }
-    }
+    // way + relation çifte poligon z-fighting koruması
+    const dedupKey = `${Math.round(cenE * 0.8)},${Math.round(cenN * 0.8)},${Math.round(area * 0.1)}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
 
     osmBldAABBs.push({ minE, maxE, minN, maxN, pts: ringEN });
+    osmParsedBlds.push({ bld, bIdx: osmParsedBlds.length, ringEN, vec2s, area, cenE, cenN, minE, maxE, minN, maxN });
+  }
+}
 
-    tmpColor.setHex(wallTints[Math.floor(hashNoise(seed, 5.1) * wallTints.length)]);
+// Kåsa cebirsel çember oturtma (açık döner kavşak yayları için)
+function fitCircleKasa(pts) {
+  const n = pts.length;
+  if (n < 3) return null;
+  let mE = 0, mN = 0;
+  for (let i = 0; i < n; i++) { mE += pts[i].e; mN += pts[i].n; }
+  mE /= n; mN /= n;
+
+  let suu = 0, suv = 0, svv = 0, suuu = 0, svvv = 0, suvv = 0, svuu = 0;
+  for (let i = 0; i < n; i++) {
+    const u = pts[i].e - mE;
+    const v = pts[i].n - mN;
+    const uu = u * u, vv = v * v;
+    suu += uu; svv += vv; suv += u * v;
+    suuu += uu * u; svvv += vv * v;
+    suvv += u * vv; svuu += v * uu;
+  }
+  const det = suu * svv - suv * suv;
+  if (Math.abs(det) < 1e-5) return null;
+  const rhs1 = 0.5 * (suuu + suvv);
+  const rhs2 = 0.5 * (svvv + svuu);
+  const uc = (rhs1 * svv - rhs2 * suv) / det;
+  const vc = (suu * rhs2 - suv * rhs1) / det;
+  const ce = mE + uc, cn = mN + vc;
+  const r = Math.sqrt(uc * uc + vc * vc + (suu + svv) / n);
+  if (!Number.isFinite(r) || r < 3.2 || r > 72.0) return null;
+  return { ce, cn, r };
+}
+
+function evalCatmullRom2D(p0, p1, p2, p3, t) {
+  const d01 = Math.pow(Math.hypot(p1.e - p0.e, p1.n - p0.n), 0.5) || 1;
+  const d12 = Math.pow(Math.hypot(p2.e - p1.e, p2.n - p1.n), 0.5) || 1;
+  const d23 = Math.pow(Math.hypot(p3.e - p2.e, p3.n - p2.n), 0.5) || 1;
+
+  const t1 = d01;
+  const t2 = t1 + d12;
+  const t3 = t2 + d23;
+  const u = t1 + t * d12;
+
+  const lerpPt = (a, b, ta, tb, tv) => {
+    const den = tb - ta;
+    if (Math.abs(den) < 1e-6) return { e: a.e, n: a.n };
+    const f = (tv - ta) / den;
+    return { e: a.e + (b.e - a.e) * f, n: a.n + (b.n - a.n) * f };
+  };
+
+  const a1 = lerpPt(p0, p1, 0, t1, u);
+  const a2 = lerpPt(p1, p2, t1, t2, u);
+  const a3 = lerpPt(p2, p3, t2, t3, u);
+  const b1 = lerpPt(a1, a2, 0, t2, u);
+  const b2 = lerpPt(a2, a3, t1, t3, u);
+  return lerpPt(b1, b2, t1, t2, u);
+}
+
+// Spline & Döner Kavşak Yumuşatma (kavşak düğümlerini sabit tutar, max 1.65m sapma ve bina çarpışma korumalı)
+function smoothWayPolyline(rawPts, isRoundabout, halfW, isPinnedFn) {
+  if (rawPts.length < 2) return rawPts;
+  const dedup = [rawPts[0]];
+  for (let i = 1; i < rawPts.length; i++) {
+    if (Math.hypot(rawPts[i].e - dedup[dedup.length - 1].e, rawPts[i].n - dedup[dedup.length - 1].n) >= 0.22) {
+      dedup.push(rawPts[i]);
+    }
+  }
+  if (dedup.length < 2) return rawPts;
+
+  const isClosed = dedup.length >= 4 && Math.hypot(dedup[0].e - dedup[dedup.length - 1].e, dedup[0].n - dedup[dedup.length - 1].n) < 0.85;
+
+  // 1) Döner kavşakları pürüzsüz çember/elips yayına oturt (kavşak birleşim noktalarından tam geçer)
+  if (isRoundabout && dedup.length >= 3) {
+    let ce = 0, cn = 0, fitOk = false;
+    const uniqueCnt = isClosed ? dedup.length - 1 : dedup.length;
+    if (isClosed && uniqueCnt >= 3) {
+      for (let i = 0; i < uniqueCnt; i++) { ce += dedup[i].e; cn += dedup[i].n; }
+      ce /= uniqueCnt; cn /= uniqueCnt;
+      fitOk = true;
+    } else {
+      const fit = fitCircleKasa(dedup);
+      if (fit) { ce = fit.ce; cn = fit.cn; fitOk = true; }
+    }
+
+    if (fitOk) {
+      const angs = new Array(dedup.length);
+      const rads = new Array(dedup.length);
+      let sumR = 0;
+      for (let i = 0; i < dedup.length; i++) {
+        const de = dedup[i].e - ce, dn = dedup[i].n - cn;
+        rads[i] = Math.hypot(de, dn);
+        sumR += rads[i];
+        let a = Math.atan2(dn, de);
+        if (i > 0) {
+          while (a - angs[i - 1] > Math.PI) a -= Math.PI * 2;
+          while (a - angs[i - 1] < -Math.PI) a += Math.PI * 2;
+        }
+        angs[i] = a;
+      }
+      const avgR = sumR / dedup.length;
+      if (avgR >= 3.0 && avgR <= 75.0) {
+        const out = [];
+        for (let i = 0; i < dedup.length - 1; i++) {
+          const r0 = rads[i], r1 = rads[i + 1];
+          const rPrev = isClosed ? rads[(i - 1 + uniqueCnt) % uniqueCnt] : (i > 0 ? rads[i - 1] : r0);
+          const rNext = isClosed ? rads[(i + 2) % uniqueCnt] : (i + 2 < dedup.length ? rads[i + 2] : r1);
+          const dAng = angs[i + 1] - angs[i];
+          const arcLen = Math.abs(dAng) * ((r0 + r1) * 0.5);
+          const steps = Math.min(20, Math.max(2, Math.ceil(arcLen / 1.15)));
+          for (let s = 0; s < steps; s++) {
+            if (s === 0) {
+              out.push({ e: dedup[i].e, n: dedup[i].n });
+              continue;
+            }
+            const t = s / steps;
+            const t2 = t * t, t3 = t2 * t;
+            const cr = 0.5 * ((2 * r0) + (-rPrev + r1) * t + (2 * rPrev - 5 * r0 + 4 * r1 - rNext) * t2 + (-rPrev + 3 * r0 - 3 * r1 + rNext) * t3);
+            const rSafe = Math.max(2.5, Math.min(80, cr));
+            const th = angs[i] + dAng * t;
+            out.push({ e: ce + Math.cos(th) * rSafe, n: cn + Math.sin(th) * rSafe });
+          }
+        }
+        if (isClosed) {
+          out.push({ e: out[0].e, n: out[0].n });
+          if (avgR - halfW >= 1.65) {
+            osmRoundaboutIslands.push({ ce, cn, rInner: avgR - halfW });
+          }
+        } else {
+          out.push({ e: dedup[dedup.length - 1].e, n: dedup[dedup.length - 1].n });
+        }
+        return out;
+      }
+    }
+  }
+
+  if (dedup.length === 2) return dedup;
+
+  // 2) Kavşak olmayan keskin köşelerde kontrollü pah kırma (max 1.5m)
+  const ctrl = [dedup[0]];
+  const bldClear = Math.min(1.35, halfW * 0.56);
+  for (let i = 1; i < dedup.length - 1; i++) {
+    const prev = dedup[i - 1], cur = dedup[i], next = dedup[i + 1];
+    if (isPinnedFn(cur)) {
+      ctrl.push(cur);
+      continue;
+    }
+    const v1e = cur.e - prev.e, v1n = cur.n - prev.n;
+    const v2e = next.e - cur.e, v2n = next.n - cur.n;
+    const l1 = Math.hypot(v1e, v1n), l2 = Math.hypot(v2e, v2n);
+    if (l1 < 2.2 || l2 < 2.2) {
+      ctrl.push(cur);
+      continue;
+    }
+    const u1e = v1e / l1, u1n = v1n / l1;
+    const u2e = v2e / l2, u2n = v2n / l2;
+    const dot = Math.max(-1, Math.min(1, u1e * u2e + u1n * u2n));
+    if (dot < 0.92) {
+      const cut = Math.min(2.2, 0.26 * Math.min(l1, l2));
+      const pA = { e: cur.e - u1e * cut, n: cur.n - u1n * cut };
+      const pB = { e: cur.e + u2e * cut, n: cur.n + u2n * cut };
+      const midE = (pA.e + pB.e) * 0.5, midN = (pA.n + pB.n) * 0.5;
+      if (!isPointInOsmBuilding(midE, midN, bldClear)) {
+        ctrl.push(pA, pB);
+        continue;
+      }
+    }
+    ctrl.push(cur);
+  }
+  ctrl.push(dedup[dedup.length - 1]);
+
+  // 3) Centripetal Catmull-Rom + max 1.65m kiriş sapma sınırı + bina çarpışma koruması
+  const smoothed = [ctrl[0]];
+  const m = ctrl.length;
+  for (let i = 0; i < m - 1; i++) {
+    const p1 = ctrl[i], p2 = ctrl[i + 1];
+    const chordE = p2.e - p1.e, chordN = p2.n - p1.n;
+    const chordLen = Math.hypot(chordE, chordN);
+    if (chordLen < 0.25) continue;
+
+    const p0 = i > 0
+      ? ctrl[i - 1]
+      : (isClosed && m > 3 ? ctrl[m - 2] : { e: 2 * p1.e - p2.e, n: 2 * p1.n - p2.n });
+    const p3 = i + 2 < m
+      ? ctrl[i + 2]
+      : (isClosed && m > 3 ? ctrl[1] : { e: 2 * p2.e - p1.e, n: 2 * p2.n - p1.n });
+
+    // Düz hizada gereksiz alt-segment üretme
+    const d0e = p1.e - p0.e, d0n = p1.n - p0.n, l0 = Math.hypot(d0e, d0n) || 1;
+    const d2e = p3.e - p2.e, d2n = p3.n - p2.n, l3 = Math.hypot(d2e, d2n) || 1;
+    const ceU = chordE / chordLen, cnU = chordN / chordLen;
+    const straight0 = (d0e / l0) * ceU + (d0n / l0) * cnU > 0.996;
+    const straight1 = (d2e / l3) * ceU + (d2n / l3) * cnU > 0.996;
+
+    if (straight0 && straight1) {
+      smoothed.push(p2);
+      continue;
+    }
+
+    const steps = Math.min(12, Math.max(2, Math.ceil(chordLen / 1.85)));
+    for (let s = 1; s < steps; s++) {
+      const t = s / steps;
+      const q = evalCatmullRom2D(p0, p1, p2, p3, t);
+      const projE = p1.e + chordE * t;
+      const projN = p1.n + chordN * t;
+      let offE = q.e - projE, offN = q.n - projN;
+      const dev = Math.hypot(offE, offN);
+      if (dev > 1.65) {
+        const sc = 1.65 / dev;
+        offE *= sc; offN *= sc;
+      }
+      let fe = projE + offE, fn = projN + offN;
+      if (isPointInOsmBuilding(fe, fn, bldClear) && !isPointInOsmBuilding(projE, projN, bldClear)) {
+        fe = projE; fn = projN;
+      }
+      if (Math.hypot(fe - smoothed[smoothed.length - 1].e, fn - smoothed[smoothed.length - 1].n) >= 0.3) {
+        smoothed.push({ e: fe, n: fn });
+      }
+    }
+    smoothed.push(p2);
+  }
+
+  if (isClosed && smoothed.length >= 3) {
+    smoothed[smoothed.length - 1] = { e: smoothed[0].e, n: smoothed[0].n };
+  }
+  return smoothed;
+}
+
+function buildOsmIntersections() {
+  const cellMap = new Map();
+  const cellSize = 2.4;
+  const addNode = (e, n, wayIdx, isEndpoint) => {
+    const gx = Math.round(e / cellSize);
+    const gz = Math.round(n / cellSize);
+    const key = `${gx},${gz}`;
+    let entry = cellMap.get(key);
+    if (!entry) {
+      entry = { e, n, count: 0, ways: new Set(), endpoints: 0 };
+      cellMap.set(key, entry);
+    }
+    entry.count++;
+    entry.ways.add(wayIdx);
+    if (isEndpoint) entry.endpoints++;
+  };
+
+  for (let w = 0; w < osmWays.length; w++) {
+    const rawPts = osmWays[w].rawPts || osmWays[w].pts;
+    for (let i = 0; i < rawPts.length; i++) {
+      addNode(rawPts[i].e, rawPts[i].n, w, i === 0 || i === rawPts.length - 1);
+    }
+  }
+
+  cellMap.forEach((entry) => {
+    if (entry.ways.size >= 2 || entry.count >= 3 || entry.endpoints >= 2) {
+      let hasMajor = false;
+      let hasRoundabout = false;
+      const wayIdxs = [];
+      entry.ways.forEach((wIdx) => {
+        wayIdxs.push(wIdx);
+        const wObj = osmWays[wIdx];
+        if (wObj) {
+          if (wObj.isMultiLane || wObj.hw === 'primary' || wObj.hw === 'secondary' || wObj.hw === 'tertiary' || wObj.hw === 'trunk') {
+            hasMajor = true;
+          }
+          if (wObj.isRoundabout) hasRoundabout = true;
+        }
+      });
+      osmIntersections.push({ e: entry.e, n: entry.n, hasMajor, hasRoundabout, wayIdxs });
+    }
+  });
+}
+
+function buildOsmGreenAreas(greenList) {
+  const buckets = {
+    forest: { pos: [], uvs: [], idx: [], mat: osmForestMat },
+    park: { pos: [], uvs: [], idx: [], mat: osmGrassMat },
+    pitch: { pos: [], uvs: [], idx: [], mat: osmPitchMat }
+  };
+
+  const pushPolygonToBucket = (ringEN, kind, yLevel) => {
+    const vec2s = ringEN.map((pt) => new THREE.Vector2(-pt.e, -pt.n));
+    if (THREE.ShapeUtils.isClockWise(vec2s)) {
+      vec2s.reverse();
+      ringEN = ringEN.slice().reverse();
+    }
+    const area = Math.abs(THREE.ShapeUtils.area(vec2s));
+    if (area < 6.0) return null;
+
+    const bKey = kind === 'forest' ? 'forest' : (kind === 'pitch' ? 'pitch' : 'park');
+    const bk = buckets[bKey];
+    const tris = THREE.ShapeUtils.triangulateShape(vec2s, []);
+    if (!tris.length) return null;
+
+    const base = bk.pos.length / 3;
+    let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+    for (let i = 0; i < ringEN.length; i++) {
+      const p = ringEN[i];
+      if (p.e < minE) minE = p.e; if (p.e > maxE) maxE = p.e;
+      if (p.n < minN) minN = p.n; if (p.n > maxN) maxN = p.n;
+      bk.pos.push(-p.e, yLevel, p.n);
+      bk.uvs.push(p.e / 8.5, p.n / 8.5);
+    }
+    for (let t = 0; t < tris.length; t++) {
+      const a = tris[t][0], b = tris[t][1], c = tris[t][2];
+      const ax = -ringEN[a].e, az = ringEN[a].n;
+      const bx = -ringEN[b].e, bz = ringEN[b].n;
+      const cx = -ringEN[c].e, cz = ringEN[c].n;
+      const crossY = (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
+      if (crossY >= 0) bk.idx.push(base + a, base + b, base + c);
+      else bk.idx.push(base + a, base + c, base + b);
+    }
+    return { kind, pts: ringEN, minE, maxE, minN, maxN, area };
+  };
+
+  if (Array.isArray(greenList)) {
+    for (let g = 0; g < greenList.length; g++) {
+      const item = greenList[g];
+      const raw = item && item.p;
+      if (!Array.isArray(raw) || raw.length < 3) continue;
+      const ringEN = [];
+      for (let i = 0; i < raw.length; i++) {
+        const [e, n] = latLonToAnchorEN(raw[i][0], raw[i][1]);
+        if (ringEN.length && Math.hypot(e - ringEN[ringEN.length - 1].e, n - ringEN[ringEN.length - 1].n) < 0.35) continue;
+        ringEN.push({ e, n });
+      }
+      if (ringEN.length >= 3 && Math.hypot(ringEN[0].e - ringEN[ringEN.length - 1].e, ringEN[0].n - ringEN[ringEN.length - 1].n) < 0.35) {
+        ringEN.pop();
+      }
+      if (ringEN.length < 3) continue;
+      const poly = pushPolygonToBucket(ringEN, item.k || 'park', -0.018);
+      if (poly) osmGreenPolys.push(poly);
+    }
+  }
+
+  // Döner kavşak orta göbek peyzaj adaları (yeşil çim ada)
+  for (let r = 0; r < osmRoundaboutIslands.length; r++) {
+    const isl = osmRoundaboutIslands[r];
+    const rad = Math.max(1.4, isl.rInner - 0.35);
+    const segs = 20;
+    const ring = [];
+    for (let k = 0; k < segs; k++) {
+      const a = (k / segs) * Math.PI * 2;
+      ring.push({ e: isl.ce + Math.cos(a) * rad, n: isl.cn + Math.sin(a) * rad });
+    }
+    const poly = pushPolygonToBucket(ring, 'park', 0.025);
+    if (poly) osmGreenPolys.push(poly);
+  }
+
+  const buildBucketMesh = (bk) => {
+    if (!bk.pos.length) return null;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(bk.pos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(bk.uvs, 2));
+    geo.setIndex(bk.idx);
+    geo.computeVertexNormals();
+    const m = new THREE.Mesh(geo, bk.mat);
+    osmWorldGroup.add(m);
+    return m;
+  };
+
+  osmGreenForestMesh = buildBucketMesh(buckets.forest);
+  osmGreenGrassMesh = buildBucketMesh(buckets.park);
+  osmGreenPitchMesh = buildBucketMesh(buckets.pitch);
+}
+
+function buildOsmBuildingsGeometry() {
+  if (!osmParsedBlds.length || !osmBldMats.length) return;
+  const pos = [];
+  const norm = [];
+  const uvs = [];
+  const cols = [];
+  const groupBuckets = Array.from({ length: osmBldMats.length }, () => []);
+
+  // Sıcak/nötr gerçekçi İstanbul cephe renk tonları (krem, taş grisi, açık tuğla, sıcak bej, antrasit aksan)
+  const paletteByStyle = [
+    [0xf3efe8, 0xe2e8f0, 0xe7e2d8, 0xd6dee8],
+    [0xf5ead6, 0xedd6be, 0xe8c8ad, 0xf2e5d5],
+    [0xe6c8b5, 0xdfc3ae, 0xd6b29b, 0xead7c7],
+    [0xdbe4ee, 0xcbd5e1, 0xe2e8f0, 0xc4d0de]
+  ];
+  const slopeRoofTints = [0xb85d48, 0x9e4736, 0x5c6878, 0x8a5240];
+  const flatRoofTints = [0x949eaa, 0x86909c, 0x9da6b2, 0x7d8794];
+
+  const pushGroupTri = (matIdx, ax, ay, az, bx, by, bz, cx, cy, cz, u0, v0, u1, v1, u2, v2, r, g, bl) => {
+    const ux = bx - ax, uy = by - ay, uz = bz - az;
+    const vx = cx - ax, vy = cy - ay, vz = cz - az;
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    nx /= nl; ny /= nl; nz /= nl;
+    const base = pos.length / 3;
+    pos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    norm.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    uvs.push(u0, v0, u1, v1, u2, v2);
+    cols.push(r, g, bl, r, g, bl, r, g, bl);
+    groupBuckets[matIdx].push(base, base + 1, base + 2);
+  };
+
+  const pushWallQuad = (matIdx, vx0, vz0, vx1, vz1, y0, y1, nx, nz, u0, v0, u1, v1, rB, gB, bB, rT, gT, bT) => {
+    const base = pos.length / 3;
+    pos.push(vx0, y0, vz0, vx1, y0, vz1, vx1, y1, vz1, vx0, y1, vz0);
+    norm.push(nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz);
+    uvs.push(u0, v0, u1, v0, u1, v1, u0, v1);
+    cols.push(rB, gB, bB, rB, gB, bB, rT, gT, bT, rT, gT, bT);
+    groupBuckets[matIdx].push(base, base + 1, base + 2, base, base + 2, base + 3);
+  };
+
+  for (let b = 0; b < osmParsedBlds.length; b++) {
+    const entry = osmParsedBlds[b];
+    const { bld, ringEN, vec2s, area, cenE, cenN } = entry;
+    const seed = Number.isFinite(bld.id) && bld.id > 0 ? (bld.id % 10000) : (b + 1);
+    const bType = typeof bld.t === 'string' ? bld.t.toLowerCase() : '';
+
+    let bldH;
+    if (Number.isFinite(bld.h) && bld.h >= 2.4) {
+      bldH = Math.min(60, bld.h);
+    } else if (Number.isFinite(bld.lv) && bld.lv >= 1) {
+      bldH = Math.min(57, Math.max(3.0, bld.lv * 3.0));
+    } else if (bType && /^(garage|garages|shed|hut|kiosk|cabin|carport|roof|greenhouse|toilets)$/.test(bType)) {
+      bldH = randRange(seed, 1.4, 3.0, 4.2);
+    } else if (bType && /^(house|detached|villa|bungalow|semidetached_house|terrace|farm|static_caravan)$/.test(bType)) {
+      bldH = randRange(seed, 1.9, 5.2, 8.2);
+    } else if (bType && /^(retail|commercial|shop|supermarket|school|kindergarten|civic|public|church|mosque|warehouse|industrial)$/.test(bType)) {
+      bldH = randRange(seed, 2.3, 6.2, 11.4);
+    } else if (bType && /^(apartments|residential|dormitory|hotel|office|hospital|university)$/.test(bType)) {
+      bldH = randRange(seed, 2.9, 9.2, 17.5);
+    } else {
+      const tier = hashNoise(seed, 3.7);
+      if (area < 55) bldH = randRange(seed, 1.3, 4.0, 6.8);
+      else if (tier < 0.34 && area < 240) bldH = randRange(seed, 1.7, 5.4, 8.4);
+      else if (tier < 0.78) bldH = randRange(seed, 2.7, 9.0, 14.2);
+      else if (area > 320) bldH = randRange(seed, 4.1, 14.5, 22.5);
+      else bldH = randRange(seed, 4.1, 12.5, 18.0);
+    }
+
+    // Bitişik nizam çatı z-fighting koruması için milimetrik yükseklik ofseti
+    bldH += (b % 9) * 0.014;
+
+    let styleIdx;
+    if (/^(office|commercial|hotel|hospital|university)$/.test(bType)) styleIdx = 3;
+    else if (/^(retail|shop|supermarket)$/.test(bType)) styleIdx = 2;
+    else styleIdx = Math.floor(hashNoise(seed, 2.9) * 4) % 4;
+
+    const isCommercialGround = /^(retail|commercial|shop|supermarket|hotel|office)$/.test(bType)
+      || (bldH >= 8.8 && hashNoise(seed, 7.1) > 0.52);
+
+    const stylePal = paletteByStyle[styleIdx];
+    tmpColor.setHex(stylePal[Math.floor(hashNoise(seed, 5.1) * stylePal.length)]);
     const wr = tmpColor.r, wg = tmpColor.g, wb = tmpColor.b;
-    const brCol = wr * 0.72, bgCol = wg * 0.72, bbCol = wb * 0.72;
-    const rr = wr * 0.68, rg = wg * 0.68, rb = wb * 0.68;
+    const aoR = wr * 0.76, aoG = wg * 0.76, aoB = wb * 0.76;
 
-    // Yan duvarlar (alt kat koyu subasman gölgesi)
-    const vScale = bldH / 12.0;
+    const groundTop = Math.min(bldH, 3.15);
+    const hasUpper = bldH > groundTop + 0.35;
+    const uShift = (seed % 4) * 0.25;
+    const vShift = ((seed >> 2) % 4) * 0.25;
+
+    let uRun = 0;
     for (let i = 0; i < ringEN.length; i++) {
       const p0 = ringEN[i];
       const p1 = ringEN[(i + 1) % ringEN.length];
@@ -3673,50 +4844,76 @@ function buildOsmBuildingsGeometry(bldList) {
       const vx1 = -p1.e, vz1 = p1.n;
       const dx = vx1 - vx0, dz = vz1 - vz0;
       const segL = Math.hypot(dx, dz);
-      if (segL < 0.1) continue;
+      if (segL < 0.12) continue;
 
       const nx = -dz / segL;
       const nz = dx / segL;
-      const uMax = segL / 8.0;
-      const base = pos.length / 3;
+      const u0G = uRun / 12.8;
+      const u1G = (uRun + segL) / 12.8;
 
-      pos.push(vx0, 0.0, vz0, vx1, 0.0, vz1, vx1, bldH, vz1, vx0, bldH, vz0);
-      norm.push(nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz);
-      uvs.push(0.14, 0.08, 0.14 + uMax, 0.08, 0.14 + uMax, 0.08 + vScale, 0.14, 0.08 + vScale);
-      cols.push(brCol, bgCol, bbCol, brCol, bgCol, bbCol, wr, wg, wb, wr, wg, wb);
-      idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      // Zemin kat (Materyal 4: Vitrin v=0.02..0.48 veya Taş subasman v=0.52..0.98, y=-0.22 taban AO uzantılı)
+      const gv0 = isCommercialGround ? 0.02 : 0.52;
+      const gv1 = isCommercialGround ? 0.48 : 0.98;
+      const grCol = isCommercialGround ? 0.96 : wr * 0.92;
+      const ggCol = isCommercialGround ? 0.96 : wg * 0.92;
+      const gbCol = isCommercialGround ? 0.96 : wb * 0.92;
+      pushWallQuad(
+        4, vx0, vz0, vx1, vz1, -0.22, groundTop, nx, nz,
+        u0G, gv0, u1G, gv1,
+        grCol * 0.72, ggCol * 0.72, gbCol * 0.72,
+        grCol, ggCol, gbCol
+      );
+
+      // Üst katlar (Materyal 0..3: 12.8m yatay = 4 aks, 12.0m dikey = 4 kat -> tam 3.0m/kat orantılı UV)
+      if (hasUpper) {
+        const upperH = bldH - groundTop;
+        const u0 = uShift + uRun / 12.8;
+        const u1 = uShift + (uRun + segL) / 12.8;
+        const v0 = vShift;
+        const v1 = vShift + upperH / 12.0;
+        pushWallQuad(
+          styleIdx, vx0, vz0, vx1, vz1, groundTop, bldH, nx, nz,
+          u0, v0, u1, v1,
+          aoR, aoG, aoB,
+          wr, wg, wb
+        );
+      }
+      uRun += segL;
     }
 
-    const useSlopedRoof = bldH < 8.4 && ringEN.length <= 8;
+    const useSlopedRoof = bldH < 8.6 && ringEN.length <= 8 && area < 260;
     if (useSlopedRoof) {
-      // Kırma / kiremit çatı (küçük evler için daha doğal silüet)
       tmpColor.setHex(slopeRoofTints[Math.floor(hashNoise(seed, 8.3) * slopeRoofTints.length)]);
       const sr = tmpColor.r, sg = tmpColor.g, sb = tmpColor.b;
       const peakVx = -cenE, peakVz = cenN;
-      const peakY = bldH + Math.min(2.1, Math.sqrt(area) * 0.18 + 0.6);
+      const peakY = bldH + Math.min(2.25, Math.sqrt(area) * 0.19 + 0.65);
 
       for (let i = 0; i < ringEN.length; i++) {
         const p0 = ringEN[i];
         const p1 = ringEN[(i + 1) % ringEN.length];
         const vx0 = -p0.e, vz0 = p0.n;
         const vx1 = -p1.e, vz1 = p1.n;
-        const ux = vx1 - vx0, uy = 0, uz = vz1 - vz0;
-        const vx = peakVx - vx0, vy = peakY - bldH, vz = peakVz - vz0;
-        const crossY = uz * vx - ux * vz;
+        const edgeL = Math.hypot(vx1 - vx0, vz1 - vz0);
+        const slopeL = Math.hypot((vx0 + vx1) * 0.5 - peakVx, peakY - bldH, (vz0 + vz1) * 0.5 - peakVz);
+        const uSpan = edgeL / 3.2;
+        const vSpan = slopeL / 3.2;
+        const crossY = (vz1 - vz0) * (peakVx - vx0) - (vx1 - vx0) * (peakVz - vz0);
         if (crossY >= 0) {
-          pushFlatTri(vx0, bldH, vz0, vx1, bldH, vz1, peakVx, peakY, peakVz, 0.02, 0.02, 0.06, 0.02, 0.04, 0.05, sr, sg, sb);
+          pushGroupTri(5, vx0, bldH, vz0, vx1, bldH, vz1, peakVx, peakY, peakVz, 0, 0, uSpan, 0, uSpan * 0.5, vSpan, sr, sg, sb);
         } else {
-          pushFlatTri(vx0, bldH, vz0, peakVx, peakY, peakVz, vx1, bldH, vz1, 0.02, 0.02, 0.04, 0.05, 0.06, 0.02, sr, sg, sb);
+          pushGroupTri(5, vx0, bldH, vz0, peakVx, peakY, peakVz, vx1, bldH, vz1, 0, 0, uSpan * 0.5, vSpan, uSpan, 0, sr, sg, sb);
         }
       }
     } else {
-      // Teras çatı + parapet saçak + çatı katı / asansör dairesi
+      tmpColor.setHex(flatRoofTints[Math.floor(hashNoise(seed, 6.2) * flatRoofTints.length)]);
+      const rr = tmpColor.r, rg = tmpColor.g, rb = tmpColor.b;
+
       const tris = THREE.ShapeUtils.triangulateShape(vec2s, []);
       const roofBase = pos.length / 3;
       for (let i = 0; i < ringEN.length; i++) {
         pos.push(-ringEN[i].e, bldH, ringEN[i].n);
         norm.push(0, 1, 0);
-        uvs.push(0.03, 0.03);
+        uvs.push(ringEN[i].e / 6.0, ringEN[i].n / 6.0);
         cols.push(rr, rg, rb);
       }
       for (let t = 0; t < tris.length; t++) {
@@ -3725,12 +4922,12 @@ function buildOsmBuildingsGeometry(bldList) {
         const bx = -ringEN[bIdx].e, bz = ringEN[bIdx].n;
         const cx = -ringEN[c].e, cz = ringEN[c].n;
         const crossY = (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
-        if (crossY >= 0) idx.push(roofBase + a, roofBase + bIdx, roofBase + c);
-        else idx.push(roofBase + a, roofBase + c, roofBase + bIdx);
+        if (crossY >= 0) groupBuckets[6].push(roofBase + a, roofBase + bIdx, roofBase + c);
+        else groupBuckets[6].push(roofBase + a, roofBase + c, roofBase + bIdx);
       }
 
-      // Parapet şeridi (+0.38 m)
-      const parH = 0.38;
+      // Parapet duvarı (dış + üst harpuşta + iç yüzey)
+      const parH = 0.45;
       for (let i = 0; i < ringEN.length; i++) {
         const p0 = ringEN[i];
         const p1 = ringEN[(i + 1) % ringEN.length];
@@ -3740,59 +4937,65 @@ function buildOsmBuildingsGeometry(bldList) {
         const segL = Math.hypot(dx, dz);
         if (segL < 0.2) continue;
         const nx = -dz / segL, nz = dx / segL;
-        const base = pos.length / 3;
-        pos.push(vx0, bldH, vz0, vx1, bldH, vz1, vx1, bldH + parH, vz1, vx0, bldH + parH, vz0);
-        norm.push(nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz);
-        uvs.push(0.02, 0.02, 0.06, 0.02, 0.06, 0.05, 0.02, 0.05);
-        cols.push(rr * 0.9, rg * 0.9, rb * 0.9, rr * 0.9, rg * 0.9, rb * 0.9, rr * 0.9, rg * 0.9, rb * 0.9, rr * 0.9, rg * 0.9, rb * 0.9);
-        idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+        pushWallQuad(6, vx0, vz0, vx1, vz1, bldH, bldH + parH, nx, nz, 0, 0, segL / 4.0, 0.25, wr * 0.88, wg * 0.88, wb * 0.88, wr * 0.94, wg * 0.94, wb * 0.94);
+        pushWallQuad(6, vx1, vz1, vx0, vz0, bldH, bldH + parH, -nx, -nz, 0, 0, segL / 4.0, 0.25, rr * 0.82, rg * 0.82, rb * 0.82, rr * 0.9, rg * 0.9, rb * 0.9);
       }
 
-      // Çatı mekanik odası / çekme kat (%70 binalarda)
-      if (area >= 65 && hashNoise(seed, 9.4) > 0.28) {
-        const pentW = Math.min(7.5, Math.max(2.6, Math.sqrt(area) * 0.32));
-        const pentH = randRange(seed, 6.6, 1.7, 2.7);
-        const hw = pentW * 0.5;
-        const cx = -cenE, cz = cenN;
-        const pr = rr * 0.85, pg = rg * 0.85, pb = rb * 0.85;
-        const y0 = bldH, y1 = bldH + pentH;
-        const corners = [
-          [cx - hw, cz - hw],
-          [cx + hw, cz - hw],
-          [cx + hw, cz + hw],
-          [cx - hw, cz + hw]
-        ];
+      // Çatı üstü asansör/merdiven kulesi + klima (HVAC) ünitesi kütleleri
+      const pushRoofBox = (cx, cz, hw, hd, y0, y1, cr, cg, cb) => {
+        const corners = [[cx - hw, cz - hd], [cx + hw, cz - hd], [cx + hw, cz + hd], [cx - hw, cz + hd]];
         for (let i = 0; i < 4; i++) {
           const c0 = corners[i], c1 = corners[(i + 1) % 4];
           const dx = c1[0] - c0[0], dz = c1[1] - c0[1];
           const l = Math.hypot(dx, dz) || 1;
-          const nx = -dz / l, nz = dx / l;
-          const base = pos.length / 3;
-          pos.push(c0[0], y0, c0[1], c1[0], y0, c1[1], c1[0], y1, c1[1], c0[0], y1, c0[1]);
-          norm.push(nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz);
-          uvs.push(0.02, 0.02, 0.06, 0.02, 0.06, 0.05, 0.02, 0.05);
-          cols.push(pr, pg, pb, pr, pg, pb, pr, pg, pb, pr, pg, pb);
-          idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+          pushWallQuad(6, c0[0], c0[1], c1[0], c1[1], y0, y1, -dz / l, dx / l, 0, 0, l / 3.0, (y1 - y0) / 3.0, cr * 0.86, cg * 0.86, cb * 0.86, cr, cg, cb);
         }
-        pushFlatTri(cx - hw, y1, cz - hw, cx - hw, y1, cz + hw, cx + hw, y1, cz + hw, 0.02, 0.02, 0.02, 0.05, 0.05, 0.05, pr * 0.9, pg * 0.9, pb * 0.9);
-        pushFlatTri(cx - hw, y1, cz - hw, cx + hw, y1, cz + hw, cx + hw, y1, cz - hw, 0.02, 0.02, 0.05, 0.05, 0.05, 0.02, pr * 0.9, pg * 0.9, pb * 0.9);
+        pushGroupTri(6, cx - hw, y1, cz - hd, cx - hw, y1, cz + hd, cx + hw, y1, cz + hd, 0, 0, 0, 1, 1, 1, cr * 0.94, cg * 0.94, cb * 0.94);
+        pushGroupTri(6, cx - hw, y1, cz - hd, cx + hw, y1, cz + hd, cx + hw, y1, cz - hd, 0, 0, 1, 1, 1, 0, cr * 0.94, cg * 0.94, cb * 0.94);
+      };
+
+      if (area >= 65 && isPointInPolygonRing(cenE, cenN, ringEN) && hashNoise(seed, 9.4) > 0.24) {
+        const pentW = Math.min(6.4, Math.max(2.4, Math.sqrt(area) * 0.26));
+        const pentD = Math.min(5.2, Math.max(2.2, pentW * 0.82));
+        const pentH = randRange(seed, 6.6, 1.9, 2.75);
+        const cx = -cenE, cz = cenN;
+        pushRoofBox(cx, cz, pentW * 0.5, pentD * 0.5, bldH + 0.02, bldH + pentH, wr * 0.86, wg * 0.86, wb * 0.86);
+
+        // Yanına kompakt klima / chiller ünitesi
+        if (area >= 120) {
+          const acX = cx + pentW * 0.5 + 1.05;
+          const acZ = cz - 0.35;
+          if (isPointInPolygonRing(-acX, acZ, ringEN)) {
+            pushRoofBox(acX, acZ, 0.62, 0.45, bldH + 0.02, bldH + 0.98, 0.72, 0.76, 0.82);
+          }
+        }
       }
     }
   }
 
   if (pos.length > 0) {
+    const idx = [];
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
     geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+
+    for (let m = 0; m < groupBuckets.length; m++) {
+      const bk = groupBuckets[m];
+      if (!bk.length) continue;
+      const start = idx.length;
+      for (let k = 0; k < bk.length; k++) idx.push(bk[k]);
+      geo.addGroup(start, bk.length, m);
+    }
     geo.setIndex(idx);
-    osmBldMesh = new THREE.Mesh(geo, osmBldMat);
+    osmBldMesh = new THREE.Mesh(geo, osmBldMats);
     osmWorldGroup.add(osmBldMesh);
   }
 }
 
-function buildOsmLampsAndTrees(osmTrees, osmLamps) {
+// Sokak lambaları + YALNIZCA yeşil alan poligonları içine koordinat-seedli deterministik 4 tip ağaç/çalı yerleşimi
+function buildOsmLampsAndGreenTrees(osmTrees, osmLamps) {
   const lampPts = [];
   const treePts = [];
 
@@ -3801,20 +5004,8 @@ function buildOsmLampsAndTrees(osmTrees, osmLamps) {
       const p = osmLamps[i];
       if (!Array.isArray(p) || p.length < 2) continue;
       const [e, n] = latLonToAnchorEN(p[0], p[1]);
-      if (isPointInOsmSea(e, n) || isPointInOsmBuilding(e, n, 0.7) || isPointOnAnyOsmRoad(e, n, 0.15)) continue;
+      if (isPointInOsmSea(e, n) || isPointInOsmBuilding(e, n, 0.5) || isPointOnAnyOsmRoad(e, n, 0.15)) continue;
       lampPts.push({ e, n, yaw: 0 });
-    }
-  }
-
-  if (Array.isArray(osmTrees)) {
-    for (let i = 0; i < osmTrees.length && treePts.length < 280; i++) {
-      const p = osmTrees[i];
-      if (!Array.isArray(p) || p.length < 2) continue;
-      const [e, n] = latLonToAnchorEN(p[0], p[1]);
-      if (isPointInOsmSea(e, n) || isPointInOsmBuilding(e, n, 0.45) || isPointOnAnyOsmRoad(e, n, 0.3)) continue;
-      const type = Math.floor(hashNoise(i * 3.1, e * 0.1) * 3) % 3;
-      const scale = 0.92 + hashNoise(i * 5.7, n * 0.1) * 0.5;
-      treePts.push({ e, n, type, scale });
     }
   }
 
@@ -3825,26 +5016,16 @@ function buildOsmLampsAndTrees(osmTrees, osmLamps) {
     }
     return false;
   };
-  const hasNearbyTree = (e, n, rSq) => {
-    for (let i = 0; i < treePts.length; i++) {
-      const de = e - treePts[i].e, dn = n - treePts[i].n;
-      if (de * de + dn * dn < rSq) return true;
-    }
-    return false;
-  };
 
-  // Deterministik aday yerleşim (gerçek OSM ağaç/lambası olmayan boş kaldırımlara)
-  for (let w = 0; w < osmWays.length; w++) {
+  for (let w = 0; w < osmWays.length && lampPts.length < 220; w++) {
     const way = osmWays[w];
     if (way.hw === 'service' || way.hw === 'motorway') continue;
     const sides = way.totalWidth >= 6.4 ? [1, -1] : [(way.id % 2 === 0 ? 1 : -1)];
-    const lampStep = 24.0;
-    const treeStep = 14.5;
+    const lampStep = 25.0;
     let cumDist = 0;
     let nextLamp = 10.0 + (way.id % 7);
-    let nextTree = 5.5 + ((way.id * 3) % 7);
 
-    for (let s = 0; s < way.segs.length; s++) {
+    for (let s = 0; s < way.segs.length && lampPts.length < 220; s++) {
       const seg = way.segs[s];
       const segStart = cumDist;
       const segEnd = cumDist + seg.len;
@@ -3871,38 +5052,6 @@ function buildOsmLampsAndTrees(osmTrees, osmLamps) {
         }
         nextLamp += lampStep;
       }
-
-      while (nextTree < segEnd && treePts.length < 280) {
-        const localD = nextTree - segStart;
-        const ce = seg.e0 + seg.ux * localD;
-        const cn = seg.n0 + seg.uz * localD;
-        const slotIdx = Math.round(nextTree / treeStep);
-        if (!isNearOsmIntersection(ce, cn, 6.8)) {
-          const prefSide = hashNoise(way.id + slotIdx, 1.7) > 0.5 ? 1 : -1;
-          const trySides = [prefSide, -prefSide];
-          let placed = false;
-          for (let ts = 0; ts < trySides.length && !placed; ts++) {
-            const side = trySides[ts];
-            const tryOffs = [way.halfW + 1.35, way.halfW + 0.85];
-            for (let oi = 0; oi < tryOffs.length && !placed; oi++) {
-              const te = ce + rgtE * side * tryOffs[oi];
-              const tn = cn + rgtN * side * tryOffs[oi];
-              if (!isPointInOsmSea(te, tn)
-                && !isPointInOsmBuilding(te, tn, 0.42)
-                && !isPointOnAnyOsmRoad(te, tn, 0.32, way.wayIdx)
-                && !hasNearbyLamp(te, tn, 7.5)
-                && !hasNearbyTree(te, tn, 36.0)) {
-                const type = Math.floor(hashNoise(way.id * 1.3 + slotIdx, 4.9) * 3) % 3;
-                const scale = 0.90 + hashNoise(way.id * 2.1 + slotIdx, 8.3) * 0.52;
-                treePts.push({ e: te, n: tn, type, scale });
-                placed = true;
-              }
-            }
-          }
-        }
-        nextTree += treeStep;
-      }
-
       cumDist = segEnd;
     }
   }
@@ -3939,32 +5088,112 @@ function buildOsmLampsAndTrees(osmTrees, osmLamps) {
     osmWorldGroup.add(osmLampPoleInst, osmLampBulbInst, osmLampGlowInst);
   }
 
-  if (treePts.length > 0) {
-    const byType = [[], [], []];
-    for (let i = 0; i < treePts.length; i++) byType[treePts[i].type].push(treePts[i]);
-
-    osmTreeTrunkInst = new THREE.InstancedMesh(osmTreeTrunkGeo, osmTreeTrunkMat, treePts.length);
+  // Yeşil alan ağaç/çalı yerleşimi: YALNIZCA yeşil poligonların içinde (spor sahası/yol/bina/su hariç)
+  const hasNearbyTree = (e, n, rSq) => {
     for (let i = 0; i < treePts.length; i++) {
-      const tp = treePts[i];
-      tmpDummy.position.set(-tp.e, 0.85 * tp.scale, tp.n);
-      tmpDummy.rotation.set(0, 0, 0);
-      tmpDummy.scale.set(tp.scale, tp.scale, tp.scale);
-      tmpDummy.updateMatrix();
-      osmTreeTrunkInst.setMatrixAt(i, tmpDummy.matrix);
+      const de = e - treePts[i].e, dn = n - treePts[i].n;
+      if (de * de + dn * dn < rSq) return true;
     }
-    osmTreeTrunkInst.instanceMatrix.needsUpdate = true;
-    osmWorldGroup.add(osmTreeTrunkInst);
+    return false;
+  };
 
-    const crownOffsets = [2.45, 2.85, 2.15];
-    for (let t = 0; t < 3; t++) {
+  // 1) Yeşil alan içine düşen gerçek OSM natural=tree düğümleri
+  if (Array.isArray(osmTrees) && osmGreenPolys.length > 0) {
+    for (let i = 0; i < osmTrees.length && treePts.length < OSM_GREEN_MAX_TREES; i++) {
+      const p = osmTrees[i];
+      if (!Array.isArray(p) || p.length < 2) continue;
+      const [e, n] = latLonToAnchorEN(p[0], p[1]);
+      if (!isPointInOsmGreen(e, n, false) || isPointInOsmGreen(e, n, true)) continue;
+      if (isPointInOsmSea(e, n) || isPointInOsmBuilding(e, n, 0.75) || isPointOnAnyOsmRoad(e, n, 0.85)) continue;
+      const qLa = Math.round(p[0] * 10000);
+      const qLo = Math.round(p[1] * 10000);
+      const type = Math.floor(hashNoise(qLa * 0.13, qLo * 0.17) * 3) % 3;
+      const scale = 0.92 + hashNoise(qLa * 0.29, qLo * 0.31) * 0.46;
+      const yaw = hashNoise(qLa * 0.41, qLo * 0.19) * Math.PI * 2;
+      treePts.push({ e, n, type, scale, yaw });
+    }
+  }
+
+  // 2) Dünya enlem/boylam ızgarasına kilitli deterministik ağaç ve çalı yerleşimi (tile yenilenince titremez)
+  for (let g = 0; g < osmGreenPolys.length && treePts.length < OSM_GREEN_MAX_TREES; g++) {
+    const poly = osmGreenPolys[g];
+    if (poly.kind === 'pitch') continue;
+
+    const isForest = poly.kind === 'forest';
+    const isScrub = poly.kind === 'scrub';
+    const stepLat = isForest ? 0.000072 : 0.000098;
+    const stepLon = stepLat / osmCosLat;
+    const [minLat, minLon] = anchorENToLatLon(poly.minE, poly.minN);
+    const [maxLat, maxLon] = anchorENToLatLon(poly.maxE, poly.maxN);
+
+    const iLat0 = Math.floor(minLat / stepLat);
+    const iLat1 = Math.ceil(maxLat / stepLat);
+    const iLon0 = Math.floor(minLon / stepLon);
+    const iLon1 = Math.ceil(maxLon / stepLon);
+
+    for (let il = iLat0; il <= iLat1 && treePts.length < OSM_GREEN_MAX_TREES; il++) {
+      for (let jl = iLon0; jl <= iLon1 && treePts.length < OSM_GREEN_MAX_TREES; jl++) {
+        const keepRoll = hashNoise(il * 0.73, jl * 1.19);
+        const densityThresh = isForest ? 0.22 : (isScrub ? 0.38 : 0.44);
+        if (keepRoll < densityThresh) continue;
+
+        const jLat = (il + 0.18 + hashNoise(il * 1.37, jl * 0.83) * 0.64) * stepLat;
+        const jLon = (jl + 0.18 + hashNoise(il * 0.91, jl * 1.61) * 0.64) * stepLon;
+        const [e, n] = latLonToAnchorEN(jLat, jLon);
+
+        if (e < poly.minE || e > poly.maxE || n < poly.minN || n > poly.maxN) continue;
+        if (!isPointInPolygonRing(e, n, poly.pts)) continue;
+        if (isPointInOsmGreen(e, n, true)) continue;
+        if (isPointInOsmSea(e, n) || isPointInOsmBuilding(e, n, 0.8) || isPointOnAnyOsmRoad(e, n, 0.95)) continue;
+        if (hasNearbyTree(e, n, isForest ? 22.0 : 34.0)) continue;
+
+        const spRoll = hashNoise(il * 2.11, jl * 0.67);
+        let type;
+        if (isForest) {
+          type = spRoll < 0.42 ? 0 : (spRoll < 0.74 ? 2 : (spRoll < 0.90 ? 1 : 3));
+        } else if (isScrub) {
+          type = spRoll < 0.55 ? 3 : (spRoll < 0.82 ? 1 : 0);
+        } else {
+          type = spRoll < 0.32 ? 1 : (spRoll < 0.62 ? 2 : (spRoll < 0.82 ? 0 : 3));
+        }
+        const scale = (type === 3 ? 0.88 : 0.86) + hashNoise(il * 1.77, jl * 2.39) * 0.52;
+        const yaw = hashNoise(il * 0.53, jl * 1.93) * Math.PI * 2;
+        treePts.push({ e, n, type, scale, yaw });
+      }
+    }
+  }
+
+  if (treePts.length > 0) {
+    const byType = [[], [], [], []];
+    const trunkList = [];
+    for (let i = 0; i < treePts.length; i++) {
+      byType[treePts[i].type].push(treePts[i]);
+      if (treePts[i].type !== 3) trunkList.push(treePts[i]);
+    }
+
+    if (trunkList.length > 0) {
+      osmTreeTrunkInst = new THREE.InstancedMesh(osmTreeTrunkGeo, osmTreeTrunkMat, trunkList.length);
+      for (let i = 0; i < trunkList.length; i++) {
+        const tp = trunkList[i];
+        tmpDummy.position.set(-tp.e, 0.92 * tp.scale, tp.n);
+        tmpDummy.rotation.set(0, tp.yaw, 0);
+        tmpDummy.scale.set(tp.scale, tp.scale, tp.scale);
+        tmpDummy.updateMatrix();
+        osmTreeTrunkInst.setMatrixAt(i, tmpDummy.matrix);
+      }
+      osmTreeTrunkInst.instanceMatrix.needsUpdate = true;
+      osmWorldGroup.add(osmTreeTrunkInst);
+    }
+
+    for (let t = 0; t < 4; t++) {
       const list = byType[t];
       if (!list.length) continue;
       const inst = new THREE.InstancedMesh(osmTreeCrownGeos[t], osmTreeCrownMats[t], list.length);
       for (let i = 0; i < list.length; i++) {
         const tp = list[i];
-        tmpDummy.position.set(-tp.e, crownOffsets[t] * tp.scale, tp.n);
-        tmpDummy.rotation.set(0, (i * 1.3) % Math.PI, 0);
-        tmpDummy.scale.set(tp.scale, tp.scale * (t === 2 ? 0.78 : 1.0), tp.scale);
+        tmpDummy.position.set(-tp.e, 0, tp.n);
+        tmpDummy.rotation.set(0, tp.yaw, 0);
+        tmpDummy.scale.set(tp.scale, tp.scale, tp.scale);
         tmpDummy.updateMatrix();
         inst.setMatrixAt(i, tmpDummy.matrix);
       }
@@ -3975,22 +5204,49 @@ function buildOsmLampsAndTrees(osmTrees, osmLamps) {
   }
 }
 
+function isNearRoundabout(e, n, radiusM) {
+  const r2 = radiusM * radiusM;
+  for (let w = 0; w < osmWays.length; w++) {
+    const way = osmWays[w];
+    if (!way.isRoundabout) continue;
+    for (let i = 0; i < way.pts.length; i++) {
+      const de = e - way.pts[i].e, dn = n - way.pts[i].n;
+      if (de * de + dn * dn <= r2) return true;
+    }
+  }
+  return false;
+}
+
+// 130–160 kapasiteli park araçları + 26–36 kapasiteli yumuşak viraj/takip mesafesi/kırmızı ışık uyumlu hareketli trafik
 function buildOsmParkedAndTraffic() {
   const parked = [];
   const geos = getSculptedCarGeos();
-  const MAX_PARKED = 68;
+  const profileCount = TRAFFIC_PROFILES.length;
+  const MAX_PARKED = OSM_PARKED_MAX_CARS;
 
-  // Sadece tek şeritli yollarda, abartmadan kararında yol kenarı park araçları
+  const hasNearbyParked = (e, n, minDistSq) => {
+    for (let i = 0; i < parked.length; i++) {
+      const de = e - parked[i].e, dn = n - parked[i].n;
+      if (de * de + dn * dn < minDistSq) return true;
+    }
+    return false;
+  };
+
   for (let w = 0; w < osmWays.length && parked.length < MAX_PARKED; w++) {
     const way = osmWays[w];
-    if (!way.isSingleLane || way.totalLen < 20) continue;
+    if (way.isRoundabout || way.br === 1 || way.hw === 'motorway' || way.hw === 'trunk' || way.hw === 'primary' || way.hw === 'service') continue;
+    if (way.totalLen < 18) continue;
+
+    // Tek şeritli sokaklarda ve ikincil/üçüncül mahalle caddelerinin dış kaldırım ceplerinde paralel park
+    const allowOnCurb = way.isSingleLane || way.hw === 'residential' || way.hw === 'unclassified' || way.hw === 'tertiary';
+    if (!allowOnCurb) continue;
 
     const veryNarrow = way.totalWidth < 4.7;
     const sides = veryNarrow ? [(way.id % 2 === 0 ? 1 : -1)] : [1, -1];
-    const spacing = veryNarrow ? 21.0 : 18.5;
-    const fillChance = veryNarrow ? 0.30 : 0.36;
+    const spacing = way.isSingleLane ? 11.2 : 14.5;
+    const fillChance = way.isSingleLane ? 0.58 : 0.44;
     let cumDist = 0;
-    let nextDist = 8.5 + (way.id % 5);
+    let nextDist = 8.0 + (way.id % 4);
 
     for (let s = 0; s < way.segs.length && parked.length < MAX_PARKED; s++) {
       const seg = way.segs[s];
@@ -4004,20 +5260,24 @@ function buildOsmParkedAndTraffic() {
           const localD = nextDist - segStart;
           const ce = seg.e0 + seg.ux * localD;
           const cn = seg.n0 + seg.uz * localD;
-          if (!isNearOsmIntersection(ce, cn, 7.5)) {
+          if (!isNearOsmIntersection(ce, cn, 8.0) && !isNearOsmCrossing(ce, cn, 7.5) && !isNearRoundabout(ce, cn, 10.5)) {
             const slotIdx = Math.round(nextDist / spacing);
             for (let si = 0; si < sides.length && parked.length < MAX_PARKED; si++) {
               const side = sides[si];
               if (hashNoise(way.id + slotIdx * 7.1, side * 3.3) > fillChance) continue;
-              const tryLat = [way.halfW + 0.42, way.halfW + 0.24];
+              const baseLat = way.isSingleLane ? way.halfW + 0.36 : way.halfW + 0.52;
+              const tryLat = [baseLat, baseLat - 0.16];
               for (let ti = 0; ti < tryLat.length; ti++) {
                 const pe = ce + rgtE * side * tryLat[ti];
                 const pn = cn + rgtN * side * tryLat[ti];
+                if (osmHasSimPose && Math.hypot(pe - osmSimE, pn - osmSimN) < 7.5) continue;
                 if (isPointInOsmSea(pe, pn)
-                  || isPointInOsmBuilding(pe, pn, 0.42)
-                  || isPointOnAnyOsmRoad(pe, pn, 0.22, way.wayIdx)) continue;
+                  || isPointInOsmGreen(pe, pn, false)
+                  || isPointInOsmBuilding(pe, pn, 0.38)
+                  || isPointOnAnyOsmRoad(pe, pn, 0.24, way.wayIdx)
+                  || hasNearbyParked(pe, pn, 39.0)) continue;
 
-                const pIdx = Math.floor(hashNoise(way.id + slotIdx, side + 9.1) * 3);
+                const pIdx = Math.floor(hashNoise(way.id + slotIdx, side + 9.1) * profileCount) % profileCount;
                 const prof = TRAFFIC_PROFILES[pIdx];
                 const colHex = OSM_NEUTRAL_CAR_COLORS[Math.floor(hashNoise(way.id * 2 + slotIdx, side + 2.4) * OSM_NEUTRAL_CAR_COLORS.length)];
                 const yaw = (way.oneway === 0 && side === -1) ? (segYaw + Math.PI) : segYaw;
@@ -4034,14 +5294,14 @@ function buildOsmParkedAndTraffic() {
   }
 
   if (parked.length > 0) {
-    const byProf = [[], [], []];
+    const byProf = Array.from({ length: profileCount }, () => []);
     for (let i = 0; i < parked.length; i++) byProf[parked[i].pIdx].push(parked[i]);
 
     osmParkedWheelInst = new THREE.InstancedMesh(osmCarWheelGeo, osmCarWheelMat, parked.length * 4);
     tmpDummy.rotation.order = 'YXZ';
 
     let wIdx = 0;
-    for (let p = 0; p < 3; p++) {
+    for (let p = 0; p < profileCount; p++) {
       const list = byProf[p];
       if (!list.length) continue;
       const bodyInst = new THREE.InstancedMesh(geos.bodyGeos[p], osmCarBodyMat, list.length);
@@ -4087,11 +5347,11 @@ function buildOsmParkedAndTraffic() {
     osmWorldGroup.add(osmParkedWheelInst);
   }
 
-  // Birden fazla şeritli yollarda hareketli trafik (araca en yakın çok şeritli yollara öncelik)
+  // Hareketli Trafik (32 araç: yakın çok şeritli yollar + döner kavşaklar + bağlantı caddeleri)
   const refE = osmHasSimPose ? osmSimE : 0;
   const refN = osmHasSimPose ? osmSimN : 0;
-  const trafficWays = osmWays
-    .filter((w) => w.isMultiLane && w.totalLen >= 26)
+  let trafficWays = osmWays
+    .filter((w) => (w.isMultiLane || w.isRoundabout) && w.totalLen >= 22)
     .map((w) => {
       let minD = Infinity;
       for (let k = 0; k < w.pts.length; k++) {
@@ -4101,26 +5361,45 @@ function buildOsmParkedAndTraffic() {
       return { w, minD };
     })
     .sort((a, b) => a.minD - b.minD)
-    .slice(0, 7)
+    .slice(0, 14)
     .map((item) => item.w);
+
+  if (trafficWays.length < 4) {
+    const extra = osmWays
+      .filter((w) => !w.isMultiLane && !w.isRoundabout && w.hw !== 'service' && w.totalLen >= 45)
+      .slice(0, 6);
+    trafficWays = trafficWays.concat(extra);
+  }
 
   if (trafficWays.length > 0) {
     for (let i = 0; i < OSM_TRAFFIC_MAX_CARS; i++) {
       const way = trafficWays[i % trafficWays.length];
       const sign = way.oneway === -1 ? -1 : (way.oneway === 1 ? 1 : (i % 2 === 0 ? 1 : -1));
       const corridor = getLaneCorridor(way.segs[0]);
-      const laneLat = corridor.centers[i % corridor.centers.length];
-      const startDist = ((i * 23.0) % Math.max(10, way.totalLen - 8)) + 4;
-      const pIdx = i % 3;
+      const laneIdx = i % corridor.centers.length;
+      const laneLat = corridor.centers[laneIdx];
+      const slotOnWay = Math.floor(i / trafficWays.length);
+      const span = Math.max(12, way.totalLen - 8);
+      const startDist = ((slotOnWay * 21.5 + i * 7.3) % span) + 4;
+      const pIdx = i % profileCount;
       const prof = TRAFFIC_PROFILES[pIdx];
-      const colHex = OSM_NEUTRAL_CAR_COLORS[i % OSM_NEUTRAL_CAR_COLORS.length];
-      const speed = way.hw === 'motorway' || way.hw === 'trunk' ? 14.5 : 9.2 + (i % 3) * 1.4;
+      const colHex = OSM_NEUTRAL_CAR_COLORS[(i * 3 + slotOnWay) % OSM_NEUTRAL_CAR_COLORS.length];
+      const baseSpeed = way.isRoundabout
+        ? 6.8
+        : (way.hw === 'motorway' || way.hw === 'trunk' ? 15.0 : 8.8 + (i % 4) * 1.25);
+
       osmTrafficCars.push({
         wayIdx: way.wayIdx,
         sign,
+        laneIdx,
         laneLat,
         dist: sign === 1 ? startDist : Math.max(4, way.totalLen - startDist),
-        speed,
+        baseSpeed,
+        curSpeed: baseSpeed,
+        yaw: NaN,
+        e: 0,
+        n: 0,
+        braking: false,
         pIdx,
         prof,
         colHex,
@@ -4129,7 +5408,7 @@ function buildOsmParkedAndTraffic() {
     }
 
     const tc = osmTrafficCars.length;
-    for (let p = 0; p < 3; p++) {
+    for (let p = 0; p < profileCount; p++) {
       const bInst = new THREE.InstancedMesh(geos.bodyGeos[p], osmCarBodyMat, tc);
       const cInst = new THREE.InstancedMesh(geos.cabGeos[p], osmCarCabMat, tc);
       bInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -4170,11 +5449,42 @@ function getBridgeElevation(way, distM) {
   return 4.1 * Math.min(up, dn);
 }
 
+function getSignalPhaseState(phaseGroup) {
+  const cyc = ((animClockSec % 20.0) + 20.0) % 20.0;
+  const local = phaseGroup === 0 ? cyc : ((cyc + 10.0) % 20.0);
+  if (local < 8.0) return 'green';
+  if (local < 10.0) return 'amber';
+  return 'red';
+}
+
+function syncOsmSignalColors() {
+  if (!osmSignalPoints.length || !osmSignalRedInst || !osmSignalAmberInst || !osmSignalGreenInst) return;
+  const s0 = getSignalPhaseState(0);
+  const s1 = getSignalPhaseState(1);
+  const key = `${s0}_${s1}`;
+  if (key === osmSignalLastPhaseKey) return;
+  osmSignalLastPhaseKey = key;
+
+  for (let i = 0; i < osmSignalPoints.length; i++) {
+    const st = osmSignalPoints[i].phaseGroup === 0 ? s0 : s1;
+    tmpColor.setHex(st === 'red' ? 0xff3333 : 0x381212);
+    osmSignalRedInst.setColorAt(i, tmpColor);
+    tmpColor.setHex(st === 'amber' ? 0xfbbf24 : 0x36280a);
+    osmSignalAmberInst.setColorAt(i, tmpColor);
+    tmpColor.setHex(st === 'green' ? 0x22c55e : 0x0c2e19);
+    osmSignalGreenInst.setColorAt(i, tmpColor);
+  }
+  if (osmSignalRedInst.instanceColor) osmSignalRedInst.instanceColor.needsUpdate = true;
+  if (osmSignalAmberInst.instanceColor) osmSignalAmberInst.instanceColor.needsUpdate = true;
+  if (osmSignalGreenInst.instanceColor) osmSignalGreenInst.instanceColor.needsUpdate = true;
+}
+
 function buildOsmSignalsAndCrossings(signalsList, crossingsList, dashPos, dashIdx) {
-  const placedCrossings = [];
+  osmPlacedCrossings = [];
+  osmSignalPoints = [];
   const hasNearbyCrossing = (e, n, rSq) => {
-    for (let i = 0; i < placedCrossings.length; i++) {
-      const de = e - placedCrossings[i].e, dn = n - placedCrossings[i].n;
+    for (let i = 0; i < osmPlacedCrossings.length; i++) {
+      const de = e - osmPlacedCrossings[i].e, dn = n - osmPlacedCrossings[i].n;
       if (de * de + dn * dn < rSq) return true;
     }
     return false;
@@ -4196,83 +5506,72 @@ function buildOsmSignalsAndCrossings(signalsList, crossingsList, dashPos, dashId
         nx, nz, 0.21, y
       );
     }
-    placedCrossings.push({ e: projE, n: projN });
+    osmPlacedCrossings.push({ e: projE, n: projN });
   };
 
-  // 1) Gerçek OSM yaya geçitleri
   if (Array.isArray(crossingsList) && crossingsList.length) {
     for (let i = 0; i < crossingsList.length; i++) {
       const c = crossingsList[i];
       if (!Array.isArray(c) || c.length < 2) continue;
       const [e, n] = latLonToAnchorEN(c[0], c[1]);
       const m = matchOsmSegment(e, n, 0, false, false);
-      if (!m || m.dist > m.seg.halfW + 6.5) continue;
+      if (!m || m.dist > m.seg.halfW + 6.5 || osmWays[m.seg.wayIdx]?.isRoundabout) continue;
       if (hasNearbyCrossing(m.projE, m.projN, 64)) continue;
       drawZebraAt(m.projE, m.projN, m.seg, m.t);
     }
   }
 
-  // 2) Büyük kavşak yaklaşımlarında deterministik yaya geçitleri (OSM etiketi eksik sokaklar için)
   let procCrossings = 0;
   for (let i = 0; i < osmIntersections.length && procCrossings < 36; i++) {
     const ix = osmIntersections[i];
-    if (!ix.hasMajor || !Array.isArray(ix.wayIdxs)) continue;
+    if (!ix.hasMajor || ix.hasRoundabout || !Array.isArray(ix.wayIdxs)) continue;
     for (let wi = 0; wi < ix.wayIdxs.length && procCrossings < 36; wi++) {
       const way = osmWays[ix.wayIdxs[wi]];
-      if (!way || !way.isMultiLane || way.hw === 'motorway') continue;
-      for (let s = 0; s < way.segs.length; s++) {
-        const seg = way.segs[s];
-        if (seg.len < 12) continue;
-        const d0 = Math.hypot(seg.e0 - ix.e, seg.n0 - ix.n);
-        const d1 = Math.hypot(seg.e1 - ix.e, seg.n1 - ix.n);
-        if (d0 < 4.5) {
-          const ce = seg.e0 + seg.ux * 5.8;
-          const cn = seg.n0 + seg.uz * 5.8;
-          if (!hasNearbyCrossing(ce, cn, 289)) {
-            drawZebraAt(ce, cn, seg, 5.8 / seg.len);
-            procCrossings++;
-          }
-          break;
-        } else if (d1 < 4.5) {
-          const ce = seg.e1 - seg.ux * 5.8;
-          const cn = seg.n1 - seg.uz * 5.8;
-          if (!hasNearbyCrossing(ce, cn, 289)) {
-            drawZebraAt(ce, cn, seg, 1 - 5.8 / seg.len);
-            procCrossings++;
-          }
-          break;
-        }
+      if (!way || !way.isMultiLane || way.isRoundabout || way.hw === 'motorway') continue;
+      const sample0 = sampleWayAtDistance(way, 5.8);
+      if (sample0 && Math.hypot(way.pts[0].e - ix.e, way.pts[0].n - ix.n) < 4.5 && !hasNearbyCrossing(sample0.e, sample0.n, 289)) {
+        drawZebraAt(sample0.e, sample0.n, sample0.seg, sample0.localT);
+        procCrossings++;
+      }
+      const sample1 = sampleWayAtDistance(way, Math.max(0, way.totalLen - 5.8));
+      if (sample1 && Math.hypot(way.pts[way.pts.length - 1].e - ix.e, way.pts[way.pts.length - 1].n - ix.n) < 4.5 && !hasNearbyCrossing(sample1.e, sample1.n, 289)) {
+        drawZebraAt(sample1.e, sample1.n, sample1.seg, sample1.localT);
+        procCrossings++;
       }
     }
   }
 
-  // 3) 3 Lensli Trafik Lambaları (gerçek OSM + ana kavşak tamamlaması)
-  const pts = [];
   const hasNearbySignal = (e, n, rSq) => {
-    for (let i = 0; i < pts.length; i++) {
-      const de = e - pts[i].e, dn = n - pts[i].n;
+    for (let i = 0; i < osmSignalPoints.length; i++) {
+      const de = e - osmSignalPoints[i].e, dn = n - osmSignalPoints[i].n;
       if (de * de + dn * dn < rSq) return true;
     }
     return false;
   };
   const tryPushSignal = (e, n) => {
-    if (pts.length >= 55) return;
+    if (osmSignalPoints.length >= 55) return;
     const m = matchOsmSegment(e, n, 0, false, false);
-    let pe = e, pn = n, py = 0, yaw = 0;
+    if (m && osmWays[m.seg.wayIdx]?.isRoundabout) return;
+    let pe = e, pn = n, py = 0, yaw = 0, fwdE = 0, fwdN = 1, wayIdx = -1, distOnWay = 0;
     if (m && m.dist < 18) {
       const off = m.seg.halfW + 0.72;
       pe = m.projE + m.rgtE * off;
       pn = m.projN + m.rgtN * off;
-      py = getBridgeElevation(osmWays[m.seg.wayIdx], (m.seg.cumStart || 0) + m.t * m.seg.len);
+      distOnWay = (m.seg.cumStart || 0) + m.t * m.seg.len;
+      py = getBridgeElevation(osmWays[m.seg.wayIdx], distOnWay);
+      fwdE = m.fwdE;
+      fwdN = m.fwdN;
       yaw = Math.atan2(-m.fwdE, m.fwdN);
+      wayIdx = m.seg.wayIdx;
     }
-    if (!isPointInOsmSea(pe, pn) && !isPointInOsmBuilding(pe, pn, 0.35) && !hasNearbySignal(pe, pn, 484)) {
-      pts.push({ e: pe, n: pn, y: py, yaw });
+    if (!isPointInOsmSea(pe, pn) && !isPointInOsmBuilding(pe, pn, 0.35) && !hasNearbySignal(pe, pn, 441)) {
+      const phaseGroup = Math.abs(fwdN) >= Math.abs(fwdE) ? 0 : 1;
+      osmSignalPoints.push({ e: pe, n: pn, roadE: m ? m.projE : e, roadN: m ? m.projN : n, y: py, yaw, fwdE, fwdN, wayIdx, distOnWay, phaseGroup });
     }
   };
 
   if (Array.isArray(signalsList) && signalsList.length) {
-    for (let i = 0; i < signalsList.length && pts.length < 55; i++) {
+    for (let i = 0; i < signalsList.length && osmSignalPoints.length < 55; i++) {
       const s = signalsList[i];
       if (!Array.isArray(s) || s.length < 2) continue;
       const [e, n] = latLonToAnchorEN(s[0], s[1]);
@@ -4280,14 +5579,14 @@ function buildOsmSignalsAndCrossings(signalsList, crossingsList, dashPos, dashId
     }
   }
 
-  for (let i = 0; i < osmIntersections.length && pts.length < 55; i++) {
+  for (let i = 0; i < osmIntersections.length && osmSignalPoints.length < 55; i++) {
     const ix = osmIntersections[i];
-    if (!ix.hasMajor) continue;
+    if (!ix.hasMajor || ix.hasRoundabout) continue;
     tryPushSignal(ix.e, ix.n);
   }
 
-  if (pts.length > 0) {
-    const cnt = pts.length;
+  if (osmSignalPoints.length > 0) {
+    const cnt = osmSignalPoints.length;
     osmSignalPoleInst = new THREE.InstancedMesh(osmSignalPoleGeo, osmSignalPoleMat, cnt);
     osmSignalArmInst = new THREE.InstancedMesh(osmSignalArmGeo, osmSignalPoleMat, cnt);
     osmSignalBoxInst = new THREE.InstancedMesh(osmSignalBoxGeo, osmSignalBoxMat, cnt);
@@ -4296,9 +5595,8 @@ function buildOsmSignalsAndCrossings(signalsList, crossingsList, dashPos, dashId
     osmSignalGreenInst = new THREE.InstancedMesh(osmSignalLensGeo, osmSignalGreenMat, cnt);
 
     for (let i = 0; i < cnt; i++) {
-      const sp = pts[i];
+      const sp = osmSignalPoints[i];
       const vx = -sp.e, vz = sp.n;
-      // Yol içine doğru uzanan sol yön vektörü (direk sağ kaldırımda, konsol yola doğru)
       const fwdX = Math.sin(sp.yaw), fwdZ = Math.cos(sp.yaw);
       const lftX = fwdZ, lftZ = -fwdX;
 
@@ -4308,13 +5606,11 @@ function buildOsmSignalsAndCrossings(signalsList, crossingsList, dashPos, dashId
       tmpDummy.updateMatrix();
       osmSignalPoleInst.setMatrixAt(i, tmpDummy.matrix);
 
-      // Konsol kol (direkten yola doğru 0.65 m uzanır)
       tmpDummy.position.set(vx + lftX * 0.62, sp.y + 4.18, vz + lftZ * 0.62);
       tmpDummy.rotation.set(0, sp.yaw, 0);
       tmpDummy.updateMatrix();
       osmSignalArmInst.setMatrixAt(i, tmpDummy.matrix);
 
-      // Sinyal gövdesi (konsol ucunda)
       const hx = vx + lftX * 1.15;
       const hz = vz + lftZ * 1.15;
       const hy = sp.y + 3.72;
@@ -4323,7 +5619,6 @@ function buildOsmSignalsAndCrossings(signalsList, crossingsList, dashPos, dashId
       tmpDummy.updateMatrix();
       osmSignalBoxInst.setMatrixAt(i, tmpDummy.matrix);
 
-      // 3 Lens: Kırmızı (üst), Sarı (orta), Yeşil (alt) — hafifçe iki yöne de görünür küre
       tmpDummy.position.set(hx, hy + 0.30, hz);
       tmpDummy.updateMatrix();
       osmSignalRedInst.setMatrixAt(i, tmpDummy.matrix);
@@ -4343,10 +5638,153 @@ function buildOsmSignalsAndCrossings(signalsList, crossingsList, dashPos, dashId
     osmSignalRedInst.instanceMatrix.needsUpdate = true;
     osmSignalAmberInst.instanceMatrix.needsUpdate = true;
     osmSignalGreenInst.instanceMatrix.needsUpdate = true;
+    osmSignalLastPhaseKey = '';
+    syncOsmSignalColors();
     osmWorldGroup.add(
       osmSignalPoleInst, osmSignalArmInst, osmSignalBoxInst,
       osmSignalRedInst, osmSignalAmberInst, osmSignalGreenInst
     );
+  }
+}
+
+// Kavşak yaklaşımı ve şerit orta çizgileri için 6 varyantlı uzun/kalın asfalt okları
+function parseOsmTurnToken(tok) {
+  const t = (tok || '').trim().toLowerCase();
+  if (!t || t === 'none') return '';
+  if (t.includes('reverse')) return 'uturn';
+  const hasThrough = t.includes('through');
+  const hasLeft = t.includes('left');
+  const hasRight = t.includes('right');
+  if (hasThrough && hasLeft) return 'straight_left';
+  if (hasThrough && hasRight) return 'straight_right';
+  if (hasLeft) return 'left';
+  if (hasRight) return 'right';
+  if (hasThrough) return 'straight';
+  return '';
+}
+
+function inferApproachTurnOptions(way, atEnd) {
+  const node = atEnd ? way.pts[way.pts.length - 1] : way.pts[0];
+  let ix = null;
+  for (let i = 0; i < osmIntersections.length; i++) {
+    if (Math.hypot(osmIntersections[i].e - node.e, osmIntersections[i].n - node.n) < 4.5) {
+      ix = osmIntersections[i];
+      break;
+    }
+  }
+  if (!ix || !Array.isArray(ix.wayIdxs) || ix.wayIdxs.length < 2) return null;
+
+  const refSeg = atEnd ? way.segs[way.segs.length - 1] : way.segs[0];
+  if (!refSeg) return null;
+  const inBearing = atEnd ? refSeg.bearingDeg : normalizeDeg(refSeg.bearingDeg + 180);
+
+  let hasStraight = false, hasLeft = false, hasRight = false, hasUturn = false;
+  for (let k = 0; k < ix.wayIdxs.length; k++) {
+    const ow = osmWays[ix.wayIdxs[k]];
+    if (!ow || ow.wayIdx === way.wayIdx || !ow.segs.length) continue;
+    // Kavşaktan dışarı çıkan kol açısını bul
+    const d0 = Math.hypot(ow.pts[0].e - ix.e, ow.pts[0].n - ix.n);
+    const d1 = Math.hypot(ow.pts[ow.pts.length - 1].e - ix.e, ow.pts[ow.pts.length - 1].n - ix.n);
+    let outBearing = null;
+    if (d0 < 5.0 && ow.oneway !== -1) outBearing = ow.segs[0].bearingDeg;
+    else if (d1 < 5.0 && ow.oneway !== 1) outBearing = normalizeDeg(ow.segs[ow.segs.length - 1].bearingDeg + 180);
+    if (outBearing === null) continue;
+
+    const diff = shortestAngleDiffDeg(outBearing, inBearing);
+    if (Math.abs(diff) <= 32) hasStraight = true;
+    else if (diff < -32 && diff > -148) hasLeft = true;
+    else if (diff > 32 && diff < 148) hasRight = true;
+    else if (Math.abs(diff) >= 148 && way.oneway !== 0 && ow.oneway !== 0) hasUturn = true;
+  }
+
+  return { hasStraight, hasLeft, hasRight, hasUturn };
+}
+
+function buildOsmRoadArrows() {
+  const arrowPos = [];
+  const arrowIdx = [];
+
+  for (let w = 0; w < osmWays.length; w++) {
+    const way = osmWays[w];
+    if (way.hw === 'service' || way.hw === 'living_street' || way.totalLen < 20) continue;
+    if (way.oneway === 0 && !way.isMultiLane) continue;
+
+    const dirs = way.oneway === 1 ? [1] : (way.oneway === -1 ? [-1] : [1, -1]);
+    const tlTokens = way.turnLanes ? way.turnLanes.split('|').map(parseOsmTurnToken) : [];
+
+    for (let di = 0; di < dirs.length; di++) {
+      const sign = dirs[di];
+      const placeArrowSetAt = (distM, isApproach) => {
+        const sample = sampleWayAtDistance(way, distM);
+        if (!sample) return;
+        if (isNearOsmCrossing(sample.e, sample.n, 6.2)) return;
+
+        const seg = sample.seg;
+        const fwdE = seg.ux * sign;
+        const fwdN = seg.uz * sign;
+        const rgtE = fwdN, rgtN = -fwdE;
+        const fwdVx = -fwdE, fwdVz = fwdN;
+        const y = getBridgeElevation(way, distM) + 0.023;
+        const corridor = getLaneCorridor(seg);
+        const centers = corridor.centers;
+        const laneCnt = centers.length;
+
+        let turnOpts = null;
+        if (isApproach) {
+          turnOpts = inferApproachTurnOptions(way, sign === 1);
+        }
+
+        for (let l = 0; l < laneCnt; l++) {
+          let variant = 'straight';
+          if (isApproach && sign === 1 && tlTokens[l]) {
+            variant = tlTokens[l];
+          } else if (isApproach && turnOpts) {
+            const { hasStraight, hasLeft, hasRight, hasUturn } = turnOpts;
+            if (laneCnt === 1) {
+              if (hasStraight && hasLeft) variant = 'straight_left';
+              else if (hasStraight && hasRight) variant = 'straight_right';
+              else if (hasLeft && !hasStraight && !hasRight) variant = 'left';
+              else if (hasRight && !hasStraight && !hasLeft) variant = 'right';
+            } else {
+              if (l === 0) {
+                if (hasUturn && (way.id + l) % 3 === 0) variant = 'uturn';
+                else if (hasLeft && hasStraight) variant = 'straight_left';
+                else if (hasLeft) variant = 'left';
+              } else if (l === laneCnt - 1) {
+                if (hasRight && hasStraight) variant = 'straight_right';
+                else if (hasRight) variant = 'right';
+              }
+            }
+          }
+
+          const lat = centers[l];
+          const ce = sample.e + rgtE * lat;
+          const cn = sample.n + rgtN * lat;
+          pushRoadArrowGeometry(arrowPos, arrowIdx, -ce, cn, fwdVx, fwdVz, y, variant);
+        }
+      };
+
+      // Kavşak yaklaşım okları (bitiş noktasından 13.5m geride)
+      if (!way.isRoundabout && way.totalLen >= 26) {
+        const appDist = sign === 1 ? (way.totalLen - 13.5) : 13.5;
+        placeArrowSetAt(appDist, true);
+      }
+
+      // Ara blok düz yön okları (~36m aralıkla)
+      const step = way.isRoundabout ? 22.0 : 36.0;
+      for (let d = 18.0; d <= way.totalLen - 22.0; d += step) {
+        placeArrowSetAt(d, false);
+      }
+    }
+  }
+
+  if (arrowPos.length > 0) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(arrowPos, 3));
+    geo.setIndex(arrowIdx);
+    geo.computeVertexNormals();
+    osmArrowMesh = new THREE.Mesh(geo, osmArrowMat);
+    osmWorldGroup.add(osmArrowMesh);
   }
 }
 
@@ -4358,6 +5796,7 @@ function sampleWayAtDistance(way, distM) {
       const clamped = Math.min(seg.len, rem);
       return {
         seg,
+        localT: seg.len > 1e-4 ? clamped / seg.len : 0,
         e: seg.e0 + seg.ux * clamped,
         n: seg.n0 + seg.uz * clamped
       };
@@ -4368,31 +5807,90 @@ function sampleWayAtDistance(way, distM) {
 }
 
 function updateOsmTraffic(dt) {
-  // Trafik lambası canlı faz döngüsü (Yeşil -> Sarı -> Kırmızı)
-  if (osmSignalRedMat && osmSignalAmberMat && osmSignalGreenMat) {
-    const cyc = animClockSec % 16.0;
-    const isGreen = cyc < 8.5;
-    const isAmber = cyc >= 8.5 && cyc < 10.5;
-    const isRed = cyc >= 10.5;
-    osmSignalGreenMat.color.setHex(isGreen ? 0x22c55e : 0x0b2e19);
-    osmSignalAmberMat.color.setHex(isAmber ? 0xfbbf24 : 0x3b2c0a);
-    osmSignalRedMat.color.setHex(isRed ? 0xef4444 : 0x3d1111);
-  }
+  syncOsmSignalColors();
 
   if (!osmTrafficCars.length || !osmTrafficBodyInsts.length) return;
   tmpDummy.rotation.order = 'YXZ';
 
+  const s0 = getSignalPhaseState(0);
+  const s1 = getSignalPhaseState(1);
+
+  // Önce tüm araçların hedef hızını (önündeki araç takip mesafesi + kırmızı trafik ışığı) güncelle
   for (let i = 0; i < osmTrafficCars.length; i++) {
     const tc = osmTrafficCars[i];
     const way = osmWays[tc.wayIdx];
     if (!way || !way.segs.length) continue;
 
-    if (dt > 0) {
-      tc.dist += tc.sign * tc.speed * dt;
-      tc.wheelRot += tc.speed * dt * 3.1;
-      if (tc.sign === 1 && tc.dist >= way.totalLen) tc.dist = 0.2;
-      else if (tc.sign === -1 && tc.dist <= 0) tc.dist = Math.max(0.2, way.totalLen - 0.2);
+    let targetSpd = tc.baseSpeed;
+
+    // 1) Aynı yol, aynı yön ve aynı şeritte öndeki araçla güvenli takip mesafesi
+    for (let j = 0; j < osmTrafficCars.length; j++) {
+      if (i === j) continue;
+      const other = osmTrafficCars[j];
+      if (other.wayIdx !== tc.wayIdx || other.sign !== tc.sign) continue;
+      if (Math.abs(other.laneLat - tc.laneLat) > 1.45) continue;
+
+      let gap = (other.dist - tc.dist) * tc.sign;
+      if (way.isClosedLoop && gap < 0) gap += way.totalLen;
+      if (gap > 0 && gap < 15.0) {
+        const minGap = (tc.prof.lBody + other.prof.lBody) * 0.5 + 3.2;
+        if (gap <= minGap) {
+          targetSpd = 0;
+        } else {
+          const factor = (gap - minGap) / Math.max(1.0, 15.0 - minGap);
+          targetSpd = Math.min(targetSpd, other.curSpeed * 0.85 + tc.baseSpeed * 0.15 * factor);
+        }
+      }
     }
+
+    // 2) Trafik ışığı kontrolü (kırmızı veya sarıda durma çizgisinde dur, yeşilde devam et)
+    if (targetSpd > 0.1 && osmSignalPoints.length > 0 && !way.isRoundabout) {
+      const sampleNow = sampleWayAtDistance(way, tc.dist);
+      if (sampleNow) {
+        const fwdE = sampleNow.seg.ux * tc.sign;
+        const fwdN = sampleNow.seg.uz * tc.sign;
+        for (let s = 0; s < osmSignalPoints.length; s++) {
+          const sp = osmSignalPoints[s];
+          const phase = sp.phaseGroup === 0 ? s0 : s1;
+          if (phase === 'green') continue;
+          const de = sp.roadE - sampleNow.e;
+          const dn = sp.roadN - sampleNow.n;
+          const along = de * fwdE + dn * fwdN;
+          if (along < 2.2 || along > 16.5) continue;
+          const lat = Math.abs(de * fwdN - dn * fwdE);
+          if (lat > sampleNow.seg.halfW + 3.0) continue;
+          // Aynı eksendeki sinyal mi kontrol et
+          const align = Math.abs(fwdE * sp.fwdE + fwdN * sp.fwdN);
+          if (align < 0.65) continue;
+          if (along <= 5.2) {
+            targetSpd = 0;
+          } else {
+            targetSpd = Math.min(targetSpd, tc.baseSpeed * ((along - 5.2) / 11.3));
+          }
+        }
+      }
+    }
+
+    if (dt > 0) {
+      const accelRate = targetSpd < tc.curSpeed ? 8.5 : 4.2;
+      tc.curSpeed += (targetSpd - tc.curSpeed) * Math.min(1, dt * accelRate);
+      if (tc.curSpeed < 0.08 && targetSpd === 0) tc.curSpeed = 0;
+      tc.braking = targetSpd < tc.curSpeed - 0.6 || tc.curSpeed < 0.35;
+
+      tc.dist += tc.sign * tc.curSpeed * dt;
+      tc.wheelRot += tc.curSpeed * dt * 3.1;
+      if (tc.sign === 1 && tc.dist >= way.totalLen) {
+        tc.dist = way.isClosedLoop ? (tc.dist % way.totalLen) : 0.25;
+      } else if (tc.sign === -1 && tc.dist <= 0) {
+        tc.dist = way.isClosedLoop ? (way.totalLen + (tc.dist % way.totalLen)) : Math.max(0.25, way.totalLen - 0.25);
+      }
+    }
+  }
+
+  for (let i = 0; i < osmTrafficCars.length; i++) {
+    const tc = osmTrafficCars[i];
+    const way = osmWays[tc.wayIdx];
+    if (!way || !way.segs.length) continue;
 
     const sample = sampleWayAtDistance(way, tc.dist);
     if (!sample) continue;
@@ -4404,17 +5902,30 @@ function updateOsmTraffic(dt) {
     const rgtN = -fwdE;
     const ce = sample.e + rgtE * tc.laneLat;
     const cn = sample.n + rgtN * tc.laneLat;
+    tc.e = ce; tc.n = cn;
     const roadY = getBridgeElevation(way, tc.dist);
 
-    const edgeDist = Math.min(tc.dist, way.totalLen - tc.dist);
-    let fadeScale = Math.min(1, Math.max(0.01, edgeDist / 6.0));
-    if (osmHasSimPose && Math.hypot(ce - osmSimE, cn - osmSimN) < 8.5) {
+    let fadeScale = 1.0;
+    if (!way.isClosedLoop) {
+      const edgeDist = Math.min(tc.dist, way.totalLen - tc.dist);
+      fadeScale = Math.min(1, Math.max(0.01, edgeDist / 5.5));
+    }
+    if (osmHasSimPose && Math.hypot(ce - osmSimE, cn - osmSimN) < 7.8) {
       fadeScale = 0.001;
     }
 
     const prof = tc.prof;
     const vx = -ce, vz = cn;
-    const yaw = Math.atan2(-fwdE, fwdN);
+    const targetYaw = Math.atan2(-fwdE, fwdN);
+    if (Number.isNaN(tc.yaw) || dt <= 0 || fadeScale < 0.05) {
+      tc.yaw = targetYaw;
+    } else {
+      let dy = targetYaw - tc.yaw;
+      while (dy > Math.PI) dy -= Math.PI * 2;
+      while (dy < -Math.PI) dy += Math.PI * 2;
+      tc.yaw += dy * Math.min(1, dt * 10.5);
+    }
+    const yaw = tc.yaw;
     const fwdX = Math.sin(yaw), fwdZ = Math.cos(yaw);
     const rgtX = -fwdZ, rgtZ = fwdX;
 
@@ -4450,14 +5961,17 @@ function updateOsmTraffic(dt) {
     const lampY = roadY + (0.21 + prof.hBody * 0.56) * fadeScale;
     const rearOff = (-prof.lBody * 0.49) * fadeScale;
     const frontOff = (prof.lBody * 0.49) * fadeScale;
+    const tailW = (tc.braking ? 0.44 : 0.35) * fadeScale;
+    const tailH = (tc.braking ? 0.15 : 0.11) * fadeScale;
     for (let s = 0; s < 2; s++) {
       const sideSign = s === 0 ? -1 : 1;
       tmpDummy.rotation.set(0, yaw, 0);
-      tmpDummy.scale.set(0.36 * fadeScale, 0.12 * fadeScale, 0.06 * fadeScale);
+      tmpDummy.scale.set(tailW, tailH, 0.06 * fadeScale);
       tmpDummy.position.set(vx + fwdX * rearOff + rgtX * sideSign * lampOff, lampY, vz + fwdZ * rearOff + rgtZ * sideSign * lampOff);
       tmpDummy.updateMatrix();
       osmTrafficTailInst.setMatrixAt(i * 2 + s, tmpDummy.matrix);
 
+      tmpDummy.scale.set(0.36 * fadeScale, 0.12 * fadeScale, 0.06 * fadeScale);
       tmpDummy.position.set(vx + fwdX * frontOff + rgtX * sideSign * lampOff, lampY, vz + fwdZ * frontOff + rgtZ * sideSign * lampOff);
       tmpDummy.updateMatrix();
       osmTrafficHeadInst.setMatrixAt(i * 2 + s, tmpDummy.matrix);
@@ -4512,6 +6026,38 @@ function rebuildOsmGeometry() {
   osmMatchedWayIdx = -1;
   osmMatchedSegIdx = -1;
 
+  // 1) Önce sahil şeridi ve bina ayak izlerini hazırla (spline yol bina çakışma kontrolü için)
+  buildOsmCoastGeometry(osmData.coast);
+  prepareOsmBuildingFootprints(osmData.blds);
+
+  // 2) Tüm ham yol düğümlerinden kavşak birleşim düğümlerini (pinned nodes) tespit et
+  const ways = osmData.ways;
+  const nodeWayCounts = new Map();
+  const rawWaysConverted = [];
+
+  const nodeKeyOf = (e, n) => `${Math.round(e / 0.7)},${Math.round(n / 0.7)}`;
+  for (let w = 0; w < ways.length; w++) {
+    const way = ways[w];
+    const pts = way && way.p;
+    if (!Array.isArray(pts) || pts.length < 2) continue;
+    const rawPts = new Array(pts.length);
+    const seenInWay = new Set();
+    for (let i = 0; i < pts.length; i++) {
+      const [e, n] = latLonToAnchorEN(pts[i][0], pts[i][1]);
+      rawPts[i] = { e, n };
+      const k = nodeKeyOf(e, n);
+      if (!seenInWay.has(k)) {
+        seenInWay.add(k);
+        nodeWayCounts.set(k, (nodeWayCounts.get(k) || 0) + 1);
+      }
+    }
+    rawWaysConverted.push({ way, rawPts, wOrder: w });
+  }
+  const isPinnedNode = (pt) => (nodeWayCounts.get(nodeKeyOf(pt.e, pt.n)) || 0) >= 2;
+
+  const swPos = [];
+  const swUv = [];
+  const swIdx = [];
   const roadPos = [];
   const roadUv = [];
   const roadIdx = [];
@@ -4522,26 +6068,22 @@ function rebuildOsmGeometry() {
   const dashPos = [];
   const dashIdx = [];
 
-  const ways = osmData.ways;
-  for (let w = 0; w < ways.length; w++) {
-    const way = ways[w];
-    const pts = way.p;
-    if (!Array.isArray(pts) || pts.length < 2) continue;
-
+  for (let rw = 0; rw < rawWaysConverted.length; rw++) {
+    const { way, rawPts, wOrder } = rawWaysConverted[rw];
     const metrics = resolveOsmRoadMetrics(way);
     const hw = metrics.hw;
     const lanes = metrics.lanes;
     const halfW = metrics.halfW;
     const oneway = way.o || 0;
     const name = way.n || '';
-    const wayId = Number.isFinite(way.id) && way.id > 0 ? way.id : (w + 1);
+    const wayId = Number.isFinite(way.id) && way.id > 0 ? way.id : (wOrder + 1);
     const isMajor = hw === 'motorway' || hw === 'trunk' || hw === 'primary' || hw === 'secondary' || hw === 'tertiary';
 
-    const wayPts = new Array(pts.length);
-    for (let i = 0; i < pts.length; i++) {
-      const [e, n] = latLonToAnchorEN(pts[i][0], pts[i][1]);
-      wayPts[i] = { e, n };
-    }
+    const wayPts = smoothWayPolyline(rawPts, metrics.isRoundabout, halfW, isPinnedNode);
+    if (wayPts.length < 2) continue;
+
+    const isClosedLoop = wayPts.length >= 4
+      && Math.hypot(wayPts[0].e - wayPts[wayPts.length - 1].e, wayPts[0].n - wayPts[wayPts.length - 1].n) < 0.6;
 
     const waySegs = [];
     const wayBr = way.br || 0;
@@ -4550,6 +6092,8 @@ function rebuildOsmGeometry() {
     for (let i = 0; i < wayPts.length - 1; i++) {
       totalPreLen += Math.hypot(wayPts[i + 1].e - wayPts[i].e, wayPts[i + 1].n - wayPts[i].n);
     }
+    if (totalPreLen < 0.4) continue;
+
     const wayObj = {
       wayIdx: osmWays.length,
       id: wayId,
@@ -4561,130 +6105,128 @@ function rebuildOsmGeometry() {
       isMultiLane: metrics.isMultiLane,
       isNarrowOrSingle: metrics.isNarrowOrSingle,
       isSingleLane: metrics.isSingleLane,
+      isRoundabout: metrics.isRoundabout,
+      isClosedLoop,
+      turnLanes: typeof way.tl === 'string' ? way.tl : '',
       oneway,
       br: wayBr,
       ms: wayMs,
       name,
+      rawPts,
       pts: wayPts,
       segs: waySegs,
       totalLen: totalPreLen
     };
-    let dashPhase = 0;
-    let arrowDist = 14.0;
+
+    const vPts = [];
+    const yVals = [];
     let cumWayD = 0;
 
-    for (let i = 0; i < wayPts.length - 1; i++) {
-      const e0 = wayPts[i].e;
-      const n0 = wayPts[i].n;
-      const e1 = wayPts[i + 1].e;
-      const n1 = wayPts[i + 1].n;
-      const de = e1 - e0;
-      const dn = n1 - n0;
-      const segLen = Math.hypot(de, dn);
-      if (segLen < 0.1) continue;
-
-      const ux = de / segLen;
-      const uz = dn / segLen;
-      const bearingDeg = normalizeDeg((Math.atan2(ux, uz) * 180) / Math.PI);
-      const y0 = getBridgeElevation(wayObj, cumWayD);
-      const y1 = getBridgeElevation(wayObj, cumWayD + segLen);
-
-      const segObj = {
-        wayIdx: wayObj.wayIdx,
-        segIdx: waySegs.length,
-        e0,
-        n0,
-        e1,
-        n1,
-        len: segLen,
-        cumStart: cumWayD,
-        ux,
-        uz,
-        bearingDeg,
-        halfW,
-        lanes,
-        oneway,
-        br: wayBr,
-        maxSpeed: wayMs,
-        name,
-        hw
-      };
-      waySegs.push(segObj);
-      osmSegments.push(segObj);
-
-      // Three.js anchor koordinatı: vx = -e, vz = +n (+X sol, -X sağ, +Z ileri)
-      const vx0 = -e0, vz0 = n0;
-      const vx1 = -e1, vz1 = n1;
-      const dx = vx1 - vx0;
-      const dz = vz1 - vz0;
-      const nx = dz / segLen;
-      const nz = -dx / segLen;
-
-      const lx0 = vx0 + nx * halfW, lz0 = vz0 + nz * halfW;
-      const rx0 = vx0 - nx * halfW, rz0 = vz0 - nz * halfW;
-      const lx1 = vx1 + nx * halfW, lz1 = vz1 + nz * halfW;
-      const rx1 = vx1 - nx * halfW, rz1 = vz1 - nz * halfW;
-
-      const baseVert = roadPos.length / 3;
-      roadPos.push(lx0, y0, lz0, rx0, y0, rz0, lx1, y1, lz1, rx1, y1, rz1);
-      const uMax = (halfW * 2) / 3.5;
-      const vMax = segLen / 3.5;
-      roadUv.push(0, 0, uMax, 0, 0, vMax, uMax, vMax);
-      roadIdx.push(baseVert, baseVert + 1, baseVert + 2, baseVert + 1, baseVert + 3, baseVert + 2);
-
-      if (i > 0 && wayBr !== 1) {
-        pushRoundCap(roadPos, roadUv, roadIdx, vx0, vz0, halfW, y0, 8);
-      }
-
-      const edgeOffset = Math.max(0.2, halfW - 0.14);
-      const yAvg = (y0 + y1) * 0.5;
-      pushStripQuad(edgePos, edgeIdx, vx0 + nx * edgeOffset, vz0 + nz * edgeOffset, vx1 + nx * edgeOffset, vz1 + nz * edgeOffset, nx, nz, wayBr === 1 ? 0.14 : 0.065, yAvg + 0.015);
-      pushStripQuad(edgePos, edgeIdx, vx0 - nx * edgeOffset, vz0 - nz * edgeOffset, vx1 - nx * edgeOffset, vz1 - nz * edgeOffset, nx, nz, wayBr === 1 ? 0.14 : 0.065, yAvg + 0.015);
-
-      if (oneway === 0 && halfW >= 2.35) {
-        if (isMajor) {
-          pushStripQuad(centerPos, centerIdx, vx0, vz0, vx1, vz1, nx, nz, 0.065, yAvg + 0.019);
-        } else {
-          pushDashedStripAlongSegment(dashPos, dashIdx, vx0, vz0, vx1, vz1, nx, nz, segLen, 0, 0.055, yAvg + 0.018, dashPhase);
+    for (let i = 0; i < wayPts.length; i++) {
+      vPts.push({ vx: -wayPts[i].e, vz: wayPts[i].n });
+      yVals.push(getBridgeElevation(wayObj, cumWayD));
+      if (i < wayPts.length - 1) {
+        const e0 = wayPts[i].e, n0 = wayPts[i].n;
+        const e1 = wayPts[i + 1].e, n1 = wayPts[i + 1].n;
+        const segLen = Math.hypot(e1 - e0, n1 - n0);
+        if (segLen >= 0.05) {
+          const ux = (e1 - e0) / segLen;
+          const uz = (n1 - n0) / segLen;
+          const bearingDeg = normalizeDeg((Math.atan2(ux, uz) * 180) / Math.PI);
+          const segObj = {
+            wayIdx: wayObj.wayIdx,
+            segIdx: waySegs.length,
+            e0, n0, e1, n1,
+            len: segLen,
+            cumStart: cumWayD,
+            ux, uz,
+            bearingDeg,
+            halfW,
+            lanes,
+            oneway,
+            isRoundabout: metrics.isRoundabout,
+            br: wayBr,
+            maxSpeed: wayMs,
+            name,
+            hw
+          };
+          waySegs.push(segObj);
+          osmSegments.push(segObj);
         }
+        cumWayD += segLen;
       }
-
-      if (oneway === 0 && lanes >= 4) {
-        const halfLanes = Math.floor(lanes / 2);
-        const subStep = halfW / halfLanes;
-        for (let k = 1; k < halfLanes; k++) {
-          pushDashedStripAlongSegment(dashPos, dashIdx, vx0, vz0, vx1, vz1, nx, nz, segLen, k * subStep, 0.05, yAvg + 0.017, dashPhase);
-          pushDashedStripAlongSegment(dashPos, dashIdx, vx0, vz0, vx1, vz1, nx, nz, segLen, -k * subStep, 0.05, yAvg + 0.017, dashPhase);
-        }
-      } else if (oneway !== 0 && lanes >= 2) {
-        const laneStep = (halfW * 2) / lanes;
-        for (let k = 1; k < lanes; k++) {
-          const latOff = -halfW + k * laneStep;
-          pushDashedStripAlongSegment(dashPos, dashIdx, vx0, vz0, vx1, vz1, nx, nz, segLen, latOff, 0.05, yAvg + 0.017, dashPhase);
-        }
-      }
-
-      if (oneway !== 0 && segLen > 6) {
-        const fvx = (dx / segLen) * oneway;
-        const fvz = (dz / segLen) * oneway;
-        while (arrowDist < cumWayD + segLen) {
-          const loc = arrowDist - cumWayD;
-          const ax = vx0 + (dx / segLen) * loc;
-          const az = vz0 + (dz / segLen) * loc;
-          const ay = getBridgeElevation(wayObj, arrowDist) + 0.022;
-          pushStripQuad(dashPos, dashIdx, ax - fvx * 0.5 + nx * 0.42, az - fvz * 0.5 + nz * 0.42, ax + fvx * 0.65, az + fvz * 0.65, nx, nz, 0.075, ay);
-          pushStripQuad(dashPos, dashIdx, ax - fvx * 0.5 - nx * 0.42, az - fvz * 0.5 - nz * 0.42, ax + fvx * 0.65, az + fvz * 0.65, nx, nz, 0.075, ay);
-          arrowDist += 26.0;
-        }
-      }
-
-      cumWayD += segLen;
-      dashPhase = (dashPhase + segLen) % 5.2;
     }
 
-    if (waySegs.length > 0) {
-      osmWays.push(wayObj);
+    if (!waySegs.length) continue;
+    osmWays.push(wayObj);
+
+    // 1) Kaldırım / bordür şeridi (köprü ve otoyol hariç, zeminle asfalt arasında net kontrast)
+    if (wayBr !== 1 && hw !== 'motorway' && hw !== 'trunk') {
+      const swW = hw === 'service' ? 0.65 : 1.55;
+      pushMiteredRibbon(swPos, swUv, swIdx, vPts, yVals, halfW + swW, -halfW - swW, 2.8, 2.8, -0.007, isClosedLoop);
     }
+
+    // 2) Yumuşak spline asfalt yol yüzeyi
+    pushMiteredRibbon(roadPos, roadUv, roadIdx, vPts, yVals, halfW, -halfW, 3.5, 3.5, 0.0, isClosedLoop);
+
+    // 3) Kenar bordür çizgileri
+    const edgeOff = Math.max(0.2, halfW - 0.14);
+    const eHalf = wayBr === 1 ? 0.14 : 0.068;
+    pushMiteredRibbon(edgePos, null, edgeIdx, vPts, yVals, edgeOff + eHalf, edgeOff - eHalf, 0, 0, 0.015, isClosedLoop);
+    pushMiteredRibbon(edgePos, null, edgeIdx, vPts, yVals, -edgeOff + eHalf, -edgeOff - eHalf, 0, 0, 0.015, isClosedLoop);
+
+    // 4) Orta çizgi ve şerit ayırıcı kesikli çizgiler
+    if (oneway === 0 && halfW >= 2.35) {
+      if (isMajor) {
+        pushMiteredRibbon(centerPos, null, centerIdx, vPts, yVals, 0.068, -0.068, 0, 0, 0.019, isClosedLoop);
+      } else {
+        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, 0, 0.058, 0.018);
+      }
+    }
+
+    if (oneway === 0 && lanes >= 4) {
+      const halfLanes = Math.floor(lanes / 2);
+      const subStep = halfW / halfLanes;
+      for (let k = 1; k < halfLanes; k++) {
+        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, k * subStep, 0.052, 0.017);
+        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, -k * subStep, 0.052, 0.017);
+      }
+    } else if (oneway !== 0 && lanes >= 2) {
+      const laneStep = (halfW * 2) / lanes;
+      for (let k = 1; k < lanes; k++) {
+        const latOff = -halfW + k * laneStep;
+        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, latOff, 0.052, 0.017);
+      }
+    }
+  }
+
+  // Döner kavşak iç göbek bordür halkası (kaldırım matıyla)
+  for (let r = 0; r < osmRoundaboutIslands.length; r++) {
+    const isl = osmRoundaboutIslands[r];
+    const segs = 24;
+    const ringV = [];
+    const ringY = [];
+    for (let k = 0; k <= segs; k++) {
+      const a = (k / segs) * Math.PI * 2;
+      const e = isl.ce + Math.cos(a) * (isl.rInner - 0.18);
+      const n = isl.cn + Math.sin(a) * (isl.rInner - 0.18);
+      ringV.push({ vx: -e, vz: n });
+      ringY.push(0);
+    }
+    pushMiteredRibbon(swPos, swUv, swIdx, ringV, ringY, 0.24, -0.24, 2.0, 2.0, 0.016, true);
+  }
+
+  // Yeşil alanları (ve döner kavşak yeşil göbeklerini) kaldırım/yolların altında kur
+  buildOsmGreenAreas(osmData.greens);
+
+  if (swPos.length > 0) {
+    const swGeo = new THREE.BufferGeometry();
+    swGeo.setAttribute('position', new THREE.Float32BufferAttribute(swPos, 3));
+    swGeo.setAttribute('uv', new THREE.Float32BufferAttribute(swUv, 2));
+    swGeo.setIndex(swIdx);
+    swGeo.computeVertexNormals();
+    osmSidewalkMesh = new THREE.Mesh(swGeo, osmSidewalkMat);
+    osmWorldGroup.add(osmSidewalkMesh);
   }
 
   if (roadPos.length > 0) {
@@ -4715,24 +6257,11 @@ function rebuildOsmGeometry() {
     osmWorldGroup.add(osmCenterMesh);
   }
 
-  if (dashPos.length > 0) {
-    const dashGeo = new THREE.BufferGeometry();
-    dashGeo.setAttribute('position', new THREE.Float32BufferAttribute(dashPos, 3));
-    dashGeo.setIndex(dashIdx);
-    dashGeo.computeVertexNormals();
-    osmLaneDashMesh = new THREE.Mesh(dashGeo, osmLaneDashMat);
-    osmWorldGroup.add(osmLaneDashMesh);
-  }
-
-  buildOsmCoastGeometry(osmData.coast);
+  // Kavşakları, trafik ışıklarını ve yaya geçitlerini ÖNCE kur, osmLaneDashMesh'i TEK SEFERDE üret
   buildOsmIntersections();
   buildOsmSignalsAndCrossings(osmData.signals, osmData.crossings, dashPos, dashIdx);
 
   if (dashPos.length > 0) {
-    if (osmLaneDashMesh) {
-      osmWorldGroup.remove(osmLaneDashMesh);
-      osmLaneDashMesh.geometry.dispose();
-    }
     const dashGeo = new THREE.BufferGeometry();
     dashGeo.setAttribute('position', new THREE.Float32BufferAttribute(dashPos, 3));
     dashGeo.setIndex(dashIdx);
@@ -4741,8 +6270,9 @@ function rebuildOsmGeometry() {
     osmWorldGroup.add(osmLaneDashMesh);
   }
 
-  buildOsmBuildingsGeometry(osmData.blds);
-  buildOsmLampsAndTrees(osmData.trees, osmData.lamps);
+  buildOsmRoadArrows();
+  buildOsmBuildingsGeometry();
+  buildOsmLampsAndGreenTrees(osmData.trees, osmData.lamps);
   buildOsmParkedAndTraffic();
   buildOsmRouteRibbon();
   refreshOsmCoastFallback();
@@ -4915,11 +6445,16 @@ function advancePointAlongWay(startMatch, distM) {
   let t = startMatch.t;
   let rem = distM;
 
-  for (let guard = 0; guard < 12 && rem > 0.001; guard++) {
+  for (let guard = 0; guard < 42 && rem > 0.001; guard++) {
     const seg = way.segs[segIdx];
     if (!seg) break;
     const avail = sign === 1 ? (1 - t) * seg.len : t * seg.len;
-    if (rem <= avail || segIdx + sign < 0 || segIdx + sign >= way.segs.length) {
+    let nextIdx = segIdx + sign;
+    if (way.isClosedLoop) {
+      if (nextIdx >= way.segs.length) nextIdx = 0;
+      else if (nextIdx < 0) nextIdx = way.segs.length - 1;
+    }
+    if (rem <= avail || nextIdx < 0 || nextIdx >= way.segs.length) {
       const step = Math.min(rem, avail);
       const frac = step / seg.len;
       const nextT = Math.max(0, Math.min(1, t + sign * frac));
@@ -4933,30 +6468,27 @@ function advancePointAlongWay(startMatch, distM) {
       break;
     }
     rem -= avail;
-    segIdx += sign;
+    segIdx = nextIdx;
     t = sign === 1 ? 0 : 1;
   }
 
   return [e, n];
 }
 
+// Spline alt-segmentleri boyunca çok adımlı teğet ağırlıklı yumuşak yönelim öngörüsü
 function getSmoothedRoadBearing(match, lookAheadM) {
   const way = osmWays[match.seg.wayIdx];
   if (!way || way.segs.length <= 1) return match.travelBearingDeg;
 
-  const seg = match.seg;
-  const sign = match.travelSign;
-  const distToEnd = sign === 1 ? (1 - match.t) * seg.len : match.t * seg.len;
-  const nextIdx = seg.segIdx + sign;
-  if (distToEnd >= lookAheadM || nextIdx < 0 || nextIdx >= way.segs.length) {
-    return match.travelBearingDeg;
-  }
+  const [aheadE, aheadN] = advancePointAlongWay(match, lookAheadM);
+  const de = aheadE - match.projE;
+  const dn = aheadN - match.projN;
+  const chord = Math.hypot(de, dn);
+  if (chord < 0.35) return match.travelBearingDeg;
 
-  const nextSeg = way.segs[nextIdx];
-  const nextBearing = sign === 1 ? nextSeg.bearingDeg : normalizeDeg(nextSeg.bearingDeg + 180);
-  const blend = Math.max(0, Math.min(1, 1 - distToEnd / lookAheadM)) * 0.55;
-  const diff = shortestAngleDiffDeg(nextBearing, match.travelBearingDeg);
-  return normalizeDeg(match.travelBearingDeg + diff * blend);
+  const chordBearing = normalizeDeg((Math.atan2(de, dn) * 180) / Math.PI);
+  const diff = shortestAngleDiffDeg(chordBearing, match.travelBearingDeg);
+  return normalizeDeg(match.travelBearingDeg + diff * 0.62);
 }
 
 function updateOsmMotion(dt, speedMps) {
@@ -5042,7 +6574,7 @@ function updateOsmMotion(dt, speedMps) {
     if (osmCurrentLaneOffset === null || prevWayIdx !== osmMatchedWayIdx) {
       osmCurrentLaneOffset = targetLaneOff;
     } else {
-      osmCurrentLaneOffset += (targetLaneOff - osmCurrentLaneOffset) * (1 - Math.exp(-6.0 * dt));
+      osmCurrentLaneOffset += (targetLaneOff - osmCurrentLaneOffset) * (1 - Math.exp(-5.8 * dt));
     }
 
     const corridor = getLaneCorridor(targetMatch.seg);
@@ -5051,11 +6583,10 @@ function updateOsmMotion(dt, speedMps) {
     const laneTargetE = targetMatch.projE + targetMatch.rgtE * osmCurrentLaneOffset;
     const laneTargetN = targetMatch.projN + targetMatch.rgtN * osmCurrentLaneOffset;
 
-    const pullAlpha = 1 - Math.exp(-(isMoving ? 5.5 : 4.2) * dt);
+    const pullAlpha = 1 - Math.exp(-(isMoving ? 5.8 : 4.2) * dt);
     osmSimE += (laneTargetE - osmSimE) * pullAlpha;
     osmSimN += (laneTargetN - osmSimN) * pullAlpha;
 
-    // Şerit sınırları dışına taşmayı engelle (sert şerit kelepçesi)
     const simT = Math.max(0, Math.min(1, ((osmSimE - targetMatch.seg.e0) * targetMatch.seg.ux + (osmSimN - targetMatch.seg.n0) * targetMatch.seg.uz) / targetMatch.seg.len));
     const simProjE = targetMatch.seg.e0 + simT * targetMatch.seg.len * targetMatch.seg.ux;
     const simProjN = targetMatch.seg.n0 + simT * targetMatch.seg.len * targetMatch.seg.uz;
@@ -5068,9 +6599,12 @@ function updateOsmMotion(dt, speedMps) {
       osmSimN = simProjN + targetMatch.rgtN * clampedSimLat;
     }
 
-    const desiredBearing = getSmoothedRoadBearing(targetMatch, 4.5);
+    const lookAhead = Math.min(12.5, Math.max(4.8, 3.8 + moveSpeed * 0.42));
+    const desiredBearing = getSmoothedRoadBearing(targetMatch, lookAhead);
     const hDiff = shortestAngleDiffDeg(desiredBearing, osmSimHeadingDeg);
-    const stepDeg = hDiff * (1 - Math.exp(-(isMoving ? 7.5 : 5.0) * dt));
+    const maxStep = (isMoving ? 88.0 : 52.0) * dt;
+    const rawStep = hDiff * (1 - Math.exp(-(isMoving ? 7.2 : 4.8) * dt));
+    const stepDeg = Math.max(-maxStep, Math.min(maxStep, rawStep));
     osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + stepDeg);
     yawRateDegPerSec = dt > 0 ? stepDeg / dt : 0;
   } else {
@@ -5088,7 +6622,9 @@ function updateOsmMotion(dt, speedMps) {
     osmSimN += (predN - osmSimN) * pullAlpha;
     if (hasGpsHeading) {
       const hDiff = shortestAngleDiffDeg(gpsHeadingDeg, osmSimHeadingDeg);
-      const stepDeg = hDiff * (1 - Math.exp(-6.0 * dt));
+      const maxStep = 75.0 * dt;
+      const rawStep = hDiff * (1 - Math.exp(-6.0 * dt));
+      const stepDeg = Math.max(-maxStep, Math.min(maxStep, rawStep));
       osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + stepDeg);
       yawRateDegPerSec = dt > 0 ? stepDeg / dt : 0;
     }
@@ -5442,7 +6978,17 @@ function buildEnvironments() {
   scene.add(parkGroup);
 
   roadGroup = new THREE.Group();
-  shoulderMat = new THREE.MeshBasicMaterial({ color: 0x090d12, toneMapped: false });
+  const classicPaverTex = createUrbanPaverTexture();
+  classicPaverTex.repeat.set(16, 42);
+  shoulderMat = new THREE.MeshStandardMaterial({
+    color: 0x3e4756,
+    map: classicPaverTex,
+    roughness: 0.92,
+    metalness: 0.02,
+    emissive: new THREE.Color(0x1a202b),
+    emissiveIntensity: 0.42,
+    fog: true
+  });
   leftShoulderMesh = new THREE.Mesh(new THREE.PlaneGeometry(54, ROAD_LENGTH), shoulderMat);
   leftShoulderMesh.rotation.x = -Math.PI / 2;
   leftShoulderMesh.position.set(32.8, -0.02, 40);
@@ -5561,11 +7107,583 @@ function updateNightLightingVisibility() {
   for (let i = 0; i < lampNightGroups.length; i++) lampNightGroups[i].visible = lampsOn;
 }
 
+/* =========================
+   GECE & GÜNDÜZ DİNAMİK GÖKYÜZÜ (GRADYAN KUBBE + YILDIZLAR + KRATERLİ AY + GÜNEŞ + HAREKETLİ BULUTLAR)
+========================= */
+function createMoonTexture() {
+  const c = document.createElement('canvas');
+  c.width = 128; c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, 128, 128);
+
+  const g = ctx.createRadialGradient(54, 52, 6, 64, 64, 58);
+  g.addColorStop(0.0, '#fffdf5');
+  g.addColorStop(0.62, '#e6ecf5');
+  g.addColorStop(0.88, '#bfcadb');
+  g.addColorStop(0.97, 'rgba(165, 180, 204, 0.45)');
+  g.addColorStop(1.0, 'rgba(148, 163, 184, 0.0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(64, 64, 58, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(64, 64, 54, 0, Math.PI * 2);
+  ctx.clip();
+
+  // Ay denizleri (Maria)
+  const maria = [
+    [48, 50, 18], [74, 46, 14], [60, 70, 16], [82, 68, 11], [42, 74, 10]
+  ];
+  maria.forEach(([mx, my, mr]) => {
+    const mg = ctx.createRadialGradient(mx, my, 1, mx, my, mr);
+    mg.addColorStop(0.0, 'rgba(100, 116, 139, 0.30)');
+    mg.addColorStop(1.0, 'rgba(100, 116, 139, 0.0)');
+    ctx.fillStyle = mg;
+    ctx.beginPath();
+    ctx.arc(mx, my, mr, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  // Krater halkaları
+  for (let i = 0; i < 22; i++) {
+    const ang = hashNoise(i * 2.1, 1.7) * Math.PI * 2;
+    const rad = Math.sqrt(hashNoise(i * 3.7, 4.3)) * 45;
+    const cx = 64 + Math.cos(ang) * rad;
+    const cy = 64 + Math.sin(ang) * rad;
+    const cr = 2.2 + hashNoise(i, 7.9) * 5.8;
+    ctx.fillStyle = 'rgba(71, 85, 105, 0.22)';
+    ctx.beginPath();
+    ctx.arc(cx, cy, cr, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.26)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx - 0.6, cy - 0.6, cr * 0.88, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createCloudCanopyTexture(seedShift) {
+  const W = 512, H = 256;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+
+  // Yatayda dikişsiz (wrapS=Repeat) kabarık bulut kümeleri
+  const clusterCount = 46;
+  for (let i = 0; i < clusterCount; i++) {
+    const s = i * 11.3 + seedShift;
+    const cx = hashNoise(s, 1.1) * W;
+    const cy = 34 + hashNoise(s, 2.3) * 158;
+    const puffs = 5 + Math.floor(hashNoise(s, 3.7) * 5);
+    const spreadX = 28 + hashNoise(s, 4.9) * 44;
+    const spreadY = 10 + hashNoise(s, 5.5) * 18;
+
+    for (let p = 0; p < puffs; p++) {
+      const ox = (hashNoise(s + p * 3.1, 6.7) - 0.5) * spreadX;
+      const oy = (hashNoise(s + p * 2.3, 8.1) - 0.5) * spreadY;
+      const pr = 16 + hashNoise(s + p * 1.7, 9.3) * 26;
+      const alpha = 0.14 + hashNoise(s + p, 2.9) * 0.16;
+
+      // Dikişsiz yatay tekrar için -W, 0, +W kopyaları
+      for (let wrap = -1; wrap <= 1; wrap++) {
+        const px = cx + ox + wrap * W;
+        const py = cy + oy;
+        if (px + pr < 0 || px - pr > W) continue;
+        const pg = ctx.createRadialGradient(px, py - pr * 0.22, pr * 0.08, px, py, pr);
+        pg.addColorStop(0.0, `rgba(255, 255, 255, ${alpha})`);
+        pg.addColorStop(0.58, `rgba(236, 244, 252, ${alpha * 0.65})`);
+        pg.addColorStop(1.0, 'rgba(215, 228, 242, 0.0)');
+        ctx.fillStyle = pg;
+        ctx.beginPath();
+        ctx.arc(px, py, pr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // Ufuk ve tepe yumuşak geçiş maskesi
+  ctx.globalCompositeOperation = 'destination-in';
+  const maskG = ctx.createLinearGradient(0, 0, 0, H);
+  maskG.addColorStop(0.0, 'rgba(255,255,255,0.45)');
+  maskG.addColorStop(0.18, 'rgba(255,255,255,1.0)');
+  maskG.addColorStop(0.76, 'rgba(255,255,255,0.88)');
+  maskG.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+  ctx.fillStyle = maskG;
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = 'source-over';
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+function writeSkyDomeColors() {
+  if (!skyColAttr || !skyBaseDirs) return;
+  const arr = skyColAttr.array;
+  const zc = skyState.zenith;
+  const mc = skyState.mid;
+  const hc = skyState.horizon;
+  const cnt = skyColAttr.count;
+
+  for (let i = 0; i < cnt; i++) {
+    const ny = skyBaseDirs[i];
+    let r, g, b;
+    if (ny <= 0) {
+      r = hc.r; g = hc.g; b = hc.b;
+    } else if (ny < 0.36) {
+      const t = smoothstep(0.0, 0.36, ny);
+      r = hc.r + (mc.r - hc.r) * t;
+      g = hc.g + (mc.g - hc.g) * t;
+      b = hc.b + (mc.b - hc.b) * t;
+    } else {
+      const t = smoothstep(0.36, 0.96, ny);
+      r = mc.r + (zc.r - mc.r) * t;
+      g = mc.g + (zc.g - mc.g) * t;
+      b = mc.b + (zc.b - mc.b) * t;
+    }
+    arr[i * 3] = r;
+    arr[i * 3 + 1] = g;
+    arr[i * 3 + 2] = b;
+  }
+  skyColAttr.needsUpdate = true;
+}
+
+function buildSkySystem() {
+  skyGroup = new THREE.Group();
+
+  // 1) Gradyan gökyüzü kubbesi
+  const domeGeo = new THREE.SphereGeometry(285, 32, 20);
+  const posAttr = domeGeo.attributes.position;
+  skyBaseDirs = new Float32Array(posAttr.count);
+  const cols = new Float32Array(posAttr.count * 3);
+  for (let i = 0; i < posAttr.count; i++) {
+    skyBaseDirs[i] = Math.max(-0.2, Math.min(1.0, posAttr.getY(i) / 285.0));
+  }
+  skyColAttr = new THREE.BufferAttribute(cols, 3);
+  domeGeo.setAttribute('color', skyColAttr);
+  const domeMat = new THREE.MeshBasicMaterial({
+    vertexColors: true,
+    side: THREE.BackSide,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false
+  });
+  skyDomeMesh = new THREE.Mesh(domeGeo, domeMat);
+  skyDomeMesh.renderOrder = -20;
+  skyDomeMesh.frustumCulled = false;
+  skyGroup.add(skyDomeMesh);
+
+  // 2) Tek draw-call yıldız katmanı (THREE.Points, farklı parlaklık + hafif kırpışma)
+  const STAR_COUNT = 280;
+  const starPos = new Float32Array(STAR_COUNT * 3);
+  const starCols = new Float32Array(STAR_COUNT * 3);
+  starMeta = [];
+  const starTints = [0xffffff, 0xdbeafe, 0xfef3c7, 0xbfdbfe, 0xf8fafc];
+  for (let i = 0; i < STAR_COUNT; i++) {
+    const u = hashNoise(i * 2.3, 1.9);
+    const v = hashNoise(i * 4.1, 3.7);
+    const theta = u * Math.PI * 2;
+    const elev = 0.08 + Math.pow(v, 0.78) * 0.88;
+    const cosE = Math.sqrt(Math.max(0.01, 1 - elev * elev));
+    const R = 272;
+    starPos[i * 3] = Math.cos(theta) * cosE * R;
+    starPos[i * 3 + 1] = elev * R;
+    starPos[i * 3 + 2] = Math.sin(theta) * cosE * R;
+
+    tmpColor.setHex(starTints[i % starTints.length]);
+    const baseB = 0.42 + Math.pow(hashNoise(i * 5.7, 7.1), 1.6) * 0.58;
+    starMeta.push({
+      r: tmpColor.r * baseB,
+      g: tmpColor.g * baseB,
+      b: tmpColor.b * baseB,
+      speed: 1.3 + hashNoise(i, 9.2) * 2.6,
+      phase: hashNoise(i, 6.4) * Math.PI * 2
+    });
+    starCols[i * 3] = tmpColor.r * baseB;
+    starCols[i * 3 + 1] = tmpColor.g * baseB;
+    starCols[i * 3 + 2] = tmpColor.b * baseB;
+  }
+  const starGeo = new THREE.BufferGeometry();
+  starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+  starColAttr = new THREE.BufferAttribute(starCols, 3);
+  starGeo.setAttribute('color', starColAttr);
+  starMat = new THREE.PointsMaterial({
+    map: createSoftGlowTexture('rgba(255,255,255,1.0)', 'rgba(220,238,255,0.55)', 'rgba(255,255,255,0.0)'),
+    size: 3.1,
+    sizeAttenuation: true,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.9,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false
+  });
+  starPoints = new THREE.Points(starGeo, starMat);
+  starPoints.renderOrder = -18;
+  starPoints.frustumCulled = false;
+  skyGroup.add(starPoints);
+
+  // 3) Krater dokulu Ay + atmosferik hale (takip, ön ve eğimli açılardan görünür konum)
+  moonGroup = new THREE.Group();
+  const moonDir = new THREE.Vector3(-0.34, 0.36, 0.87).normalize().multiplyScalar(258);
+  moonGroup.position.copy(moonDir);
+
+  moonHaloMat = new THREE.SpriteMaterial({
+    map: createSoftGlowTexture('rgba(198, 224, 255, 0.44)', 'rgba(130, 175, 240, 0.14)', 'rgba(90, 140, 220, 0.0)'),
+    transparent: true,
+    opacity: 0.9,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false
+  });
+  const moonHalo = new THREE.Sprite(moonHaloMat);
+  moonHalo.scale.set(56, 56, 1);
+  moonHalo.renderOrder = -17;
+  moonGroup.add(moonHalo);
+
+  moonDiscMat = new THREE.SpriteMaterial({
+    map: createMoonTexture(),
+    transparent: true,
+    opacity: 0.96,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false
+  });
+  const moonDisc = new THREE.Sprite(moonDiscMat);
+  moonDisc.scale.set(16.5, 16.5, 1);
+  moonDisc.renderOrder = -16;
+  moonGroup.add(moonDisc);
+  skyGroup.add(moonGroup);
+
+  // 4) Güneş diski + yumuşak sıcak hale (açık / parçalı bulutlu gündüz için)
+  sunGroup = new THREE.Group();
+  const sunDir = new THREE.Vector3(0.36, 0.38, 0.85).normalize().multiplyScalar(256);
+  sunGroup.position.copy(sunDir);
+
+  sunHaloMat = new THREE.SpriteMaterial({
+    map: createSoftGlowTexture('rgba(255, 248, 214, 0.62)', 'rgba(255, 215, 130, 0.22)', 'rgba(255, 190, 90, 0.0)'),
+    transparent: true,
+    opacity: 0.0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false
+  });
+  const sunHalo = new THREE.Sprite(sunHaloMat);
+  sunHalo.scale.set(74, 74, 1);
+  sunHalo.renderOrder = -17;
+  sunGroup.add(sunHalo);
+
+  sunDiscMat = new THREE.SpriteMaterial({
+    map: createSoftGlowTexture('rgba(255, 255, 245, 1.0)', 'rgba(255, 240, 185, 0.82)', 'rgba(255, 215, 120, 0.0)'),
+    transparent: true,
+    opacity: 0.0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false
+  });
+  const sunDisc = new THREE.Sprite(sunDiscMat);
+  sunDisc.scale.set(21, 21, 1);
+  sunDisc.renderOrder = -16;
+  sunGroup.add(sunDisc);
+  skyGroup.add(sunGroup);
+
+  // 5) İki katmanlı yavaş akan prosedürel bulut kubbesi
+  const cGeoA = new THREE.SphereGeometry(246, 28, 12, 0, Math.PI * 2, 0.04, Math.PI * 0.45);
+  cloudMatA = new THREE.MeshBasicMaterial({
+    map: createCloudCanopyTexture(1.7),
+    color: 0xffffff,
+    side: THREE.BackSide,
+    transparent: true,
+    opacity: 0.35,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false
+  });
+  cloudDomeA = new THREE.Mesh(cGeoA, cloudMatA);
+  cloudDomeA.renderOrder = -14;
+  cloudDomeA.frustumCulled = false;
+  skyGroup.add(cloudDomeA);
+
+  const cGeoB = new THREE.SphereGeometry(234, 24, 10, 0, Math.PI * 2, 0.08, Math.PI * 0.42);
+  cloudMatB = new THREE.MeshBasicMaterial({
+    map: createCloudCanopyTexture(43.9),
+    color: 0xeef4fb,
+    side: THREE.BackSide,
+    transparent: true,
+    opacity: 0.22,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false
+  });
+  cloudDomeB = new THREE.Mesh(cGeoB, cloudMatB);
+  cloudDomeB.renderOrder = -13;
+  cloudDomeB.frustumCulled = false;
+  skyGroup.add(cloudDomeB);
+
+  scene.add(skyGroup);
+  writeSkyDomeColors();
+}
+
+function computeTargetAtmosphere() {
+  const dark = isDarkEffective();
+  const weather = getEffectiveWeather();
+  const rawCode = (weatherOverride === 'auto' && wxData && Number.isFinite(wxData.code)) ? wxData.code : -1;
+  const isOvercast = weather === 'cloudy' && rawCode === 3;
+  const effRegion = getEffectiveCoastRegion();
+  const coastOn = effRegion !== null && !isOsmRoadEffective();
+
+  if (dark) {
+    if (weather === 'fog') {
+      return {
+        zenith: 0x151e2c, mid: 0x1f2b3d, horizon: 0x2a394f,
+        fogCol: 0x243144, fogNear: 14, fogFar: 56,
+        hemiInt: 0.64, keyInt: 0.72, keyCol: 0xdbeafe, moonInt: 0.22,
+        starOp: 0.0, moonOp: 0.12, sunOp: 0.0,
+        cloudOpA: 0.72, cloudOpB: 0.55, cloudCol: 0x3b4a5e
+      };
+    }
+    if (weather === 'rain' || weather === 'storm') {
+      const st = weather === 'storm';
+      return {
+        zenith: st ? 0x080e1a : 0x0b1324, mid: st ? 0x111b2e : 0x15233b, horizon: st ? 0x1b2840 : 0x1f3250,
+        fogCol: st ? 0x152033 : 0x192942, fogNear: st ? 20 : 26, fogFar: st ? 82 : 98,
+        hemiInt: st ? 0.48 : 0.54, keyInt: st ? 0.82 : 0.96, keyCol: 0xcbdcf5, moonInt: 0.20,
+        starOp: 0.0, moonOp: 0.0, sunOp: 0.0,
+        cloudOpA: 0.84, cloudOpB: 0.64, cloudCol: 0x273549
+      };
+    }
+    if (weather === 'snow' || isXmasSnowForced()) {
+      return {
+        zenith: 0x101c30, mid: 0x1b2c47, horizon: 0x293e5e,
+        fogCol: 0x233652, fogNear: 22, fogFar: 88,
+        hemiInt: 0.74, keyInt: 1.05, keyCol: 0xe2ecfa, moonInt: 0.32,
+        starOp: 0.08, moonOp: 0.18, sunOp: 0.0,
+        cloudOpA: 0.78, cloudOpB: 0.56, cloudCol: 0x3e5068
+      };
+    }
+    if (weather === 'cloudy') {
+      return {
+        zenith: 0x091328, mid: 0x132444, horizon: 0x203861,
+        fogCol: 0x1a2e50, fogNear: 36, fogFar: 135,
+        hemiInt: 0.54, keyInt: 0.95, keyCol: 0xdbeafe, moonInt: isOvercast ? 0.26 : 0.42,
+        starOp: isOvercast ? 0.06 : 0.44, moonOp: isOvercast ? 0.22 : 0.72, sunOp: 0.0,
+        cloudOpA: isOvercast ? 0.76 : 0.48, cloudOpB: isOvercast ? 0.52 : 0.30, cloudCol: 0x334968
+      };
+    }
+    // Gece Açık: Derin lacivert -> çivit -> ufukta hafif şehir ışığı mavisi + parlak yıldızlar + kraterli Ay
+    return {
+      zenith: 0x060f24, mid: 0x0f2145, horizon: coastOn ? 0x1b3764 : 0x1d3866,
+      fogCol: 0x172d52, fogNear: 46, fogFar: 165,
+      hemiInt: 0.52, keyInt: 1.12, keyCol: 0xe4eeff, moonInt: 0.56,
+      starOp: 0.96, moonOp: 0.98, sunOp: 0.0,
+      cloudOpA: 0.16, cloudOpB: 0.08, cloudCol: 0x385073
+    };
+  }
+
+  // GÜNDÜZ MODLARI (Puslu beyazlık giderildi; ufuk açık mavisiyle eşleşen uzak sis ve dinamik Güneş/bulutlar)
+  if (weather === 'fog') {
+    return {
+      zenith: 0x6b7f94, mid: 0x8ea1b4, horizon: 0xb3c2d1,
+      fogCol: 0xb0bfce, fogNear: 16, fogFar: 64,
+      hemiInt: 0.88, keyInt: 0.92, keyCol: 0xeef4fa, moonInt: 0.0,
+      starOp: 0.0, moonOp: 0.0, sunOp: 0.0,
+      cloudOpA: 0.92, cloudOpB: 0.76, cloudCol: 0xcbd5e1
+    };
+  }
+  if (weather === 'rain' || weather === 'storm') {
+    const st = weather === 'storm';
+    return {
+      zenith: st ? 0x2a3748 : 0x3a4c61, mid: st ? 0x415266 : 0x566a80, horizon: st ? 0x5e7085 : 0x788da3,
+      fogCol: st ? 0x5c6e82 : 0x758a9f, fogNear: st ? 24 : 32, fogFar: st ? 92 : 115,
+      hemiInt: st ? 0.64 : 0.72, keyInt: st ? 0.76 : 0.98, keyCol: 0xdce7f5, moonInt: 0.0,
+      starOp: 0.0, moonOp: 0.0, sunOp: 0.0,
+      cloudOpA: 0.94, cloudOpB: 0.78, cloudCol: st ? 0x64748b : 0x94a3b8
+    };
+  }
+  if (weather === 'snow' || isXmasSnowForced()) {
+    return {
+      zenith: 0x5c738c, mid: 0x849bb2, horizon: 0xb4c6d8,
+      fogCol: 0xb2c4d6, fogNear: 26, fogFar: 102,
+      hemiInt: 0.94, keyInt: 1.18, keyCol: 0xf1f6fc, moonInt: 0.0,
+      starOp: 0.0, moonOp: 0.0, sunOp: 0.0,
+      cloudOpA: 0.88, cloudOpB: 0.70, cloudCol: 0xdbe4ee
+    };
+  }
+  if (weather === 'cloudy') {
+    if (isOvercast) {
+      // Kapalı bulutlu (WMO 3): Kurşuni mavi-gri gökyüzü, yoğun bulut, gizli Güneş
+      return {
+        zenith: 0x526b84, mid: 0x7991a8, horizon: 0xa6bacb,
+        fogCol: 0xa3b7c8, fogNear: 48, fogFar: 148,
+        hemiInt: 0.82, keyInt: 1.12, keyCol: 0xe6eff8, moonInt: 0.0,
+        starOp: 0.0, moonOp: 0.0, sunOp: 0.0,
+        cloudOpA: 0.90, cloudOpB: 0.68, cloudCol: 0xc8d5e3
+      };
+    }
+    // Parçalı bulutlu: Yumuşak mavi gökyüzü, belirgin ferah bulutlar, hafif sönümlü Güneş
+    return {
+      zenith: 0x3f7cc4, mid: 0x72a6de, horizon: 0xaad0f0,
+      fogCol: 0xa6ccf0, fogNear: 68, fogFar: 198,
+      hemiInt: 0.80, keyInt: 1.34, keyCol: 0xfff8eb, moonInt: 0.0,
+      starOp: 0.0, moonOp: 0.0, sunOp: 0.58,
+      cloudOpA: 0.74, cloudOpB: 0.46, cloudCol: 0xf4f8fc
+    };
+  }
+
+  // Açık / Güneşli Gündüz: Canlı doğal açık mavi gökyüzü + Güneş diski & hale + seyrek beyaz bulutlar
+  return {
+    zenith: 0x2272db, mid: 0x56a0ef, horizon: 0x9ad0fa,
+    fogCol: 0x96cbf7, fogNear: 88, fogFar: 245,
+    hemiInt: 0.76, keyInt: 1.64, keyCol: 0xfff5e0, moonInt: 0.0,
+    starOp: 0.0, moonOp: 0.0, sunOp: 1.0,
+    cloudOpA: 0.34, cloudOpB: 0.18, cloudCol: 0xffffff
+  };
+}
+
+const tmpSkyZ = new THREE.Color();
+const tmpSkyM = new THREE.Color();
+const tmpSkyH = new THREE.Color();
+const tmpSkyF = new THREE.Color();
+const tmpSkyK = new THREE.Color();
+const tmpSkyC = new THREE.Color();
+
+function updateSkyAndAtmosphere(dt, instant = false) {
+  if (!scene || !skyGroup) return;
+  const tgt = computeTargetAtmosphere();
+  const a = (!skyState.initialized || instant) ? 1.0 : (1 - Math.exp(-2.8 * dt));
+  skyState.initialized = true;
+
+  tmpSkyZ.setHex(tgt.zenith);
+  tmpSkyM.setHex(tgt.mid);
+  tmpSkyH.setHex(tgt.horizon);
+  tmpSkyF.setHex(tgt.fogCol);
+  tmpSkyK.setHex(tgt.keyCol);
+  tmpSkyC.setHex(tgt.cloudCol);
+
+  const prevZR = skyState.zenith.r, prevHR = skyState.horizon.r, prevHB = skyState.horizon.b;
+  skyState.zenith.lerp(tmpSkyZ, a);
+  skyState.mid.lerp(tmpSkyM, a);
+  skyState.horizon.lerp(tmpSkyH, a);
+  skyState.fogCol.lerp(tmpSkyF, a);
+  skyState.keyCol.lerp(tmpSkyK, a);
+  skyState.cloudCol.lerp(tmpSkyC, a);
+
+  skyState.fogNear += (tgt.fogNear - skyState.fogNear) * a;
+  skyState.fogFar += (tgt.fogFar - skyState.fogFar) * a;
+  skyState.hemiInt += (tgt.hemiInt - skyState.hemiInt) * a;
+  skyState.keyInt += (tgt.keyInt - skyState.keyInt) * a;
+  skyState.moonInt += (tgt.moonInt - skyState.moonInt) * a;
+  skyState.starOp += (tgt.starOp - skyState.starOp) * a;
+  skyState.moonOp += (tgt.moonOp - skyState.moonOp) * a;
+  skyState.sunOp += (tgt.sunOp - skyState.sunOp) * a;
+  skyState.cloudOpA += (tgt.cloudOpA - skyState.cloudOpA) * a;
+  skyState.cloudOpB += (tgt.cloudOpB - skyState.cloudOpB) * a;
+
+  if (instant || Math.abs(skyState.zenith.r - prevZR) + Math.abs(skyState.horizon.r - prevHR) + Math.abs(skyState.horizon.b - prevHB) > 0.0005) {
+    writeSkyDomeColors();
+  }
+
+  baseBgColor.copy(skyState.fogCol);
+  if (lightningFlash <= 0) {
+    if (!scene.background) scene.background = skyState.fogCol.clone();
+    else scene.background.copy(skyState.fogCol);
+  }
+  if (!scene.fog) {
+    scene.fog = new THREE.Fog(skyState.fogCol.getHex(), skyState.fogNear, skyState.fogFar);
+  } else {
+    scene.fog.color.copy(skyState.fogCol);
+    scene.fog.near = skyState.fogNear;
+    scene.fog.far = skyState.fogFar;
+  }
+
+  baseHemiIntensity = skyState.hemiInt;
+  if (hemiLight && lightningFlash <= 0) hemiLight.intensity = skyState.hemiInt;
+  if (keyLight) {
+    keyLight.intensity = skyState.keyInt;
+    keyLight.color.copy(skyState.keyCol);
+  }
+  if (moonLight) {
+    moonLight.intensity = skyState.moonInt;
+  }
+
+  if (starPoints && starMat && starColAttr) {
+    const showStars = skyState.starOp > 0.015;
+    starPoints.visible = showStars;
+    if (showStars) {
+      starMat.opacity = skyState.starOp;
+      const arr = starColAttr.array;
+      for (let i = 0; i < starMeta.length; i++) {
+        const sm = starMeta[i];
+        const tw = 0.76 + 0.24 * Math.sin(animClockSec * sm.speed + sm.phase);
+        arr[i * 3] = sm.r * tw;
+        arr[i * 3 + 1] = sm.g * tw;
+        arr[i * 3 + 2] = sm.b * tw;
+      }
+      starColAttr.needsUpdate = true;
+    }
+  }
+
+  if (moonGroup && moonDiscMat && moonHaloMat) {
+    const showMoon = skyState.moonOp > 0.015;
+    moonGroup.visible = showMoon;
+    if (showMoon) {
+      moonDiscMat.opacity = skyState.moonOp * 0.96;
+      moonHaloMat.opacity = skyState.moonOp * 0.85;
+    }
+  }
+
+  if (sunGroup && sunDiscMat && sunHaloMat) {
+    const showSun = skyState.sunOp > 0.015;
+    sunGroup.visible = showSun;
+    if (showSun) {
+      sunDiscMat.opacity = skyState.sunOp;
+      sunHaloMat.opacity = skyState.sunOp * 0.9;
+    }
+  }
+
+  const windKmh = wxData && Number.isFinite(wxData.windKmh) ? wxData.windKmh : 10;
+  const drift = (0.0028 + windKmh * 0.00016) * dt;
+  if (cloudDomeA && cloudMatA) {
+    cloudDomeA.visible = skyState.cloudOpA > 0.015;
+    cloudMatA.opacity = skyState.cloudOpA;
+    cloudMatA.color.copy(skyState.cloudCol);
+    if (cloudMatA.map) cloudMatA.map.offset.x = safeMod1(cloudMatA.map.offset.x + drift);
+  }
+  if (cloudDomeB && cloudMatB) {
+    cloudDomeB.visible = skyState.cloudOpB > 0.015;
+    cloudMatB.opacity = skyState.cloudOpB;
+    cloudMatB.color.copy(skyState.cloudCol);
+    if (cloudMatB.map) cloudMatB.map.offset.x = safeMod1(cloudMatB.map.offset.x - drift * 0.62);
+  }
+
+  // Gökyüzü kubbesini kameranın XZ merkezinde tut ve aracın yönelimiyle döndür
+  if (camera) {
+    skyGroup.position.set(camera.position.x, 0, camera.position.z);
+  }
+  skyGroup.rotation.y = (smoothedHeadingDeg * Math.PI) / 180;
+}
+
 function applyTheme() {
   const dark = isDarkEffective();
   const weather = getEffectiveWeather();
   const effRegion = getEffectiveCoastRegion();
-  const coastOn = effRegion !== null;
+  const lowVis = weather === 'fog' || weather === 'storm';
+  const isSnowy = weather === 'snow' || isXmasSnowForced();
 
   document.documentElement.classList.toggle('theme-light', !dark);
 
@@ -5575,103 +7693,92 @@ function applyTheme() {
 
   if (!scene) return;
 
-  let bgHex = dark ? 0x080b10 : 0xd4dde8;
-  let fogNear = 26, fogFar = 86;
-  let hemi = dark ? 0.42 : 0.72;
-  let keyI = dark ? 1.15 : 1.55;
-  let rimI = dark ? 1.15 : 0.85;
-  let fillI = dark ? 0.45 : 0.55;
-  let roadHex = dark ? 0x161c24 : 0x596372;
-  let roadRough = 0.94, roadMetal = 0.0, roadEnv = 0.08;
-  let shoulderHex = dark ? 0x080b10 : 0xc5d0de;
-  let parkHex = dark ? 0x11161e : 0xbcc7d6;
-  let expo = dark ? 1.06 : 0.98;
+  const rimI = dark ? 1.15 : 0.85;
+  const fillI = dark ? 0.50 : 0.58;
+  let roadHex = dark ? 0x1c222c : 0x4b5463;
+  let roadRough = 0.94, roadMetal = 0.0, roadEnv = 0.09;
+  let shoulderHex = dark ? 0x404958 : 0xc6d0dc;
+  let sidewalkHex = dark ? 0x505a6b : 0xd6dee8;
+  let parkHex = dark ? 0x222a36 : 0xc4cfdc;
+  const expo = dark ? 1.08 : 1.0;
 
   if (weather === 'cloudy') {
-    bgHex = dark ? 0x0b1018 : 0xb6c1ce;
-    fogNear = 22; fogFar = 74;
-    hemi = dark ? 0.48 : 0.78;
-    keyI = dark ? 0.85 : 1.15;
-    rimI = dark ? 0.95 : 0.75;
-    roadHex = dark ? 0x151a22 : 0x4e5766;
+    roadHex = dark ? 0x1b212b : 0x47505e;
   } else if (weather === 'fog') {
-    bgHex = dark ? 0x1c232d : 0xc4cdd6;
-    fogNear = 9; fogFar = 38;
-    hemi = dark ? 0.62 : 0.88;
-    keyI = dark ? 0.7 : 0.9;
-    rimI = dark ? 0.75 : 0.65;
-    roadHex = dark ? 0x1e2530 : 0x5a6370;
-    shoulderHex = bgHex;
+    roadHex = dark ? 0x222935 : 0x555f6d;
+    shoulderHex = dark ? 0x3e4756 : 0xbac4d0;
   } else if (weather === 'rain') {
-    bgHex = dark ? 0x060a10 : 0x8c9aa8;
-    fogNear = 17; fogFar = 60;
-    hemi = dark ? 0.5 : 0.7;
-    keyI = dark ? 0.95 : 0.95;
-    rimI = dark ? 1.25 : 0.85;
-    roadHex = dark ? 0x0e131b : 0x363e4a;
-    roadRough = dark ? 0.24 : 0.27;
-    roadMetal = dark ? 0.24 : 0.18;
-    roadEnv = dark ? 0.65 : 0.56;
-    shoulderHex = dark ? 0x060a10 : 0x7b8896;
-    parkHex = dark ? 0x0c1118 : 0x6f7c8a;
+    roadHex = dark ? 0x131922 : 0x343c48;
+    roadRough = dark ? 0.25 : 0.28;
+    roadMetal = dark ? 0.22 : 0.16;
+    roadEnv = dark ? 0.62 : 0.54;
+    shoulderHex = dark ? 0x363e4c : 0x8d99a8;
+    sidewalkHex = dark ? 0x444e5e : 0x9da9b8;
+    parkHex = dark ? 0x1a222d : 0x7d8a98;
   } else if (weather === 'storm') {
-    bgHex = dark ? 0x05070c : 0x687686;
-    fogNear = 13; fogFar = 50;
-    hemi = dark ? 0.4 : 0.62;
-    keyI = dark ? 0.75 : 0.72;
-    rimI = dark ? 1.05 : 0.8;
-    roadHex = dark ? 0x0b1017 : 0x2b323d;
-    roadRough = 0.2;
-    roadMetal = 0.26;
-    roadEnv = 0.72;
-    shoulderHex = bgHex;
-    parkHex = dark ? 0x0a0e15 : 0x5a6674;
-  } else if (weather === 'snow') {
-    bgHex = dark ? 0x16202e : 0xcbd6e2;
-    fogNear = 14; fogFar = 52;
-    hemi = dark ? 0.72 : 0.95;
-    keyI = dark ? 1.05 : 1.2;
-    rimI = dark ? 1.1 : 0.85;
-    roadHex = dark ? 0x222c38 : 0x6d7785;
-    roadRough = 0.68;
-    shoulderHex = dark ? 0x283444 : 0xdfe7ef;
-    parkHex = dark ? 0x1c2735 : 0xcfd9e4;
+    roadHex = dark ? 0x11161f : 0x2c333e;
+    roadRough = 0.21;
+    roadMetal = 0.24;
+    roadEnv = 0.68;
+    shoulderHex = dark ? 0x333b48 : 0x7a8696;
+    sidewalkHex = dark ? 0x404959 : 0x8b97a7;
+    parkHex = dark ? 0x171e28 : 0x6b7785;
+  } else if (isSnowy) {
+    roadHex = dark ? 0x252f3d : 0x687382;
+    roadRough = 0.70;
+    shoulderHex = dark ? 0x4c586b : 0xe2eaf2;
+    sidewalkHex = dark ? 0x5a677c : 0xebf1f7;
+    parkHex = dark ? 0x283445 : 0xd3dde8;
   }
 
-  baseBgColor.setHex(bgHex);
-  if (coastOn && !isOsmRoadEffective() && (weather === 'clear' || weather === 'cloudy')) {
-    let tintHex = dark ? 0x071526 : 0xbad2eb;
-    if (effRegion === 'Karadeniz') tintHex = dark ? 0x06161d : 0xaec8d6;
-    else if (effRegion === 'Marmara') tintHex = dark ? 0x07172b : 0xb5d0ed;
-    else if (effRegion === 'Haliç') tintHex = dark ? 0x0c1722 : 0xc2d1e0;
-    tmpColor.setHex(tintHex);
-    baseBgColor.lerp(tmpColor, 0.4);
-  }
-
-  scene.background = baseBgColor.clone();
-  scene.fog = new THREE.Fog(baseBgColor.getHex(), fogNear, fogFar);
   if (nightEnvTex && dayEnvTex) scene.environment = dark ? nightEnvTex : dayEnvTex;
 
-  baseHemiIntensity = hemi;
-  hemiLight.intensity = hemi;
-  keyLight.intensity = keyI;
   rimLight.intensity = rimI;
   sideFillLight.intensity = fillI;
   renderer.toneMappingExposure = expo;
 
   parkFloorMat.color.setHex(parkHex);
-  parkFloorMat.roughness = weather === 'rain' || weather === 'storm' ? 0.3 : 0.78;
-  parkRingMat.color.setHex(dark ? 0x3b82f6 : 0x2563eb);
-  parkRingMat.opacity = dark ? 0.42 : 0.36;
+  parkFloorMat.roughness = weather === 'rain' || weather === 'storm' ? 0.32 : 0.78;
+  parkRingMat.color.setHex(dark ? 0x3e8eff : 0x2563eb);
+  parkRingMat.opacity = dark ? 0.46 : 0.38;
 
   shoulderMat.color.setHex(shoulderHex);
+  if (shoulderMat.emissive) {
+    shoulderMat.emissive.setHex(dark ? 0x1d232e : 0x000000);
+    shoulderMat.emissiveIntensity = dark ? 0.48 : 0.0;
+  }
   roadMat.color.setHex(roadHex);
   roadMat.roughness = roadRough;
   roadMat.metalness = roadMetal;
   roadMat.envMapIntensity = roadEnv;
   roadMat.needsUpdate = true;
 
-  if (osmGroundMat) osmGroundMat.color.setHex(dark ? 0x0b1017 : 0xcfd8e3);
+  // OSM Zemin, Kaldırım ve Yeşil Alanlar: Karanlık modda hiçbir alan simsiyah (#000000) kalmaz
+  if (osmGroundMat) {
+    osmGroundMat.color.setHex(shoulderHex);
+    osmGroundMat.emissive.setHex(dark ? 0x1e2430 : 0x000000);
+    osmGroundMat.emissiveIntensity = dark ? 0.50 : 0.0;
+  }
+  if (osmSidewalkMat) {
+    osmSidewalkMat.color.setHex(sidewalkHex);
+    osmSidewalkMat.emissive.setHex(dark ? 0x252c3a : 0x000000);
+    osmSidewalkMat.emissiveIntensity = dark ? 0.46 : 0.0;
+  }
+  if (osmForestMat) {
+    osmForestMat.color.setHex(isSnowy ? (dark ? 0x2d4a3e : 0x7fa38c) : (dark ? 0x224a2d : 0x376e3f));
+    osmForestMat.emissive.setHex(dark ? 0x0e2314 : 0x000000);
+    osmForestMat.emissiveIntensity = dark ? 0.50 : 0.0;
+  }
+  if (osmGrassMat) {
+    osmGrassMat.color.setHex(isSnowy ? (dark ? 0x38594a : 0x9abaa5) : (dark ? 0x2d6139 : 0x4b9150));
+    osmGrassMat.emissive.setHex(dark ? 0x132c19 : 0x000000);
+    osmGrassMat.emissiveIntensity = dark ? 0.50 : 0.0;
+  }
+  if (osmPitchMat) {
+    osmPitchMat.color.setHex(isSnowy ? (dark ? 0x3d6150 : 0xa5c4b0) : (dark ? 0x326b3f : 0x55a15b));
+    osmPitchMat.emissive.setHex(dark ? 0x15301c : 0x000000);
+    osmPitchMat.emissiveIntensity = dark ? 0.48 : 0.0;
+  }
   if (osmRoadMat) {
     osmRoadMat.color.setHex(roadHex);
     osmRoadMat.roughness = roadRough;
@@ -5679,56 +7786,75 @@ function applyTheme() {
     osmRoadMat.envMapIntensity = roadEnv;
     osmRoadMat.needsUpdate = true;
   }
-  if (osmEdgeMat) osmEdgeMat.color.setHex(dark ? 0xcbd5e1 : 0xf1f5f9);
-  if (osmCenterMat) osmCenterMat.color.setHex(dark ? 0xf59e0b : 0xd97706);
+  if (osmEdgeMat) osmEdgeMat.color.setHex(dark ? 0xdbe4ef : 0xf8fafc);
+  if (osmCenterMat) osmCenterMat.color.setHex(dark ? 0xfbbf24 : 0xd97706);
   if (osmLaneDashMat) osmLaneDashMat.color.setHex(0xffffff);
-  if (osmBldMat) {
-    osmBldMat.color.setHex(dark ? 0x7c8ea3 : 0xdbe4ee);
-    osmBldMat.emissiveIntensity = (dark || weather === 'fog' || weather === 'storm') ? 0.78 : 0.0;
-    osmBldMat.needsUpdate = true;
+  if (osmArrowMat) osmArrowMat.color.setHex(0xf8fafc);
+
+  if (osmBldMats && osmBldMats.length) {
+    const winGlowOn = dark || lowVis;
+    for (let i = 0; i < osmBldMats.length; i++) {
+      const m = osmBldMats[i];
+      if (i <= 3) {
+        m.color.setHex(dark ? 0x9eb0c5 : 0xffffff);
+        m.emissiveIntensity = winGlowOn ? 0.86 : 0.0;
+      } else if (i === 4) {
+        // Zemin kat ticari vitrinler gece biraz daha sıcak ve aydınlık
+        m.color.setHex(dark ? 0xaab9cc : 0xffffff);
+        m.emissiveIntensity = winGlowOn ? 1.15 : 0.0;
+      } else {
+        m.color.setHex(dark ? 0x8a9bb0 : 0xffffff);
+        m.emissiveIntensity = 0.0;
+      }
+      m.needsUpdate = true;
+    }
   }
-  if (osmLampPoleMat) osmLampPoleMat.color.setHex(dark ? 0x2a3444 : 0x7c8694);
-  if (osmLampBulbMat) osmLampBulbMat.color.setHex((dark || weather === 'fog' || weather === 'storm') ? 0xffe07d : 0x9099a6);
-  if (osmLampGlowInst) osmLampGlowInst.visible = dark || weather === 'fog' || weather === 'storm';
-  if (osmTrafficTailMat) osmTrafficTailMat.color.setHex((dark || weather === 'fog' || weather === 'storm') ? 0xff2222 : 0xaa1818);
-  if (osmTrafficHeadMat) osmTrafficHeadMat.color.setHex((dark || weather === 'fog' || weather === 'storm') ? 0xffffff : 0xe2e8f0);
+
+  if (osmLampPoleMat) osmLampPoleMat.color.setHex(dark ? 0x3b4759 : 0x7c8694);
+  if (osmLampBulbMat) osmLampBulbMat.color.setHex((dark || lowVis) ? 0xffe07d : 0x9099a6);
+  if (osmLampGlowInst) osmLampGlowInst.visible = dark || lowVis;
+  if (osmTrafficTailMat) osmTrafficTailMat.color.setHex((dark || lowVis) ? 0xff2626 : 0xb91c1c);
+  if (osmTrafficHeadMat) osmTrafficHeadMat.color.setHex((dark || lowVis) ? 0xffffff : 0xe2e8f0);
   if (osmTreeCrownMats.length) {
-    osmTreeCrownMats.forEach((mat) => {
-      mat.emissive.setHex(dark ? 0x07130a : 0x000000);
-      mat.emissiveIntensity = dark ? 0.25 : 0.0;
+    osmTreeCrownMats.forEach((mat, idx) => {
+      const dayCols = [0x1f5434, 0x31703c, 0x3b7a42, 0x488546];
+      const nightCols = [0x1a442b, 0x265830, 0x2e6134, 0x376b37];
+      mat.color.setHex(dark ? nightCols[idx % 4] : dayCols[idx % 4]);
+      mat.emissive.setHex(dark ? 0x0b1f12 : 0x000000);
+      mat.emissiveIntensity = dark ? 0.36 : 0.0;
     });
   }
 
   laneDashMat.color.setHex(0xffffff);
-  outerLineMat.color.setHex(dark ? 0x94a3b8 : 0xf1f5f9);
-  outerLineMat.opacity = dark ? 0.85 : 0.94;
-  shadowMat.opacity = dark ? 0.95 : 0.6;
+  outerLineMat.color.setHex(dark ? 0xcbd5e1 : 0xf8fafc);
+  outerLineMat.opacity = dark ? 0.88 : 0.95;
+  shadowMat.opacity = dark ? 0.92 : 0.58;
 
-  if (lampPoleMat) lampPoleMat.color.setHex(dark ? 0x222a36 : 0x7c8694);
-  if (lampHeadMat) lampHeadMat.color.setHex(dark ? 0x2a3444 : 0x626b78);
+  if (lampPoleMat) lampPoleMat.color.setHex(dark ? 0x2d3746 : 0x7c8694);
+  if (lampHeadMat) lampHeadMat.color.setHex(dark ? 0x374355 : 0x626b78);
 
   if (seaMat) {
-    let seaHex = dark ? 0x07182b : 0x1a6894;
-    if (effRegion === 'Karadeniz') seaHex = dark ? 0x05151e : 0x164f68;
-    else if (effRegion === 'Marmara') seaHex = dark ? 0x06192f : 0x1b5f94;
-    else if (effRegion === 'Haliç') seaHex = dark ? 0x0a1c28 : 0x2c5d78;
+    let seaHex = dark ? 0x0b223d : 0x1c6f9e;
+    if (effRegion === 'Karadeniz') seaHex = dark ? 0x091e2b : 0x185672;
+    else if (effRegion === 'Marmara') seaHex = dark ? 0x0a2340 : 0x1e669e;
+    else if (effRegion === 'Haliç') seaHex = dark ? 0x0f2738 : 0x2e6482;
 
-    if (weather === 'rain' || weather === 'storm') seaHex = dark ? 0x071320 : 0x274c66;
-    else if (weather === 'fog' || weather === 'snow') seaHex = dark ? 0x152536 : 0x5c7c96;
+    if (weather === 'rain' || weather === 'storm') seaHex = dark ? 0x0b1b2e : 0x2b526e;
+    else if (weather === 'fog' || isSnowy) seaHex = dark ? 0x192c40 : 0x5f809c;
     seaMat.color.setHex(seaHex);
     seaMat.roughness = weather === 'rain' || weather === 'storm' ? 0.34 : 0.22;
-    seaMat.envMapIntensity = dark ? 0.85 : 0.72;
+    seaMat.envMapIntensity = dark ? 0.85 : 0.75;
   }
-  if (promenadeMat) promenadeMat.color.setHex(dark ? 0x1b222d : (weather === 'snow' ? 0xcbd5e1 : 0x64748b));
-  if (seawallMat) seawallMat.color.setHex(dark ? 0x222b38 : 0x7b8794);
-  if (railMat) railMat.color.setHex(dark ? 0x475569 : 0xcbd5e1);
+  if (promenadeMat) promenadeMat.color.setHex(dark ? 0x343f4f : (isSnowy ? 0xdbe4ee : 0x748294));
+  if (seawallMat) seawallMat.color.setHex(dark ? 0x3b4759 : 0x83909e);
+  if (railMat) railMat.color.setHex(dark ? 0x64748b : 0xcbd5e1);
   if (osmSeaMat && seaMat) {
     osmSeaMat.color.copy(seaMat.color);
     osmSeaMat.roughness = seaMat.roughness;
     osmSeaMat.envMapIntensity = seaMat.envMapIntensity;
   }
-  if (farHillMat) farHillMat.color.setHex(dark ? 0x0d1724 : (weather === 'fog' ? 0x8ea0b2 : 0x475e75));
-  if (farLightInst) farLightInst.visible = dark || weather === 'fog' || weather === 'storm';
+  if (farHillMat) farHillMat.color.setHex(dark ? 0x142236 : (weather === 'fog' ? 0x8ea0b2 : 0x4b637a));
+  if (farLightInst) farLightInst.visible = dark || lowVis;
 
   if (rainLines && rainMat) {
     rainLines.visible = !isXmasSnowForced() && (weather === 'rain' || weather === 'storm');
@@ -5736,26 +7862,26 @@ function applyTheme() {
     rainMat.opacity = weather === 'storm' ? (dark ? 0.46 : 0.38) : (dark ? 0.36 : 0.28);
   }
   if (snowPoints && snowMat) {
-    snowPoints.visible = weather === 'snow' || isXmasSnowForced();
+    snowPoints.visible = isSnowy;
     snowMat.opacity = dark ? 0.86 : 0.92;
   }
   if (isXmasActive() && (weather === 'clear' || weather === 'cloudy' || isXmasSnowForced())) {
-    shoulderMat.color.setHex(dark ? 0x263242 : 0xdfe8f2);
-    if (promenadeMat) promenadeMat.color.setHex(dark ? 0x2a3648 : 0xdde7f2);
-    parkFloorMat.color.setHex(dark ? 0x16202e : 0xcad6e4);
+    shoulderMat.color.setHex(dark ? 0x3e4b5e : 0xdfe8f2);
+    if (promenadeMat) promenadeMat.color.setHex(dark ? 0x3d4b5e : 0xdde7f2);
+    parkFloorMat.color.setHex(dark ? 0x222e40 : 0xcad6e4);
   }
 
-  if (buildingMat) buildingMat.emissiveIntensity = dark || weather === 'fog' || weather === 'storm' ? 0.75 : 0.0;
-  if (shopGlowMat) shopGlowMat.opacity = dark || weather === 'fog' || weather === 'storm' ? 0.72 : 0.0;
-  if (trafficTailMat) trafficTailMat.color.setHex(dark || weather === 'fog' || weather === 'storm' ? 0xff2222 : 0xaa1818);
-  if (trafficHeadMat) trafficHeadMat.color.setHex(dark || weather === 'fog' || weather === 'storm' ? 0xffffff : 0xe2e8f0);
+  if (buildingMat) buildingMat.emissiveIntensity = dark || lowVis ? 0.78 : 0.0;
+  if (shopGlowMat) shopGlowMat.opacity = dark || lowVis ? 0.74 : 0.0;
+  if (trafficTailMat) trafficTailMat.color.setHex(dark || lowVis ? 0xff2222 : 0xaa1818);
+  if (trafficHeadMat) trafficHeadMat.color.setHex(dark || lowVis ? 0xffffff : 0xe2e8f0);
 
   treeCanopyMats.forEach((mat) => {
-    mat.emissive.setHex(dark ? 0x07130a : 0x000000);
-    mat.emissiveIntensity = dark ? 0.25 : 0.0;
+    mat.emissive.setHex(dark ? 0x0a1c10 : 0x000000);
+    mat.emissiveIntensity = dark ? 0.32 : 0.0;
   });
 
-  const lampsOn = dark || weather === 'fog' || weather === 'storm';
+  const lampsOn = dark || lowVis;
   drlMaterials.forEach((mat) => {
     if (mat.emissive) { mat.emissive.setHex(lampsOn ? 0xffffff : 0xdde5ef); mat.emissiveIntensity = lampsOn ? 3.2 : 0.22; }
     if (mat.color) mat.color.setHex(lampsOn ? 0xffffff : 0xcbd5e1);
@@ -5778,6 +7904,7 @@ function applyTheme() {
     if (mat.emissive) { mat.emissive.setHex(dark ? 0xfff3db : 0x000000); mat.emissiveIntensity = dark ? 2.0 : 0.0; }
   });
 
+  updateSkyAndAtmosphere(0.016, !skyState.initialized);
   refreshRoadSceneryLayout();
   updateNightLightingVisibility();
   syncRoadVisibility();
@@ -5841,6 +7968,7 @@ window.__onWeatherUpdate = (code, tempC, isDay, windKmh, updatedMs) => {
 function applyEffectiveGear(gear, instantCam = false) {
   const isDrive = gear === 'drive';
   effectiveGear = gear;
+  if (isDrive) userPickedCamInPark = false;
   gearBadge.textContent = isDrive ? 'D' : 'P';
   gearBadge.classList.toggle('gear-d', isDrive);
   gearBadge.classList.toggle('gear-p', !isDrive);
@@ -5850,7 +7978,8 @@ function applyEffectiveGear(gear, instantCam = false) {
   updateNightLightingVisibility();
   updateSpeedLimitHud();
   updateNavHud();
-  speedHud.classList.toggle('hidden', !isDrive);
+  updateCamButtonsUI();
+  speedHud.classList.toggle('hidden', !(isDrive || hudHidden));
 
   if (isDrive) {
     doorsOpen = false; trunkOpen = false;
@@ -5863,8 +7992,9 @@ function applyEffectiveGear(gear, instantCam = false) {
   }
 
   if (camera && controls) {
-    const presetKey = isDrive && driveCamStyle === 'overview' ? 'overview' : gear;
-    const preset = VIEW_PRESETS[presetKey];
+    const preset = isDrive
+      ? (VIEW_PRESETS[driveCamStyle] || VIEW_PRESETS.drive)
+      : getActiveCameraPreset();
     if (instantCam) {
       camera.position.set(...preset.pos); controls.target.set(...preset.look);
       camTargetPos = null; camTargetLook = null;
@@ -5955,7 +8085,7 @@ function initCarScene() {
     applyCarColor(currentColorId);
 
     scene = new THREE.Scene();
-    camera = new THREE.PerspectiveCamera(39, Math.max(1, carWrap.clientWidth) / Math.max(1, carWrap.clientHeight), 0.1, 220);
+    camera = new THREE.PerspectiveCamera(39, Math.max(1, carWrap.clientWidth) / Math.max(1, carWrap.clientHeight), 0.1, 450);
     camera.position.set(...VIEW_PRESETS.park.pos);
 
     renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
@@ -5970,16 +8100,18 @@ function initCarScene() {
     dayEnvTex = buildStudioEnvironment(pmrem, false);
     pmrem.dispose();
 
-    hemiLight = new THREE.HemisphereLight(0xf3f7ff, 0x1a202c, 0.6); scene.add(hemiLight);
+    hemiLight = new THREE.HemisphereLight(0xf3f7ff, 0x263040, 0.6); scene.add(hemiLight);
     keyLight = new THREE.DirectionalLight(0xffffff, 1.5); keyLight.position.set(6, 9, 7); scene.add(keyLight);
     rimLight = new THREE.DirectionalLight(0xcfe0ff, 1.0); rimLight.position.set(-7, 5, -6); scene.add(rimLight);
     sideFillLight = new THREE.DirectionalLight(0xdce8f8, 0.5); sideFillLight.position.set(-5, 3, 5); scene.add(sideFillLight);
+    moonLight = new THREE.DirectionalLight(0xa8ccff, 0.0); moonLight.position.set(-7, 11, 13); scene.add(moonLight);
 
-    headlightBeam = new THREE.SpotLight(0xeef6ff, 0, 30, Math.PI / 3.6, 0.98, 1.35);
+    headlightBeam = new THREE.SpotLight(0xeef6ff, 0, 34, Math.PI / 3.4, 0.96, 1.28);
     headlightBeam.position.set(0, 0.72, 1.85);
-    headlightBeam.target.position.set(0, 0, 12.0);
+    headlightBeam.target.position.set(0, 0, 12.5);
     scene.add(headlightBeam); scene.add(headlightBeam.target);
 
+    buildSkySystem();
     buildEnvironments();
     buildWeatherEffects();
     buildXmasScenery();
@@ -5988,7 +8120,7 @@ function initCarScene() {
     controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true; controls.dampingFactor = 0.07; controls.enablePan = false;
     controls.minAzimuthAngle = -Infinity; controls.maxAzimuthAngle = Infinity;
-    controls.minDistance = 2.6; controls.maxDistance = 14.0;
+    controls.minDistance = 2.5; controls.maxDistance = 14.5;
     controls.minPolarAngle = 0.12;
     controls.maxPolarAngle = Math.PI / 2 - 0.04;
     controls.target.set(...VIEW_PRESETS.park.look);
@@ -5996,7 +8128,9 @@ function initCarScene() {
 
     controls.addEventListener('start', () => { camTargetPos = null; camTargetLook = null; });
     renderer.domElement.addEventListener('dblclick', () => {
-      const preset = VIEW_PRESETS[effectiveGear] || VIEW_PRESETS.park;
+      const preset = effectiveGear === 'drive'
+        ? (VIEW_PRESETS[driveCamStyle] || VIEW_PRESETS.drive)
+        : getActiveCameraPreset();
       camTargetPos = new THREE.Vector3(...preset.pos);
       camTargetLook = new THREE.Vector3(...preset.look);
     });
@@ -6260,6 +8394,7 @@ function setupArticulatedParts(stage, modelRoot, chassisGroup = stage) {
 
   stage.updateMatrixWorld(true);
   const wheelEntries = { FL: [], FR: [], RL: [], RR: [] };
+  const frontBrakeEntries = { FL: [], FR: [] };
   const wheelBoxes = { FL: new THREE.Box3(), FR: new THREE.Box3(), RL: new THREE.Box3(), RR: new THREE.Box3() };
 
   stage.traverse((obj) => {
@@ -6273,9 +8408,18 @@ function setupArticulatedParts(stage, modelRoot, chassisGroup = stage) {
     const box = new THREE.Box3().copy(obj.geometry.boundingBox).applyMatrix4(obj.matrixWorld);
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
-    const nameNorm = normalizeName(getLocalHierarchyName(obj, modelRoot));
+    const localNames = getLocalHierarchyName(obj, modelRoot);
+    const nameNorm = normalizeName(localNames);
     const matNorm = normalizeName(getMeshMaterialNames(obj));
     const combined = `${nameNorm} ${matNorm}`;
+
+    // Ön fren diski ve kaliperleri direksiyon mafsalıyla (steerPivot) birlikte sağa/sola döner, fakat yuvarlanmaz
+    if (/\bext\s+brake\s+(fl|fr)\b/i.test(localNames) && center.z > 0.5) {
+      const bKey = center.x >= 0 ? 'FL' : 'FR';
+      frontBrakeEntries[bKey].push(obj);
+      return;
+    }
+
     if (WHEEL_EXCLUDE_RE.test(combined)) return;
 
     const hasLabel = WHEEL_NAME_RE.test(nameNorm) || WHEEL_NAME_RE.test(matNorm) || WHEEL_MERGED_RE.test(combined);
@@ -6290,6 +8434,7 @@ function setupArticulatedParts(stage, modelRoot, chassisGroup = stage) {
     wheelBoxes[key].union(box);
   });
 
+  const matchedSummary = [];
   WHEEL_CORNERS.forEach((key) => {
     const entries = wheelEntries[key];
     if (!entries.length) return;
@@ -6298,13 +8443,31 @@ function setupArticulatedParts(stage, modelRoot, chassisGroup = stage) {
     const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
     const radius = Math.max(0.2, (size.y + size.z) / 4);
-    const pivot = new THREE.Group();
-    pivot.position.copy(stage.worldToLocal(center));
-    stage.add(pivot);
+
+    // Dış grup: Direksiyon dönüşü (rotation.y, sadece FL ve FR)
+    // İç grup: İleri tekerlek yuvarlanması (rotation.x, tüm tekerlekler)
+    const steerPivot = new THREE.Group();
+    steerPivot.name = `WheelSteerPivot_${key}`;
+    steerPivot.position.copy(stage.worldToLocal(center));
+    const spinPivot = new THREE.Group();
+    spinPivot.name = `WheelSpinPivot_${key}`;
+    steerPivot.add(spinPivot);
+    stage.add(steerPivot);
     stage.updateMatrixWorld(true);
-    entries.forEach(({ node }) => pivot.attach(node));
-    wheelPivots.push({ key, pivot, radius, spin: 0 });
+
+    entries.forEach(({ node }) => spinPivot.attach(node));
+    if ((key === 'FL' || key === 'FR') && frontBrakeEntries[key].length) {
+      frontBrakeEntries[key].forEach((bNode) => steerPivot.attach(bNode));
+    }
+    wheelPivots.push({ key, pivot: steerPivot, steerPivot, spinPivot, radius, spin: 0 });
+    matchedSummary.push(`${key}:[${entries.map((e) => e.node.name).join(', ')}]`);
   });
+
+  if (wheelPivots.length > 0) {
+    console.info(`[PoloKokpit] Ayrık tekerlek düğümleri bağlandı (${wheelPivots.length}/4): ${matchedSummary.join(' | ')}`);
+  } else {
+    console.warn('[PoloKokpit] polo.glb içinde ayrı tekerlek düğümü bulunamadı; gövdeyle birleşik olabilir.');
+  }
 }
 
 function updateDynamicRoadWorld(speedMps, dt) {
@@ -6518,6 +8681,7 @@ function updateAmbientWeather(dt, driveSpeedMps) {
     scene.background.copy(baseBgColor);
   }
 
+  updateSkyAndAtmosphere(dt, false);
   updateXmasAnimations(dt);
 }
 
@@ -6567,15 +8731,21 @@ function startCarLoop() {
     }
 
     const targetSteer = effectiveGear === 'drive'
-      ? Math.max(-MAX_STEER_RAD, Math.min(MAX_STEER_RAD, (-yawRateDegPerSec / 38) * MAX_STEER_RAD))
+      ? Math.max(-MAX_STEER_RAD, Math.min(MAX_STEER_RAD, (-yawRateDegPerSec / 34) * MAX_STEER_RAD))
       : 0;
-    currentSteerRad += (targetSteer - currentSteerRad) * Math.min(1, dt * 8.5);
+    currentSteerRad += (targetSteer - currentSteerRad) * (1 - Math.exp(-8.5 * dt));
 
     for (let i = 0; i < wheelPivots.length; i++) {
       const wp = wheelPivots[i];
-      wp.pivot.rotation.order = 'YXZ';
-      wp.pivot.rotation.y = (wp.key === 'FL' || wp.key === 'FR') ? currentSteerRad : 0;
-      wp.pivot.rotation.x = wp.spin;
+      const isFront = wp.key === 'FL' || wp.key === 'FR';
+      if (wp.steerPivot && wp.spinPivot) {
+        wp.steerPivot.rotation.y = isFront ? currentSteerRad : 0;
+        wp.spinPivot.rotation.x = wp.spin;
+      } else {
+        wp.pivot.rotation.order = 'YXZ';
+        wp.pivot.rotation.y = isFront ? currentSteerRad : 0;
+        wp.pivot.rotation.x = wp.spin;
+      }
     }
 
     // Canlı araç süspansiyon fiziği + fren lambası
@@ -6613,10 +8783,10 @@ function startCarLoop() {
     updateAmbientWeather(dt, speedMps);
 
     if (camTargetPos && camTargetLook) {
-      const camAlpha = Math.min(1, dt * 5.2);
+      const camAlpha = 1 - Math.exp(-5.6 * dt);
       camera.position.lerp(camTargetPos, camAlpha);
       controls.target.lerp(camTargetLook, camAlpha);
-      if (camera.position.distanceTo(camTargetPos) < 0.04 && controls.target.distanceTo(camTargetLook) < 0.04) {
+      if (camera.position.distanceTo(camTargetPos) < 0.025 && controls.target.distanceTo(camTargetLook) < 0.025) {
         camera.position.copy(camTargetPos);
         controls.target.copy(camTargetLook);
         camTargetPos = null;
@@ -6667,6 +8837,7 @@ btnTheme.addEventListener('click', () => {
   if (themeMode === 'auto') themeMode = 'dark';
   else if (themeMode === 'dark') themeMode = 'light';
   else themeMode = 'auto';
+  writeUiPref('theme_mode', themeMode);
   applyTheme();
 });
 

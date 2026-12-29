@@ -124,45 +124,84 @@ body.zen-mode #bottom-dock {
   flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  max-width: 56vw;
+  gap: 7px;
+  max-width: 54vw;
 }
 
-.top-badge {
+.top-right-stack {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  z-index: 8;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  max-width: 52vw;
+}
+
+.hud-toggle-btn {
+  appearance: none;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 7px;
-  padding: 5px 10px 5px 11px;
-  border-radius: 10px;
+  min-height: 42px;
+  padding: 8px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
   background: var(--surface);
-  border: 1px solid var(--border);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
   color: var(--text);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+  flex-shrink: 0;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.1s ease;
 }
 
-.top-badge .dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--dot);
-  box-shadow: var(--dot-glow);
+html.theme-light .hud-toggle-btn {
+  border-color: rgba(15, 23, 42, 0.18);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.12);
+}
+
+.hud-toggle-btn:active {
+  transform: scale(0.96);
+}
+
+.hud-toggle-btn.is-hidden-mode {
+  background: rgba(62, 142, 255, 0.24);
+  border-color: rgba(62, 142, 255, 0.68);
+}
+
+.hud-toggle-icon {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex-shrink: 0;
 }
 
 .gear-pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 22px;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: 6px;
-  font-size: 11px;
+  min-width: 28px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 9px;
+  font-size: 12px;
   font-weight: 800;
   letter-spacing: 0.5px;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
 }
 
 .gear-pill.gear-p {
@@ -182,7 +221,8 @@ body.zen-mode #bottom-dock {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 10px;
+  min-height: 30px;
+  padding: 5px 11px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -278,17 +318,28 @@ body.zen-mode #bottom-dock {
 .panel-left {
   left: 16px;
   bottom: 16px;
+  align-items: flex-start;
 }
 
 .panel-right {
   right: 16px;
   bottom: 16px;
   display: grid;
-  grid-template-columns: repeat(2, minmax(106px, auto));
+  grid-template-columns: repeat(2, minmax(108px, auto));
   gap: 7px;
 }
 
-/* Sol P/D/Oto Tesla Vites Seçici */
+/* HUD Gizli Modu: Yalnızca Hava/Sokak (#env-badge), Hız/Tabela (#speed-hud), Navigasyon (#nav-hud) ve HUD Aç/Kapa görünür */
+#view-car.hud-hidden .panel-left,
+#view-car.hud-hidden .panel-right,
+#view-car.hud-hidden #gear-badge,
+#view-car.hud-hidden #gps-badge,
+#view-car.hud-hidden .credit-tag {
+  display: none !important;
+}
+
+/* Sol Kamera Seçici & P/D/Oto Tesla Vites Seçici */
+.cam-switch,
 .gear-switch {
   display: flex;
   gap: 4px;
@@ -300,24 +351,27 @@ body.zen-mode #bottom-dock {
   -webkit-backdrop-filter: blur(16px);
 }
 
+.cam-btn,
 .gear-btn {
   appearance: none;
-  min-width: 46px;
-  padding: 9px 12px;
+  min-width: 48px;
+  min-height: 36px;
+  padding: 8px 11px;
   border-radius: 9px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.3px;
+  letter-spacing: 0.2px;
   cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
 }
 
+.cam-btn.active,
 .gear-btn.active {
-  background: rgba(62, 142, 255, 0.22);
-  border-color: rgba(62, 142, 255, 0.55);
+  background: rgba(62, 142, 255, 0.24);
+  border-color: rgba(62, 142, 255, 0.62);
   color: var(--text);
 }
 
@@ -328,8 +382,9 @@ body.zen-mode #bottom-dock {
 
 .chip-btn {
   appearance: none;
-  min-width: 104px;
-  padding: 9px 12px;
+  min-width: 108px;
+  min-height: 42px;
+  padding: 9px 13px;
   border-radius: 11px;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -926,12 +981,15 @@ body.zen-mode #bottom-dock {
     font-size: 36px;
   }
   .chip-btn {
-    padding: 8px 12px;
+    min-height: 38px;
+    padding: 7px 11px;
     font-size: 12px;
   }
+  .cam-btn,
   .gear-btn {
-    padding: 8px 10px;
-    font-size: 12px;
+    min-height: 34px;
+    padding: 7px 9px;
+    font-size: 11px;
   }
   .fart-controls-card {
     gap: 10px;
