@@ -1409,6 +1409,7 @@ jobs:
                               if (members == null) continue;
                               double hM = parsePositiveMeters(tags.optString("height", ""));
                               int lv = (int) Math.round(parsePositiveMeters(tags.optString("building:levels", "")));
+                              String bType = tags.optString("building", "");
                               long relId = el.optLong("id", 0L);
 
                               for (int m = 0; m < members.length() && blds.length() < 450; m++) {
@@ -1422,6 +1423,7 @@ jobs:
                                   bObj.put("id", relId);
                                   if (hM >= 2.0 && hM <= 180.0) bObj.put("h", Math.round(hM * 10.0) / 10.0);
                                   if (lv >= 1 && lv <= 50) bObj.put("lv", lv);
+                                  if (!bType.isEmpty() && !"yes".equals(bType)) bObj.put("t", bType);
                                   bObj.put("p", ring);
                                   blds.put(bObj);
                               }
@@ -1452,8 +1454,10 @@ jobs:
                                   bObj.put("id", el.optLong("id", 0L));
                                   double hM = parsePositiveMeters(tags.optString("height", ""));
                                   int lv = (int) Math.round(parsePositiveMeters(tags.optString("building:levels", "")));
+                                  String bType = tags.optString("building", "");
                                   if (hM >= 2.0 && hM <= 180.0) bObj.put("h", Math.round(hM * 10.0) / 10.0);
                                   if (lv >= 1 && lv <= 50) bObj.put("lv", lv);
+                                  if (!bType.isEmpty() && !"yes".equals(bType)) bObj.put("t", bType);
                                   bObj.put("p", ring);
                                   blds.put(bObj);
                               }
