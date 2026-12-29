@@ -1,21 +1,21 @@
 :root {
-  --bg: #080b10;
-  --surface: rgba(18, 23, 32, 0.86);
-  --surface-solid: #141922;
-  --surface-alt: #1d2430;
-  --border: rgba(255, 255, 255, 0.14);
-  --text: #eef2f7;
-  --muted: #9aa5b5;
-  --credit: rgba(255, 255, 255, 0.38);
-  --dot: #f3f5f8;
-  --dot-glow: 0 0 8px rgba(255, 255, 255, 0.72);
-  --accent: #3b82f6;
+  --bg: #0b0d12;
+  --surface: rgba(16, 19, 26, 0.78);
+  --surface-solid: #12151c;
+  --surface-alt: #1a1f29;
+  --border: rgba(255, 255, 255, 0.11);
+  --text: #f3f5f8;
+  --muted: #8c96a6;
+  --credit: rgba(255, 255, 255, 0.28);
+  --dot: #3e8eff;
+  --dot-glow: 0 0 8px rgba(62, 142, 255, 0.75);
+  --accent: #3e8eff;
   --accent-drive: #22c55e;
   --accent-fire: #f59e0b;
   --accent-fart: #84cc16;
   --danger: #ef4444;
-  --dock-bg: #0d1117;
-  --fart-bg: radial-gradient(circle at 28% 50%, #161d24 0%, #0b0e13 70%);
+  --dock-bg: #090b0f;
+  --fart-bg: radial-gradient(circle at 28% 50%, #141920 0%, #0a0c10 70%);
   --car-outline-fill: #f2f4f7;
   --car-outline-stroke: #e5ebf3;
   --car-glass-fill: #0d131a;
@@ -25,21 +25,21 @@
   --seat-stroke: #64748b;
   --seat-title: #f8fafc;
   --seat-sub: #cbd5e1;
-  --dock-h: 64px;
+  --dock-h: 58px;
 }
 
 html.theme-light {
-  --bg: #d4dde8;
-  --surface: rgba(255, 255, 255, 0.88);
-  --surface-solid: #f4f7fb;
-  --surface-alt: #e4ebf4;
-  --border: rgba(15, 23, 42, 0.16);
-  --text: #0f172a;
-  --muted: #475569;
-  --credit: rgba(15, 23, 42, 0.48);
-  --dot: #1e293b;
+  --bg: #e3e8f0;
+  --surface: rgba(255, 255, 255, 0.82);
+  --surface-solid: #f6f8fb;
+  --surface-alt: #e9eef5;
+  --border: rgba(15, 23, 42, 0.11);
+  --text: #111827;
+  --muted: #526072;
+  --credit: rgba(15, 23, 42, 0.34);
+  --dot: #2563eb;
   --dot-glow: none;
-  --dock-bg: #eef2f7;
+  --dock-bg: #f3f6fa;
   --fart-bg: radial-gradient(circle at 28% 50%, #e7eef7 0%, #d4deeb 72%);
   --car-outline-stroke: #334155;
   --car-glass-fill: #1e293b;
@@ -118,31 +118,35 @@ body.zen-mode #bottom-dock {
 .top-left-stack {
   position: absolute;
   top: 12px;
-  left: 14px;
-  z-index: 5;
+  left: 16px;
+  z-index: 6;
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
+  max-width: 56vw;
 }
 
 .top-badge {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px 6px 13px;
-  border-radius: 999px;
+  gap: 7px;
+  padding: 5px 10px 5px 11px;
+  border-radius: 10px;
   background: var(--surface);
   border: 1px solid var(--border);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
+  letter-spacing: 0.01em;
   color: var(--text);
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
 }
 
 .top-badge .dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--dot);
   box-shadow: var(--dot-glow);
@@ -152,25 +156,25 @@ body.zen-mode #bottom-dock {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 24px;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 999px;
-  font-size: 12px;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11px;
   font-weight: 800;
-  letter-spacing: 0.4px;
+  letter-spacing: 0.5px;
 }
 
 .gear-pill.gear-p {
-  background: rgba(59, 130, 246, 0.24);
+  background: rgba(62, 142, 255, 0.2);
   color: var(--accent);
-  border: 1px solid rgba(59, 130, 246, 0.55);
+  border: 1px solid rgba(62, 142, 255, 0.45);
 }
 
 .gear-pill.gear-d {
-  background: rgba(34, 197, 94, 0.24);
-  color: #16a34a;
-  border: 1px solid rgba(34, 197, 94, 0.55);
+  background: rgba(34, 197, 94, 0.2);
+  color: #22c55e;
+  border: 1px solid rgba(34, 197, 94, 0.45);
 }
 
 .gps-pill {
@@ -178,20 +182,21 @@ body.zen-mode #bottom-dock {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
+  padding: 5px 10px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--muted);
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
 }
 
 .gps-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: #f59e0b;
 }
@@ -205,22 +210,23 @@ body.zen-mode #bottom-dock {
   background: #ef4444;
 }
 
-/* Sürüş Hız Göstergesi */
+/* Tesla Sol Üst Sürüş Hız & Tabela Kümesi */
 .speed-hud {
   position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
+  top: 52px;
+  left: 16px;
+  transform: none;
   z-index: 6;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   align-items: center;
-  min-width: 124px;
-  padding: 8px 20px 6px;
-  border-radius: 18px;
+  gap: 14px;
+  padding: 8px 16px 8px 14px;
+  border-radius: 16px;
   background: var(--surface);
   border: 1px solid var(--border);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   pointer-events: none;
 }
 
@@ -232,35 +238,32 @@ body.zen-mode #bottom-dock {
 }
 
 .speed-value {
-  font-size: 46px;
-  font-weight: 800;
+  font-size: 52px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  letter-spacing: -1.5px;
+  letter-spacing: -2.2px;
   color: var(--text);
 }
 
 .speed-unit {
-  font-size: 13px;
-  font-weight: 700;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
   color: var(--muted);
 }
 
 .speed-sub {
-  margin-top: 2px;
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.7px;
-  color: var(--muted);
+  display: none;
 }
 
 .credit-tag {
   position: absolute;
-  top: 14px;
-  right: 14px;
-  font-size: 10px;
+  bottom: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 9px;
   color: var(--credit);
-  letter-spacing: 0.2px;
+  letter-spacing: 0.3px;
   pointer-events: none;
 }
 
@@ -268,67 +271,75 @@ body.zen-mode #bottom-dock {
   position: absolute;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   z-index: 5;
 }
 
 .panel-left {
-  left: 14px;
+  left: 16px;
   bottom: 16px;
 }
 
 .panel-right {
-  right: 14px;
+  right: 16px;
   bottom: 16px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(106px, auto));
+  gap: 7px;
 }
 
-/* Sol P/D/Oto Seçici */
+/* Sol P/D/Oto Tesla Vites Seçici */
 .gear-switch {
   display: flex;
   gap: 4px;
   padding: 4px;
-  border-radius: 14px;
+  border-radius: 12px;
   background: var(--surface);
   border: 1px solid var(--border);
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
 }
 
 .gear-btn {
   appearance: none;
-  min-width: 48px;
-  padding: 10px 12px;
-  border-radius: 10px;
+  min-width: 46px;
+  padding: 9px 12px;
+  border-radius: 9px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
   font-size: 13px;
-  font-weight: 800;
+  font-weight: 700;
+  letter-spacing: 0.3px;
   cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
 }
 
 .gear-btn.active {
-  background: rgba(59, 130, 246, 0.22);
-  border-color: var(--accent);
+  background: rgba(62, 142, 255, 0.22);
+  border-color: rgba(62, 142, 255, 0.55);
   color: var(--text);
 }
 
 #btn-mode-drive.active {
   background: rgba(34, 197, 94, 0.22);
-  border-color: var(--accent-drive);
+  border-color: rgba(34, 197, 94, 0.55);
 }
 
 .chip-btn {
   appearance: none;
-  min-width: 118px;
-  padding: 10px 14px;
-  border-radius: 12px;
+  min-width: 104px;
+  padding: 9px 12px;
+  border-radius: 11px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
+  letter-spacing: 0.01em;
   cursor: pointer;
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   transition: background 0.16s ease, border-color 0.16s ease, transform 0.1s ease;
 }
 
@@ -337,13 +348,13 @@ body.zen-mode #bottom-dock {
 }
 
 .chip-btn.active {
-  background: rgba(59, 130, 246, 0.22);
-  border-color: var(--accent);
+  background: rgba(62, 142, 255, 0.22);
+  border-color: rgba(62, 142, 255, 0.6);
   color: var(--text);
 }
 
 .chip-btn:disabled {
-  opacity: 0.42;
+  opacity: 0.36;
   pointer-events: none;
 }
 
@@ -826,7 +837,7 @@ body.zen-mode #bottom-dock {
   backdrop-filter: blur(10px);
 }
 
-/* Alt dock */
+/* Tesla Alt Dock */
 .dock {
   position: fixed;
   left: 0;
@@ -842,6 +853,7 @@ body.zen-mode #bottom-dock {
 }
 
 .dock-btn {
+  position: relative;
   appearance: none;
   border: none;
   background: transparent;
@@ -850,15 +862,35 @@ body.zen-mode #bottom-dock {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  font-size: 12px;
+  gap: 3px;
+  font-size: 11px;
   font-weight: 600;
+  letter-spacing: 0.02em;
   cursor: pointer;
 }
 
 .dock-btn.active {
   color: var(--text);
-  background: rgba(128, 140, 160, 0.12);
+  background: transparent;
+}
+
+.dock-btn.active::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 28%;
+  right: 28%;
+  height: 2px;
+  border-radius: 0 0 4px 4px;
+  background: var(--accent);
+}
+
+.dock-btn[data-tab="fireplace"].active::before {
+  background: var(--accent-fire);
+}
+
+.dock-btn[data-tab="fart"].active::before {
+  background: var(--accent-fart);
 }
 
 .dock-btn[data-tab="car"].active .dock-icon {
