@@ -306,6 +306,7 @@ jobs:
 
           import java.io.BufferedOutputStream;
           import java.io.BufferedReader;
+          import java.io.ByteArrayOutputStream;
           import java.io.File;
           import java.io.FileInputStream;
           import java.io.FileOutputStream;
@@ -347,7 +348,7 @@ jobs:
               private static final String KEY_WX_LON = "wx_lon";
               private static final String KEY_NAV_FAVS = "nav_favorites_json";
               private static final String KEY_ACTIVE_ROUTE = "nav_active_route_json";
-              private static final String ROADS_CACHE_FILE = "roads_cache.json";
+              private static final String ROADS_CACHE_FILE = "roads_cache_v2.json";
 
               private static final int PREFERRED_PORT = 28461;
               private static final Object VIDEO_EXTRACT_LOCK = new Object();
@@ -357,8 +358,9 @@ jobs:
               private static final float WEATHER_REFRESH_DIST_M = 5000f;
 
               private static final int OVERPASS_ROAD_RADIUS_M = 400;
-              private static final int OVERPASS_BLD_RADIUS_M = 200;
-              private static final int OVERPASS_DETAIL_RADIUS_M = 180;
+              private static final int OVERPASS_GREEN_RADIUS_M = 280;
+              private static final int OVERPASS_BLD_RADIUS_M = 210;
+              private static final int OVERPASS_DETAIL_RADIUS_M = 190;
               private static final int OVERPASS_COAST_RADIUS_M = 400;
               private static final double OVERPASS_MIN_MOVE_M = 140.0;
               private static final long OVERPASS_COOLDOWN_MS = 15_000L;
@@ -680,12 +682,19 @@ jobs:
                   try {
                       File f = new File(appContext.getCacheDir(), ROADS_CACHE_FILE);
                       if (!f.exists() || f.length() == 0L) return;
-                      byte[] buf = new byte[(int) Math.min(f.length(), 2_000_000L)];
+                      int cap = (int) Math.min(f.length(), 4_000_000L);
+                      ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(cap, 65536));
+                      byte[] chunk = new byte[16384];
                       try (FileInputStream fis = new FileInputStream(f)) {
-                          int n = fis.read(buf);
-                          if (n > 0) {
-                              lastRoadsJson = new String(buf, 0, n, StandardCharsets.UTF_8);
+                          int n;
+                          while ((n = fis.read(chunk)) != -1) {
+                              int allow = cap - baos.size();
+                              if (allow <= 0) break;
+                              baos.write(chunk, 0, Math.min(n, allow));
                           }
+                      }
+                      if (baos.size() > 0) {
+                          lastRoadsJson = new String(baos.toByteArray(), StandardCharsets.UTF_8);
                       }
                   } catch (Exception ignored) {
                   }
@@ -741,6 +750,7 @@ jobs:
                       @Override
                       public void onPageFinished(WebView view, String url) {
                           super.onPageFinished(view, url);
+                          pushUiPrefsToJs();
                           pushGpsToJs(lastKmh, lastFixTimeMs > 0, lastAccuracy);
                           pushPoseToJs();
                           pushCoastToJs();
@@ -1205,8 +1215,14 @@ jobs:
                       try {
                           String ql = String.format(
                                   Locale.US,
-                                  "[out:json][timeout:14];("
+                                  "[out:json][timeout:16];("
                                           + "way(around:%d,%.5f,%.5f)[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$\"];"
+                                          + "way(around:%d,%.5f,%.5f)[\"landuse\"~\"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|cemetery)$\"];"
+                                          + "relation(around:%d,%.5f,%.5f)[\"landuse\"~\"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|cemetery)$\"];"
+                                          + "way(around:%d,%.5f,%.5f)[\"leisure\"~\"^(park|garden|pitch|playground|golf_course|nature_reserve)$\"];"
+                                          + "relation(around:%d,%.5f,%.5f)[\"leisure\"~\"^(park|garden|pitch|playground|golf_course|nature_reserve)$\"];"
+                                          + "way(around:%d,%.5f,%.5f)[\"natural\"~\"^(wood|scrub|grassland|heath)$\"];"
+                                          + "relation(around:%d,%.5f,%.5f)[\"natural\"~\"^(wood|scrub|grassland|heath)$\"];"
                                           + "way(around:%d,%.5f,%.5f)[\"building\"];"
                                           + "relation(around:%d,%.5f,%.5f)[\"building\"];"
                                           + "node(around:%d,%.5f,%.5f)[\"natural\"=\"tree\"];"
@@ -1216,6 +1232,12 @@ jobs:
                                           + "way(around:%d,%.5f,%.5f)[\"natural\"=\"coastline\"];"
                                           + ");out geom;",
                                   OVERPASS_ROAD_RADIUS_M, lat, lon,
+                                  OVERPASS_GREEN_RADIUS_M, lat, lon,
+                                  OVERPASS_GREEN_RADIUS_M, lat, lon,
+                                  OVERPASS_GREEN_RADIUS_M, lat, lon,
+                                  OVERPASS_GREEN_RADIUS_M, lat, lon,
+                                  OVERPASS_GREEN_RADIUS_M, lat, lon,
+                                  OVERPASS_GREEN_RADIUS_M, lat, lon,
                                   OVERPASS_BLD_RADIUS_M, lat, lon,
                                   OVERPASS_BLD_RADIUS_M, lat, lon,
                                   OVERPASS_DETAIL_RADIUS_M, lat, lon,
@@ -1335,33 +1357,134 @@ jobs:
                   }
               }
 
-              private static JSONArray extractRingPoints(JSONArray geom, double scale) {
-                  if (geom == null || geom.length() < 3) return null;
+              private static String classifyGreenKind(JSONObject tags) {
+                  if (tags == null) return null;
+                  String lu = tags.optString("landuse", "").trim().toLowerCase(Locale.US);
+                  String le = tags.optString("leisure", "").trim().toLowerCase(Locale.US);
+                  String na = tags.optString("natural", "").trim().toLowerCase(Locale.US);
+                  if ("forest".equals(lu) || "wood".equals(na)) return "forest";
+                  if ("pitch".equals(le) || "playground".equals(le)) return "pitch";
+                  if ("scrub".equals(na) || "heath".equals(na) || "orchard".equals(lu)) return "scrub";
+                  if ("grass".equals(lu) || "meadow".equals(lu) || "recreation_ground".equals(lu)
+                          || "village_green".equals(lu) || "allotments".equals(lu) || "cemetery".equals(lu)
+                          || "park".equals(le) || "garden".equals(le) || "golf_course".equals(le)
+                          || "nature_reserve".equals(le) || "grassland".equals(na)) {
+                      return "park";
+                  }
+                  return null;
+              }
+
+              private static JSONArray simplifyCoordList(List<double[]> coords, double scale, int maxPts) {
+                  if (coords == null || coords.size() < 3) return null;
                   try {
+                      int n = coords.size();
+                      if (n >= 2 && Math.abs(coords.get(0)[0] - coords.get(n - 1)[0]) < 1.5e-5
+                              && Math.abs(coords.get(0)[1] - coords.get(n - 1)[1]) < 1.5e-5) {
+                          n--;
+                      }
+                      if (n < 3) return null;
+                      double step = n > maxPts ? ((double) n / (double) maxPts) : 1.0;
                       JSONArray pts = new JSONArray();
-                      double firstLat = Double.NaN, firstLon = Double.NaN;
-                      for (int j = 0; j < geom.length(); j++) {
-                          JSONObject p = geom.optJSONObject(j);
-                          if (p == null) continue;
-                          double rawLa = p.optDouble("lat");
-                          double rawLo = p.optDouble("lon");
-                          if (!Double.isFinite(rawLa) || !Double.isFinite(rawLo)) continue;
-                          double la = Math.round(rawLa * scale) / scale;
-                          double lo = Math.round(rawLo * scale) / scale;
-                          if (j == 0) {
-                              firstLat = la;
-                              firstLon = lo;
-                          } else if (j == geom.length() - 1
-                                  && Math.abs(la - firstLat) < 1e-6
-                                  && Math.abs(lo - firstLon) < 1e-6) {
+                      double prevLa = Double.NaN, prevLo = Double.NaN;
+                      for (double idx = 0.0; (int) idx < n && pts.length() < maxPts; idx += step) {
+                          double[] c = coords.get((int) idx);
+                          double la = Math.round(c[0] * scale) / scale;
+                          double lo = Math.round(c[1] * scale) / scale;
+                          if (!Double.isNaN(prevLa) && Math.abs(la - prevLa) < 1e-6 && Math.abs(lo - prevLo) < 1e-6) {
                               continue;
                           }
                           pts.put(new JSONArray().put(la).put(lo));
+                          prevLa = la;
+                          prevLo = lo;
                       }
                       return pts.length() >= 3 ? pts : null;
                   } catch (Exception ignored) {
                       return null;
                   }
+              }
+
+              private static List<double[]> readGeomCoords(JSONArray geom) {
+                  if (geom == null || geom.length() < 2) return null;
+                  List<double[]> list = new ArrayList<>(geom.length());
+                  for (int j = 0; j < geom.length(); j++) {
+                      JSONObject p = geom.optJSONObject(j);
+                      if (p == null) continue;
+                      double la = p.optDouble("lat");
+                      double lo = p.optDouble("lon");
+                      if (Double.isFinite(la) && Double.isFinite(lo)) {
+                          list.add(new double[]{la, lo});
+                      }
+                  }
+                  return list.size() >= 2 ? list : null;
+              }
+
+              private static List<JSONArray> extractRelationOuterRings(JSONArray members, double scale, int maxPts) {
+                  List<JSONArray> out = new ArrayList<>();
+                  if (members == null || members.length() == 0) return out;
+                  try {
+                      List<List<double[]>> openSegs = new ArrayList<>();
+                      for (int m = 0; m < members.length(); m++) {
+                          JSONObject mem = members.optJSONObject(m);
+                          if (mem == null || !"way".equals(mem.optString("type"))) continue;
+                          String role = mem.optString("role", "");
+                          if (!role.isEmpty() && !"outer".equals(role)) continue;
+                          List<double[]> pts = readGeomCoords(mem.optJSONArray("geometry"));
+                          if (pts == null) continue;
+                          double[] first = pts.get(0);
+                          double[] last = pts.get(pts.size() - 1);
+                          if (pts.size() >= 4 && Math.hypot(first[0] - last[0], first[1] - last[1]) < 2.0e-5) {
+                              JSONArray ring = simplifyCoordList(pts, scale, maxPts);
+                              if (ring != null) out.add(ring);
+                          } else {
+                              openSegs.add(pts);
+                          }
+                      }
+                      boolean[] used = new boolean[openSegs.size()];
+                      for (int i = 0; i < openSegs.size() && out.size() < 12; i++) {
+                          if (used[i]) continue;
+                          used[i] = true;
+                          List<double[]> chain = new ArrayList<>(openSegs.get(i));
+                          boolean extended = true;
+                          while (extended && chain.size() < 1200) {
+                              extended = false;
+                              double[] tail = chain.get(chain.size() - 1);
+                              double[] head = chain.get(0);
+                              if (chain.size() >= 4 && Math.hypot(head[0] - tail[0], head[1] - tail[1]) < 2.5e-5) {
+                                  break;
+                              }
+                              for (int k = 0; k < openSegs.size(); k++) {
+                                  if (used[k]) continue;
+                                  List<double[]> cand = openSegs.get(k);
+                                  double[] cf = cand.get(0);
+                                  double[] cl = cand.get(cand.size() - 1);
+                                  if (Math.hypot(tail[0] - cf[0], tail[1] - cf[1]) < 2.5e-5) {
+                                      for (int q = 1; q < cand.size(); q++) chain.add(cand.get(q));
+                                      used[k] = true;
+                                      extended = true;
+                                      break;
+                                  } else if (Math.hypot(tail[0] - cl[0], tail[1] - cl[1]) < 2.5e-5) {
+                                      for (int q = cand.size() - 2; q >= 0; q--) chain.add(cand.get(q));
+                                      used[k] = true;
+                                      extended = true;
+                                      break;
+                                  }
+                              }
+                          }
+                          double[] head = chain.get(0);
+                          double[] tail = chain.get(chain.size() - 1);
+                          if (chain.size() >= 4 && Math.hypot(head[0] - tail[0], head[1] - tail[1]) < 5.0e-5) {
+                              JSONArray ring = simplifyCoordList(chain, scale, maxPts);
+                              if (ring != null) out.add(ring);
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return out;
+              }
+
+              private static JSONArray extractRingPoints(JSONArray geom, double scale) {
+                  List<double[]> coords = readGeomCoords(geom);
+                  return coords != null ? simplifyCoordList(coords, scale, 120) : null;
               }
 
               private String compactOverpassRoads(String rawJson, double centerLat, double centerLon) {
@@ -1372,6 +1495,7 @@ jobs:
 
                       JSONArray ways = new JSONArray();
                       JSONArray blds = new JSONArray();
+                      JSONArray greens = new JSONArray();
                       JSONArray trees = new JSONArray();
                       JSONArray lamps = new JSONArray();
                       JSONArray signals = new JSONArray();
@@ -1404,28 +1528,38 @@ jobs:
                           }
 
                           if ("relation".equals(type)) {
-                              if (tags == null || !tags.has("building") || blds.length() >= 450) continue;
+                              if (tags == null) continue;
+                              long relId = el.optLong("id", 0L);
                               JSONArray members = el.optJSONArray("members");
                               if (members == null) continue;
-                              double hM = parsePositiveMeters(tags.optString("height", ""));
-                              int lv = (int) Math.round(parsePositiveMeters(tags.optString("building:levels", "")));
-                              String bType = tags.optString("building", "");
-                              long relId = el.optLong("id", 0L);
 
-                              for (int m = 0; m < members.length() && blds.length() < 450; m++) {
-                                  JSONObject mem = members.optJSONObject(m);
-                                  if (mem == null || !"way".equals(mem.optString("type"))) continue;
-                                  String role = mem.optString("role", "");
-                                  if (!role.isEmpty() && !"outer".equals(role)) continue;
-                                  JSONArray ring = extractRingPoints(mem.optJSONArray("geometry"), 100000.0);
-                                  if (ring == null) continue;
-                                  JSONObject bObj = new JSONObject();
-                                  bObj.put("id", relId);
-                                  if (hM >= 2.0 && hM <= 180.0) bObj.put("h", Math.round(hM * 10.0) / 10.0);
-                                  if (lv >= 1 && lv <= 50) bObj.put("lv", lv);
-                                  if (!bType.isEmpty() && !"yes".equals(bType)) bObj.put("t", bType);
-                                  bObj.put("p", ring);
-                                  blds.put(bObj);
+                              if (tags.has("building") && blds.length() < 450) {
+                                  double hM = parsePositiveMeters(tags.optString("height", ""));
+                                  int lv = (int) Math.round(parsePositiveMeters(tags.optString("building:levels", "")));
+                                  String bType = tags.optString("building", "");
+                                  List<JSONArray> rings = extractRelationOuterRings(members, 100000.0, 110);
+                                  for (int r = 0; r < rings.size() && blds.length() < 450; r++) {
+                                      JSONObject bObj = new JSONObject();
+                                      bObj.put("id", relId);
+                                      if (hM >= 2.0 && hM <= 180.0) bObj.put("h", Math.round(hM * 10.0) / 10.0);
+                                      if (lv >= 1 && lv <= 50) bObj.put("lv", lv);
+                                      if (!bType.isEmpty() && !"yes".equals(bType)) bObj.put("t", bType);
+                                      bObj.put("p", rings.get(r));
+                                      blds.put(bObj);
+                                  }
+                                  continue;
+                              }
+
+                              String gKind = classifyGreenKind(tags);
+                              if (gKind != null && greens.length() < 140) {
+                                  List<JSONArray> rings = extractRelationOuterRings(members, 100000.0, 96);
+                                  for (int r = 0; r < rings.size() && greens.length() < 140; r++) {
+                                      JSONObject gObj = new JSONObject();
+                                      gObj.put("id", relId);
+                                      gObj.put("k", gKind);
+                                      gObj.put("p", rings.get(r));
+                                      greens.put(gObj);
+                                  }
                               }
                               continue;
                           }
@@ -1439,9 +1573,12 @@ jobs:
                               for (int j = 0; j < geom.length(); j++) {
                                   JSONObject p = geom.optJSONObject(j);
                                   if (p == null) continue;
+                                  double rawLa = p.optDouble("lat");
+                                  double rawLo = p.optDouble("lon");
+                                  if (!Double.isFinite(rawLa) || !Double.isFinite(rawLo)) continue;
                                   cPts.put(new JSONArray()
-                                          .put(Math.round(p.optDouble("lat") * 100000.0) / 100000.0)
-                                          .put(Math.round(p.optDouble("lon") * 100000.0) / 100000.0));
+                                          .put(Math.round(rawLa * 100000.0) / 100000.0)
+                                          .put(Math.round(rawLo * 100000.0) / 100000.0));
                               }
                               if (cPts.length() >= 2) coast.put(cPts);
                               continue;
@@ -1464,6 +1601,22 @@ jobs:
                               continue;
                           }
 
+                          if (tags != null && !tags.has("highway") && greens.length() < 140) {
+                              String gKind = classifyGreenKind(tags);
+                              if (gKind != null) {
+                                  List<double[]> gCoords = readGeomCoords(geom);
+                                  JSONArray ring = gCoords != null ? simplifyCoordList(gCoords, 100000.0, 96) : null;
+                                  if (ring != null) {
+                                      JSONObject gObj = new JSONObject();
+                                      gObj.put("id", el.optLong("id", 0L));
+                                      gObj.put("k", gKind);
+                                      gObj.put("p", ring);
+                                      greens.put(gObj);
+                                  }
+                                  continue;
+                              }
+                          }
+
                           if (tags == null || !tags.has("highway")) continue;
 
                           String hw = tags.optString("highway", "residential");
@@ -1478,18 +1631,25 @@ jobs:
                               widthM = parsePositiveMeters(tags.optString("width:carriageway", ""));
                           }
 
+                          String junc = tags.optString("junction", "").trim().toLowerCase(Locale.US);
+                          int rbFlag = ("roundabout".equals(junc) || "circular".equals(junc)) ? 1 : 0;
+
                           int oneway = 0;
                           String ow = tags.optString("oneway", "no");
                           if ("yes".equals(ow) || "1".equals(ow) || "true".equals(ow)) oneway = 1;
                           else if ("-1".equals(ow)) oneway = -1;
+                          else if (rbFlag == 1 && !"no".equals(ow) && !"false".equals(ow) && !"0".equals(ow)) oneway = 1;
 
                           JSONArray pts = new JSONArray();
                           for (int j = 0; j < geom.length(); j++) {
                               JSONObject p = geom.optJSONObject(j);
                               if (p == null) continue;
+                              double rawLa = p.optDouble("lat");
+                              double rawLo = p.optDouble("lon");
+                              if (!Double.isFinite(rawLa) || !Double.isFinite(rawLo)) continue;
                               pts.put(new JSONArray()
-                                      .put(Math.round(p.optDouble("lat") * 1000000.0) / 1000000.0)
-                                      .put(Math.round(p.optDouble("lon") * 1000000.0) / 1000000.0));
+                                      .put(Math.round(rawLa * 1000000.0) / 1000000.0)
+                                      .put(Math.round(rawLo * 1000000.0) / 1000000.0));
                           }
                           if (pts.length() < 2) continue;
 
@@ -1506,6 +1666,9 @@ jobs:
                           else if (layerVal >= 1) bridgeFlag = 1;
                           else if (layerVal <= -1) bridgeFlag = -1;
 
+                          String turnLanes = tags.optString("turn:lanes",
+                                  tags.optString("turn:lanes:forward", tags.optString("turn", ""))).trim();
+
                           JSONObject way = new JSONObject();
                           way.put("id", el.optLong("id", 0L));
                           way.put("h", hw);
@@ -1516,6 +1679,8 @@ jobs:
                           }
                           if (maxSpeed > 0) way.put("ms", maxSpeed);
                           if (bridgeFlag != 0) way.put("br", bridgeFlag);
+                          if (rbFlag == 1) way.put("jb", 1);
+                          if (!turnLanes.isEmpty() && turnLanes.length() <= 64) way.put("tl", turnLanes);
                           way.put("o", oneway);
                           way.put("p", pts);
                           ways.put(way);
@@ -1527,6 +1692,7 @@ jobs:
                       out.put("ts", System.currentTimeMillis());
                       out.put("ways", ways);
                       if (blds.length() > 0) out.put("blds", blds);
+                      if (greens.length() > 0) out.put("greens", greens);
                       if (trees.length() > 0) out.put("trees", trees);
                       if (lamps.length() > 0) out.put("lamps", lamps);
                       if (signals.length() > 0) out.put("signals", signals);
@@ -1861,10 +2027,26 @@ jobs:
                   }
               }
 
+              private void pushUiPrefsToJs() {
+                  try {
+                      JSONObject obj = new JSONObject();
+                      String[] keys = {"xmas_mode", "road_mode", "hud_hidden", "drive_cam_style", "theme_mode"};
+                      for (String k : keys) {
+                          String v = prefs.getString("uipref_" + k, null);
+                          if (v != null) obj.put(k, v);
+                      }
+                      if (obj.length() > 0) {
+                          evalJs("if(window.__onUiPrefsSync)window.__onUiPrefsSync(" + obj.toString() + ");");
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+
               public void onResume() {
                   if (webView != null) webView.onResume();
                   if (hasFineLocation()) startGpsUpdates();
                   else if (hasAnyLocation()) seedEnvFromCoarseLocation();
+                  pushUiPrefsToJs();
                   pushCoastToJs();
                   pushWeatherToJs();
                   pushRoadsToJs();
@@ -1950,6 +2132,18 @@ jobs:
                   @JavascriptInterface
                   public String getNavFavorites() {
                       return prefs.getString(KEY_NAV_FAVS, "");
+                  }
+
+                  @JavascriptInterface
+                  public void saveUiPref(String key, String val) {
+                      if (key == null || key.isEmpty() || key.length() > 32 || val == null) return;
+                      prefs.edit().putString("uipref_" + key, val).apply();
+                  }
+
+                  @JavascriptInterface
+                  public String getUiPref(String key, String defVal) {
+                      if (key == null || key.isEmpty()) return defVal != null ? defVal : "";
+                      return prefs.getString("uipref_" + key, defVal != null ? defVal : "");
                   }
               }
 
