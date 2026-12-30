@@ -127,6 +127,22 @@ export function indexRoadGeometry(osmSegments, osmWays, osmSegmentCells, osmExit
 }
 
 // Offsets in this layout are positive to the right of the mapped way direction.
+export function parseRoadSpeed(value) {
+  const text = String(value ?? '').trim().toLowerCase();
+  if (text === 'tr:urban') return 50;
+  const match = /^(\d{1,3})\s*(km\/h|kmh|kph|mph)?$/.exec(text);
+  if (!match) return 0;
+  const speed = Math.round(Number(match[1]) * (match[2] === 'mph' ? 1.609344 : 1));
+  return speed >= 5 && speed <= 160 ? speed : 0;
+}
+
+export function estimatedRoadSpeed(highway) {
+  if (/^(motorway|trunk)$/.test(highway)) return 90;
+  if (highway === 'service' || highway === 'living_street') return 20;
+  if (highway === 'residential' || highway === 'unclassified' || highway?.endsWith('_link')) return 30;
+  return 50;
+}
+
 export function laneLayout(halfWidth, lanes, oneway, forwardLanes = 0) {
   const width = 2 * halfWidth / lanes;
   const forward = oneway ? lanes : Math.min(lanes - 1, forwardLanes || Math.ceil(lanes / 2));

@@ -1,5 +1,6 @@
 import { VectorTile, classifyRings } from '@mapbox/vector-tile';
 import Pbf from 'pbf';
+import { parseRoadSpeed } from './road-geometry.mjs';
 
 const TILE_ROOT = 'https://tiles.openfreemap.org/planet';
 const ROAD_RADIUS = 400;
@@ -74,7 +75,7 @@ export function decodeRoadTiles(tiles, lat, lon) {
         const feature = layer.feature(i);
         if (feature.type !== 3) continue;
         const kind = feature.properties.class;
-        if (!isWater && name !== 'park' && !/^(park|forest|wood|grass|grassland|garden|meadow|scrub|pitch|recreation_ground|village_green|orchard|cemetery)$/.test(kind)) continue;
+        if (!isWater && name !== 'park' && !/^(park|forest|wood|grass|grassland|garden|meadow|scrub|pitch|recreation_ground|village_green|orchard|cemetery|allotments|nature_reserve|playground|golf_course)$/.test(kind)) continue;
         for (const polygon of classifyRings(feature.loadGeometry())) {
           if (target.length >= limit) break;
           const toGps = (ring) => ring.map((point) => gpsPoint(tile, point, feature.extent));
@@ -113,7 +114,7 @@ export function decodeRoadTiles(tiles, lat, lon) {
           l: /^[1-8]$/.test(props.lanes) ? Number(props.lanes) : 0,
           lf: Number(props['lanes:forward']) || 0,
           lb: Number(props['lanes:backward']) || 0,
-          ms: /^[0-9]{1,3}$/.test(props.maxspeed) && +props.maxspeed >= 5 && +props.maxspeed <= 160 ? +props.maxspeed : 0,
+          ms: parseRoadSpeed(props.maxspeed),
           tl: props['turn:lanes'] || '',
           ...(roundabout ? { jb: 1 } : {}) });
       }
