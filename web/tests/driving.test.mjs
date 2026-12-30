@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRouteTracker } from '../navigation.mjs';
 import { autoGearTarget, exceedsSpeedLimit, classifyGpsFix } from '../gps.mjs';
-import { laneCenters, laneLayout, sampleDrivingCurve, dampHeading, roadChains, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from '../road-geometry.mjs';
+import { parseRoadSpeed, estimatedRoadSpeed, laneCenters, laneLayout, sampleDrivingCurve, dampHeading, roadChains, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from '../road-geometry.mjs';
 
 const m = 111320;
 const point = (e, n) => [n / m, e / m];
@@ -192,4 +192,11 @@ test('lane curve is continuous across a right turn and heading damping wraps cor
   assert.ok(target < 1 || target > 359);
   const split = dampHeading(dampHeading(359,1,0.05),1,0.05);
   assert.ok(Math.abs(split-target)<1e-9);
+});
+
+test('speed limits accept Turkish urban tags and common numeric formats', () => {
+  for (const value of ['50', '50 km/h', 'TR:urban', 50]) assert.equal(parseRoadSpeed(value), 50);
+  assert.equal(parseRoadSpeed('30 mph'), 48);
+  assert.equal(parseRoadSpeed('signals'), 0);
+  assert.ok(estimatedRoadSpeed('motorway') > estimatedRoadSpeed('residential'));
 });
