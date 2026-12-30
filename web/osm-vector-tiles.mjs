@@ -6,8 +6,9 @@ const ROAD_RADIUS = 400;
 const BUILDING_RADIUS = 230;
 const roadClasses = {
   motorway: 'motorway', trunk: 'trunk', primary: 'primary', secondary: 'secondary',
-  tertiary: 'tertiary', minor: 'residential'
+  tertiary: 'tertiary', minor: 'residential', service: 'service'
 };
+const excludedSubtypes = /^(driveway|parking_aisle|drive-through|emergency_access|track|path|pedestrian|footway|steps|cycleway)$/;
 let index;
 const cache = new Map();
 
@@ -91,8 +92,10 @@ export function decodeRoadTiles(tiles, lat, lon) {
     for (let i = 0; i < (transport?.length || 0); i++) {
       const feature = transport.feature(i);
       const props = feature.properties;
+      if (feature.type !== 2 || props.indoor === 1 || excludedSubtypes.test(props.service)
+          || excludedSubtypes.test(props.subclass)) continue;
       const hw = roadClasses[props.class];
-      if (!hw || feature.type !== 2 || props.indoor === 1 || props.service || /^(alley|driveway|parking_aisle|service|track|path|pedestrian|footway|steps)$/.test(props.subclass)) continue;
+      if (!hw) continue;
       for (const line of feature.loadGeometry()) {
         const p = line.map((point) => gpsPoint(tile, point, feature.extent));
         if (p.length < 2 || !intersects(p, roadBounds)) continue;
@@ -102,7 +105,9 @@ export function decodeRoadTiles(tiles, lat, lon) {
         const ramp = Number(props.ramp) === 1 && /^(motorway|trunk|primary|secondary|tertiary)$/.test(hw);
         const br = props.brunnel === 'bridge' ? 1 : props.brunnel === 'tunnel' ? -1 : 0;
         const o = props.oneway === 'yes' ? 1 : Number(props.oneway) === -1 ? -1 : Number(props.oneway) === 1 ? 1 : 0;
-        ways.push({ id: ways.length + 1, h: ramp ? hw + '_link' : hw, o, br, p });
+        const roundabout = props.junction === 'roundabout' || props.junction === 'circular';
+        ways.push({ id: ways.length + 1, h: ramp ? hw + '_link' : hw, o, br, p,
+          ...(roundabout ? { jb: 1 } : {}) });
       }
     }
     const buildings = model.layers.building;
