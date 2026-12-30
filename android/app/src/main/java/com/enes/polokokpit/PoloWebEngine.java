@@ -1651,6 +1651,10 @@ public class PoloWebEngine implements LocationListener {
                 if ("driveway".equals(tags.optString("service"))) way.put("driveway", true);
                 if (!name.isEmpty()) way.put("n", name);
                 if (lanes > 0) way.put("l", lanes);
+                int forwardLanes = tags.optInt("lanes:forward", 0);
+                int backwardLanes = tags.optInt("lanes:backward", 0);
+                if (forwardLanes > 0 && forwardLanes < 8) way.put("lf", forwardLanes);
+                if (backwardLanes > 0 && backwardLanes < 8) way.put("lb", backwardLanes);
                 if (widthM >= 1.8 && widthM <= 40.0) {
                     way.put("w", Math.round(widthM * 10.0) / 10.0);
                 }
