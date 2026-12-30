@@ -85,6 +85,9 @@ public class PoloWebEngine implements LocationListener {
     private static final long WEATHER_RETRY_MS = 2L * 60L * 1000L;
     private static final float WEATHER_REFRESH_DIST_M = 5000f;
 
+    private static final String DRIVING_CLASSES =
+            "^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$";
+    private static final java.util.regex.Pattern DRIVING_ROAD = java.util.regex.Pattern.compile(DRIVING_CLASSES);
     private static final int OVERPASS_ROAD_RADIUS_M = 400;
     private static final int OVERPASS_GREEN_RADIUS_M = 280;
     private static final int OVERPASS_BLD_RADIUS_M = 210;
@@ -326,7 +329,8 @@ public class PoloWebEngine implements LocationListener {
     private volatile double roadTargetLat = Double.NaN;
     private volatile double roadTargetLon = Double.NaN;
     private boolean roadRequestsActive;
-    private long lastMockFixMs;
+    private long nextGpsRestartMs;
+    private int surfaceTop;
     private boolean poseMock;
     private String roadLoadState = "waiting";
     private final Runnable retryRoads = () -> fetchOverpassRoadsIfNeeded(roadTargetLat, roadTargetLon);
@@ -348,6 +352,8 @@ public class PoloWebEngine implements LocationListener {
         public void onLocationChanged(Location location) {
             if (location == null) return;
             float acc = location.hasAccuracy() ? location.getAccuracy() : 999f;
+            if (poseMock && !location.isFromMockProvider() && !LocationManager.GPS_PROVIDER.equals(location.getProvider())
+                    && System.currentTimeMillis() - lastFixTimeMs < 5000L) return;
             if (location.isFromMockProvider() || (acc <= 25f && (System.currentTimeMillis() - lastFixTimeMs) > 600L)) {
                 handleLocation(location);
             }
@@ -394,6 +400,11 @@ public class PoloWebEngine implements LocationListener {
                 pushGpsToJs(0.0, false, 0f);
             } else if (!hasFineLocation()) {
                 pushGpsToJs(0.0, false, 0f);
+            }
+            long now = System.currentTimeMillis();
+            if (roadRequestsActive && hasFineLocation() && age > 5500 && now >= nextGpsRestartMs) {
+                stopGpsUpdates();
+                startGpsUpdates();
             }
             mainHandler.postDelayed(this, 1500);
         }
@@ -534,6 +545,7 @@ public class PoloWebEngine implements LocationListener {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 if (!entryUrl.equals(url)) return;
+                setSurfaceTop(surfaceTop);
                 sentRoadsJson = null;
                 pushUiPrefsToJs();
                 pushGpsToJs(lastKmh, lastFixTimeMs > 0, lastAccuracy);
@@ -572,6 +584,11 @@ public class PoloWebEngine implements LocationListener {
                 + "document.body&&document.body.classList.toggle('dark'," + isDark + ");"
                 + "document.body&&document.body.classList.toggle('light'," + (!isDark) + ");}";
         evalJs(js);
+    }
+
+    public void setSurfaceTop(int pixels) {
+        surfaceTop = pixels;
+        evalJs("document.documentElement.style.setProperty('--host-top', (" + pixels + " / window.devicePixelRatio) + 'px')");
     }
 
     public void evalJs(String js) {
@@ -616,7 +633,7 @@ public class PoloWebEngine implements LocationListener {
         if (locationManager == null || !hasAnyLocation()) return;
         try {
             Location net = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
-            if (net != null) {
+            if (net != null && System.currentTimeMillis() - lastFixTimeMs > 5000L) {
                 updateEnvFromLocation(net, false);
             }
             if (!netListening && locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
@@ -640,6 +657,7 @@ public class PoloWebEngine implements LocationListener {
             if (hasAnyLocation()) seedEnvFromCoarseLocation();
             return;
         }
+        nextGpsRestartMs = System.currentTimeMillis() + 12000L;
         if (!gpsListening) {
             try {
                 if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
@@ -653,7 +671,7 @@ public class PoloWebEngine implements LocationListener {
                     gpsListening = true;
                     Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
                     if (last != null) {
-                        if (System.currentTimeMillis() - last.getTime() < 8000L) {
+                        if (!last.isFromMockProvider() && System.currentTimeMillis() - last.getTime() < 5000L) {
                             handleLocation(last);
                         }
                     }
@@ -711,16 +729,17 @@ public class PoloWebEngine implements LocationListener {
         if (loc == null) return;
         long now = System.currentTimeMillis();
         boolean mock = loc.isFromMockProvider();
-        if (!mock && now - lastMockFixMs < 15000L) return;
-        long timestamp = mock ? now : loc.getTime();
-        if (timestamp <= lastFixTimeMs || now - timestamp > 5000L || timestamp > now + 1000L) return;
-        if (mock) lastMockFixMs = now;
-        updateEnvFromLocation(loc, true);
-
+        long timestamp = loc.getTime();
+        if (now - timestamp > 5000L || timestamp > now + 1000L || timestamp <= lastFixTimeMs) return;
         float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
         if (mock) acc = Math.min(acc, 25f);
         if (acc > 30f) return;
+        if (poseMock != mock || timestamp - lastFixTimeMs > 5500L) {
+            hasPrevHeadingLoc = false;
+            lastHeadingDeg = Double.NaN;
+        }
         poseMock = mock;
+        updateEnvFromLocation(loc, true);
 
         double kmh = loc.hasSpeed() ? Math.max(0.0, loc.getSpeed() * 3.6) : 0.0;
         lastLat = loc.getLatitude();
@@ -741,15 +760,15 @@ public class PoloWebEngine implements LocationListener {
         float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
         double lat = loc.getLatitude();
         double lon = loc.getLongitude();
-        if (!isGpsSource && System.currentTimeMillis() - lastMockFixMs < 15000L) return;
+        if (!isGpsSource && (loc.isFromMockProvider() || System.currentTimeMillis() - loc.getTime() > 10000L)) return;
         if (!Double.isFinite(lat) || !Double.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return;
         if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || (isGpsSource && (acc <= 35f || loc.isFromMockProvider()))) {
             lastLat = lat;
             lastLon = lon;
         }
 
-        if (isGpsSource && acc <= 45f) {
-            if (loc.hasBearing() && loc.getSpeed() >= 1.2f) {
+        if (isGpsSource && (acc <= 45f || loc.isFromMockProvider())) {
+            if (loc.hasBearing() && (loc.getSpeed() >= 1.2f || loc.isFromMockProvider())) {
                 lastHeadingDeg = normalizeBearing(loc.getBearing());
                 prevHeadingLat = lat;
                 prevHeadingLon = lon;
@@ -768,7 +787,7 @@ public class PoloWebEngine implements LocationListener {
             }
         }
 
-        if (acc <= 180f) {
+        if (acc <= 180f || loc.isFromMockProvider()) {
             CoastSegment bestSeg = null;
             double bestDist = Double.MAX_VALUE;
             double bestSegBearing = 0.0;
@@ -1054,7 +1073,7 @@ public class PoloWebEngine implements LocationListener {
             String ql = String.format(
                     Locale.US,
                     "[out:json][timeout:10];("
-                            + "way(around:%d,%.5f,%.5f)[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$\"];"
+                            + "way(around:%d,%.5f,%.5f)[\"highway\"~\"" + DRIVING_CLASSES + "\"];"
                             + "way(around:%d,%.5f,%.5f)[\"landuse\"~\"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|cemetery)$\"];"
                             + "relation(around:%d,%.5f,%.5f)[\"landuse\"~\"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|cemetery)$\"];"
                             + "way(around:%d,%.5f,%.5f)[\"leisure\"~\"^(park|garden|pitch|playground|golf_course|nature_reserve)$\"];"
@@ -1085,13 +1104,19 @@ public class PoloWebEngine implements LocationListener {
                     OVERPASS_COAST_RADIUS_M, lat, lon
             );
             String core = String.format(Locale.US,
-                    "[out:json][timeout:8];(way(around:%d,%.5f,%.5f)[highway];"
+                    "[out:json][timeout:8];(way(around:%d,%.5f,%.5f)[highway~\"" + DRIVING_CLASSES + "\"];"
                             + "way(around:%d,%.5f,%.5f)[building];"
                             + "relation(around:%d,%.5f,%.5f)[building];"
+                            + "nwr(around:%d,%.5f,%.5f)[landuse~'^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|cemetery)$'];"
+                            + "nwr(around:%d,%.5f,%.5f)[leisure~'^(park|garden|pitch|playground|golf_course|nature_reserve)$'];"
+                            + "nwr(around:%d,%.5f,%.5f)[natural~'^(wood|scrub|grassland|heath)$'];"
                             + "way(around:%d,%.5f,%.5f)[natural=coastline];);out geom;",
                     OVERPASS_ROAD_RADIUS_M, lat, lon,
                     OVERPASS_BLD_RADIUS_M, lat, lon,
                     OVERPASS_BLD_RADIUS_M, lat, lon,
+                    OVERPASS_GREEN_RADIUS_M, lat, lon,
+                    OVERPASS_GREEN_RADIUS_M, lat, lon,
+                    OVERPASS_GREEN_RADIUS_M, lat, lon,
                     OVERPASS_COAST_RADIUS_M, lat, lon);
             for (int i = 0; i < OVERPASS_ENDPOINTS.length; i++) {
                 if (distanceMeters(lat, lon, roadTargetLat, roadTargetLon) > OVERPASS_ROAD_RADIUS_M) break;
@@ -1473,6 +1498,7 @@ public class PoloWebEngine implements LocationListener {
                 if (tags == null || !tags.has("highway")) continue;
 
                 String hw = tags.optString("highway", "residential");
+                if (!DRIVING_ROAD.matcher(hw).matches()) continue;
                 String name = tags.optString("name", "");
                 int lanes = 0;
                 if (tags.has("lanes")) {
@@ -1516,7 +1542,6 @@ public class PoloWebEngine implements LocationListener {
                 }
                 if (!brTag.isEmpty() && !"no".equals(brTag)) bridgeFlag = 1;
                 else if (!tunTag.isEmpty() && !"no".equals(tunTag)) bridgeFlag = -1;
-                else if (layerVal >= 1) bridgeFlag = 1;
                 else if (layerVal <= -1) bridgeFlag = -1;
 
                 String turnLanes = tags.optString("turn:lanes",
@@ -1874,6 +1899,8 @@ public class PoloWebEngine implements LocationListener {
     @Override
     public void onProviderEnabled(String provider) {
         if (LocationManager.GPS_PROVIDER.equals(provider)) {
+            if (!roadRequestsActive) return;
+            stopGpsUpdates();
             startGpsUpdates();
         }
     }
@@ -1883,6 +1910,8 @@ public class PoloWebEngine implements LocationListener {
         if (LocationManager.GPS_PROVIDER.equals(provider)) {
             lastKmh = 0.0;
             lastFixTimeMs = 0L;
+            hasPrevHeadingLoc = false;
+            lastHeadingDeg = Double.NaN;
             pushGpsToJs(0.0, false, 0f);
             pushPoseToJs();
         }

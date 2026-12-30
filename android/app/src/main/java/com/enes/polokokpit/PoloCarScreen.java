@@ -2,7 +2,6 @@ package com.enes.polokokpit;
 
 import android.app.Presentation;
 import android.content.Context;
-import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
 import android.hardware.display.DisplayManager;
@@ -27,10 +26,8 @@ import androidx.car.app.SurfaceCallback;
 import androidx.car.app.SurfaceContainer;
 import androidx.car.app.model.Action;
 import androidx.car.app.model.ActionStrip;
-import androidx.car.app.model.CarIcon;
 import androidx.car.app.model.Template;
 import androidx.car.app.navigation.model.NavigationTemplate;
-import androidx.core.graphics.drawable.IconCompat;
 import androidx.lifecycle.Lifecycle;
 import androidx.lifecycle.LifecycleEventObserver;
 import androidx.lifecycle.LifecycleOwner;
@@ -39,7 +36,6 @@ import java.util.Locale;
 
 public class PoloCarScreen extends Screen implements SurfaceCallback {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final CarIcon transparentIcon;
 
     private VirtualDisplay virtualDisplay;
     private Presentation presentation;
@@ -69,9 +65,6 @@ public class PoloCarScreen extends Screen implements SurfaceCallback {
 
     public PoloCarScreen(@NonNull CarContext carContext) {
         super(carContext);
-        Bitmap emptyBmp = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888);
-        transparentIcon = new CarIcon.Builder(IconCompat.createWithBitmap(emptyBmp)).build();
-
         carContext.getCarService(AppManager.class).setSurfaceCallback(this);
         getLifecycle().addObserver(new LifecycleEventObserver() {
             @Override
@@ -105,13 +98,15 @@ public class PoloCarScreen extends Screen implements SurfaceCallback {
     @NonNull
     @Override
     public Template onGetTemplate() {
-        Action minimalAction = new Action.Builder()
-                .setIcon(transparentIcon)
-                .setOnClickListener(() -> {})
+        Action hudAction = new Action.Builder()
+                .setTitle("HUD")
+                .setOnClickListener(() -> {
+                    if (webEngine != null) webEngine.evalJs("document.getElementById('btn-hud-toggle')?.click()");
+                })
                 .build();
 
         ActionStrip actionStrip = new ActionStrip.Builder()
-                .addAction(minimalAction)
+                .addAction(hudAction)
                 .build();
 
         ActionStrip mapActionStrip = new ActionStrip.Builder()
@@ -219,12 +214,14 @@ public class PoloCarScreen extends Screen implements SurfaceCallback {
         Rect area = new Rect(0, 0, surfaceWidth, surfaceHeight);
         if (!stableBounds.isEmpty() && !area.intersect(stableBounds)) return;
         if (!visibleBounds.isEmpty() && !area.intersect(visibleBounds)) return;
+        // Extend the scene behind the top action strip, preserving the other host insets.
+        webEngine.setSurfaceTop(visibleBounds.isEmpty() ? area.top : visibleBounds.top);
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) view.getLayoutParams();
         int right = surfaceWidth - area.right;
         int bottom = surfaceHeight - area.bottom;
-        if (params.leftMargin == area.left && params.topMargin == area.top
+        if (params.leftMargin == area.left && params.topMargin == 0
                 && params.rightMargin == right && params.bottomMargin == bottom) return;
-        params.setMargins(area.left, area.top, right, bottom);
+        params.setMargins(area.left, 0, right, bottom);
         view.setLayoutParams(params);
     }
 
