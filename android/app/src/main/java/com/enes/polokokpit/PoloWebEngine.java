@@ -338,6 +338,30 @@ public class PoloWebEngine implements LocationListener {
     private static final Object CACHE_LOCK = new Object();
     private static PoloWebEngine phone, projection;
     private boolean resumed;
+    private boolean simulating;
+    private Location liveLocation;
+    private double savedLat = Double.NaN, savedLon;
+
+    private void endSimulation() {
+        if (!simulating) return;
+        simulating = false;
+        hasPrevHeadingLoc = false;
+        lastHeadingDeg = Double.NaN;
+        roadTargetLat = roadTargetLon = Double.NaN;
+        lastLat = poseLat;
+        lastLon = poseLon;
+        sentRoadsJson = null;
+        setRoadState("waiting");
+        if (liveLocation != null && System.currentTimeMillis() - liveLocation.getTime() <= 5000L) {
+            pushGpsToJs(lastKmh, true, lastAccuracy);
+            pushPoseToJs();
+            updateEnvFromLocation(liveLocation, true);
+        } else {
+            coastActive = false;
+            pushCoastToJs();
+            pushGpsToJs(0, false, 0);
+        }
+    }
     private int surfaceTop;
     private boolean poseMock;
     private String roadLoadState = "waiting";
@@ -557,6 +581,7 @@ public class PoloWebEngine implements LocationListener {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 if (!entryUrl.equals(url)) return;
+                endSimulation();
                 setSurfaceTop(surfaceTop);
                 if (!roadRequestsActive) view.evaluateJavascript("window.__setHostRenderPaused?.(true)", null);
                 sentRoadsJson = null;
@@ -779,8 +804,14 @@ public class PoloWebEngine implements LocationListener {
         poseMock = mock;
 
         double kmh = loc.hasSpeed() ? Math.max(0.0, loc.getSpeed() * 3.6) : 0.0;
-        lastLat = loc.getLatitude();
-        lastLon = loc.getLongitude();
+        liveLocation = new Location(loc);
+        if (!mock && (!Double.isFinite(savedLat) ||
+                distanceMeters(savedLat, savedLon, loc.getLatitude(), loc.getLongitude()) > 100)) {
+            savedLat = loc.getLatitude();
+            savedLon = loc.getLongitude();
+            prefs.edit().putString("uipref_last_real", String.format(Locale.US,
+                    "{\"lat\":%.7f,\"lon\":%.7f}", savedLat, savedLon)).apply();
+        }
         lastKmh = kmh;
         lastAccuracy = acc;
         lastFixTimeMs = timestamp;
@@ -788,6 +819,7 @@ public class PoloWebEngine implements LocationListener {
         poseLon = loc.getLongitude();
         poseBearing = loc.hasBearing() && Float.isFinite(loc.getBearing()) ? normalizeBearing(loc.getBearing()) : -1.0;
         poseBearingAccuracy = loc.hasBearingAccuracy() && Float.isFinite(loc.getBearingAccuracyDegrees()) ? loc.getBearingAccuracyDegrees() : -1f;
+        if (simulating) return;
         pushGpsToJs(kmh, true, acc);
         pushPoseToJs();
         updateEnvFromLocation(loc, true);
@@ -798,7 +830,7 @@ public class PoloWebEngine implements LocationListener {
         float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
         double lat = loc.getLatitude();
         double lon = loc.getLongitude();
-        if (!isGpsSource && (lastFixTimeMs > 0 || loc.isFromMockProvider() || System.currentTimeMillis() - loc.getTime() > 10000L)) return;
+        if (!isGpsSource && (simulating || lastFixTimeMs > 0 || loc.isFromMockProvider() || System.currentTimeMillis() - loc.getTime() > 10000L)) return;
         if (!Double.isFinite(lat) || !Double.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return;
         if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || (isGpsSource && (acc <= 35f || loc.isFromMockProvider()))) {
             lastLat = lat;
@@ -901,7 +933,7 @@ public class PoloWebEngine implements LocationListener {
             }
         }
 
-        fetchWeatherIfNeeded(lat, lon);
+        if (!simulating) fetchWeatherIfNeeded(lat, lon);
         if (loc.isFromMockProvider() || (isGpsSource && acc <= 100f)
                 || (!Double.isFinite(roadTargetLat) && !isGpsSource && acc <= 1500f)) {
             boolean moved = !Double.isFinite(lastSentLat) || distanceMeters(lat, lon, lastSentLat, lastSentLon) >= 20.0;
@@ -1163,7 +1195,7 @@ public class PoloWebEngine implements LocationListener {
                     OVERPASS_GREEN_RADIUS_M, lat, lon,
                     OVERPASS_COAST_RADIUS_M, lat, lon);
             for (int i = 0; i < OVERPASS_ENDPOINTS.length; i++) {
-                if (distanceMeters(lat, lon, roadTargetLat, roadTargetLon) > OVERPASS_ROAD_RADIUS_M) break;
+                if (!Double.isFinite(roadTargetLat) || distanceMeters(lat, lon, roadTargetLat, roadTargetLon) > OVERPASS_ROAD_RADIUS_M) break;
                 String endpoint = OVERPASS_ENDPOINTS[i];
                 HttpURLConnection conn = null;
                 try {
@@ -1212,7 +1244,7 @@ public class PoloWebEngine implements LocationListener {
 
     private void completeRoadRequest(double lat, double lon, String result, boolean rateLimited) {
         overpassFetching.set(false);
-        if (!roadRequestsActive) return;
+        if (!roadRequestsActive || !Double.isFinite(roadTargetLat)) return;
         long now = System.currentTimeMillis();
         if (result == null && rateLimited) roadRateLimitUntilMs = now + OVERPASS_RATE_LIMIT_COOLDOWN_MS;
         double distance = distanceMeters(lat, lon, roadTargetLat, roadTargetLon);
@@ -2120,6 +2152,29 @@ public class PoloWebEngine implements LocationListener {
         @JavascriptInterface
         public void searchPlaces(String query, int requestId) {
             mainHandler.post(() -> searchPlacesAsync(query, requestId));
+        }
+
+        @JavascriptInterface
+        public void simulationPose(double lat, double lon, double heading, double speed) {
+            if (!Double.isFinite(lat) || Math.abs(lat)>90 || !Double.isFinite(lon) || Math.abs(lon)>180
+                    || !Double.isFinite(heading) || !Double.isFinite(speed)) return;
+            mainHandler.post(() -> {
+                if (webView == null) return;
+                simulating = true;
+                Location sample = new Location("simulation");
+                sample.setLatitude(lat);
+                sample.setLongitude(lon);
+                sample.setAccuracy(3);
+                sample.setSpeed((float) speed);
+                sample.setBearing((float) heading);
+                lastHeadingDeg = heading;
+                updateEnvFromLocation(sample, true);
+            });
+        }
+
+        @JavascriptInterface
+        public void stopSimulation() {
+            mainHandler.post(PoloWebEngine.this::endSimulation);
         }
 
         @JavascriptInterface
