@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRouteTracker } from '../navigation.mjs';
-import { classifyGpsFix } from '../gps.mjs';
-import { findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from '../road-geometry.mjs';
+import { autoGearTarget, exceedsSpeedLimit, classifyGpsFix } from '../gps.mjs';
+import { roadChains, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from '../road-geometry.mjs';
 
 const m = 111320;
 const point = (e, n) => [n / m, e / m];
@@ -95,4 +95,76 @@ test('explicit Android mock fix can move to another district without weakening r
   assert.deepEqual(classifyGpsFix({ ...preset, mock: true }, previous, null, 0, 2000, limits),
     { accepted: true, relocated: true });
   assert.equal(classifyGpsFix({ ...preset, timestamp: 1000, mock: true }, previous, null, 0, 2000, limits), null);
+});
+
+test('loss of GPS cannot select park or drive and movement must exceed 3 km/h', () => {
+  assert.equal(autoGearTarget('drive', false, 0), null);
+  assert.equal(autoGearTarget('park', false, 10), null);
+  assert.equal(autoGearTarget('park', true, 3), null);
+  assert.equal(autoGearTarget('park', true, 3.1), 'drive');
+  assert.equal(autoGearTarget('drive', true, 1.6), null);
+  assert.equal(autoGearTarget('drive', true, 0), 'park');
+});
+
+test('overspeed clears for lower speed, lost GPS or unknown speed limit', () => {
+  assert.equal(exceedsSpeedLimit(54, 50, true), true);
+  for (const speed of [50, 20]) assert.equal(exceedsSpeedLimit(speed, 50, true), false);
+  for (const limit of [0, -1, null, NaN]) assert.equal(exceedsSpeedLimit(90, limit, true), false);
+  assert.equal(exceedsSpeedLimit(90, 50, false), false);
+});
+
+test('route reacquires after signal loss even if speed reads zero', () => {
+  const tracker = createRouteTracker({pts: [point(0, 0), point(0, 1000)]});
+  tracker.update(fix(0, 0, 1000), 0);
+  for (let i = 0; i < 3; i++) {
+    const result = tracker.update({...fix(0, 200 + 10*i, 12000 + 1000*i), speedKmh: 0}, 0);
+    assert.equal(result.offRoute, false);
+    assert.ok(Math.abs(result.remDistM - (800 - 10*i)) < 0.1);
+  }
+});
+
+test('long routes render only the nearby section and can jump back on relocation', () => {
+  const tracker = createRouteTracker({pts: Array.from({length: 5001}, (_, i) => point(0, i))});
+  tracker.update(fix(0, 2000, 1000), 0);
+  const range = tracker.visibleRange();
+  assert.ok(range.first >= 1848 && range.last <= 2652 && range.first < 2000 && range.last > 2000);
+  tracker.update({...fix(0, 0, 2000), relocated: true}, 0);
+  assert.equal(tracker.visibleRange().first, 0);
+});
+
+test('campus service roads and through driveways survive, paths and dead ends do not', async () => {
+  const ways = [
+    {h:'service', p:[point(0,0), point(0,20)]},
+    {h:'living_street', p:[point(20,0), point(20,20)]},
+    {h:'service', driveway:true, p:[point(0,20), point(20,20)]},
+    {h:'service', driveway:true, p:[point(0,0), point(-10,0)]},
+    {h:'footway', p:[point(0,0), point(20,0)]}
+  ];
+  const tile = await prepareRoadTile(ways, 0, 0, () => true);
+  assert.deepEqual(tile.rawWaysConverted.map(r => r.wOrder), [0,1,2]);
+});
+
+test('interior and closed-loop junctions respect one-way direction and entry distance', () => {
+  const segs = [0, 1].map(i => ({e0:0, n0:i*20, e1:0, n1:(i+1)*20, len:20, cumStart:i*20, junction:i===1}));
+  const exits = new Map();
+  indexRoadGeometry([], [{segs, oneway:1, isClosedLoop:true}], new Map(), exits, 2.5, 30);
+  const entries = exits.get('0,0').filter(e => e.n === 20);
+  assert.deepEqual(entries.map(e => [e.sign,e.distance]), [[1,20]]);
+});
+
+test('multipart roundabouts close without merging open bridges or reversing source data', () => {
+  const road = (a,b) => ({wayPts:[{e:a,n:0},{e:b,n:0}]});
+  const input = [road(1,2),road(3,2),road(3,1),road(4,5),road(6,5)];
+  const chains = roadChains(input);
+  assert.equal(chains.find(c => c.closed).parts.length,3);
+  assert.equal(chains.find(c => !c.closed).parts.length,2);
+  assert.equal(input[1].wayPts[0].e,3);
+});
+
+test('tight turns tolerate a close segment but reject a distant perpendicular street', () => {
+  const seg = {wayIdx:1,e0:0,n0:0,len:30,ux:0,uz:1,halfW:3,oneway:1,bearingDeg:0};
+  const match = (e,heading) => findRoadMatch([seg],e,10,heading,true,true,null,-1,1,30);
+  assert.ok(match(1,75));
+  assert.equal(match(8,90),null);
+  assert.equal(match(1,180),null);
 });
