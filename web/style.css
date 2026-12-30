@@ -120,7 +120,7 @@ body.dock-idle #app {
 
 .top-left-stack {
   position: absolute;
-  top: 12px;
+  top: calc(12px + var(--host-top, 0px));
   left: 16px;
   z-index: 6;
   display: flex;
@@ -253,7 +253,7 @@ html.theme-light .hud-toggle-btn {
 /* Tesla Sol Üst Sürüş Hız & Tabela Kümesi */
 .speed-hud {
   position: absolute;
-  top: 52px;
+  top: calc(20px + var(--badge-height, 32px) + var(--host-top, 0px));
   left: 16px;
   transform: none;
   z-index: 6;
@@ -806,7 +806,7 @@ html.theme-light .hud-toggle-btn {
 /* Global sayaç ve bildirim */
 .global-timer {
   position: absolute;
-  top: 12px;
+  top: calc(12px + var(--host-top, 0px));
   right: 14px;
   z-index: 20;
   display: inline-flex;

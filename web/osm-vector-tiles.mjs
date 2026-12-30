@@ -8,7 +8,7 @@ const roadClasses = {
   motorway: 'motorway', trunk: 'trunk', primary: 'primary', secondary: 'secondary',
   tertiary: 'tertiary', minor: 'residential', service: 'service'
 };
-const excludedSubtypes = /^(driveway|parking_aisle|drive-through|emergency_access|track|path|pedestrian|footway|steps|cycleway)$/;
+const excludedSubtypes = /^(parking_aisle|drive-through|emergency_access|track|path|pedestrian|footway|steps|cycleway)$/;
 let index;
 const cache = new Map();
 
@@ -84,7 +84,7 @@ export function decodeRoadTiles(tiles, lat, lon) {
           if (seenAreas.has(key)) continue;
           seenAreas.add(key);
           if (isWater) water.push([p, ...polygon.slice(1).map(toGps)]);
-          else greens.push({ p, k: kind === 'wood' ? 'forest' : kind });
+          else greens.push({ p, holes: polygon.slice(1).map(toGps), k: kind === 'wood' ? 'forest' : kind });
         }
       }
     }
@@ -94,7 +94,9 @@ export function decodeRoadTiles(tiles, lat, lon) {
       const props = feature.properties;
       if (feature.type !== 2 || props.indoor === 1 || excludedSubtypes.test(props.service)
           || excludedSubtypes.test(props.subclass)) continue;
-      const hw = roadClasses[props.class];
+      const driveway = props.service === 'driveway' || props.subclass === 'driveway';
+      if (driveway && /^(private|no)$/.test(props.access)) continue;
+      const hw = props.subclass === 'living_street' ? 'living_street' : roadClasses[props.class];
       if (!hw) continue;
       for (const line of feature.loadGeometry()) {
         const p = line.map((point) => gpsPoint(tile, point, feature.extent));
@@ -105,8 +107,12 @@ export function decodeRoadTiles(tiles, lat, lon) {
         const ramp = Number(props.ramp) === 1 && /^(motorway|trunk|primary|secondary|tertiary)$/.test(hw);
         const br = props.brunnel === 'bridge' ? 1 : props.brunnel === 'tunnel' ? -1 : 0;
         const o = props.oneway === 'yes' ? 1 : Number(props.oneway) === -1 ? -1 : Number(props.oneway) === 1 ? 1 : 0;
-        const roundabout = props.junction === 'roundabout' || props.junction === 'circular';
-        ways.push({ id: ways.length + 1, h: ramp ? hw + '_link' : hw, o, br, p,
+        const roundabout = Number(props.roundabout) === 1 || props.junction === 'roundabout' || props.junction === 'circular';
+        ways.push({ id: ways.length + 1, h: ramp ? hw + '_link' : hw, o: roundabout && props.oneway == null ? 1 : o, br, p,
+          driveway, n: props.name || props['name:tr'] || '',
+          l: /^[1-8]$/.test(props.lanes) ? Number(props.lanes) : 0,
+          ms: /^[0-9]{1,3}$/.test(props.maxspeed) && +props.maxspeed >= 5 && +props.maxspeed <= 160 ? +props.maxspeed : 0,
+          tl: props['turn:lanes'] || '',
           ...(roundabout ? { jb: 1 } : {}) });
       }
     }

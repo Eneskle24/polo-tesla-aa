@@ -10,6 +10,7 @@ function nearestProjection(segments, point, start, end, heading = null, expected
   let winner = null;
   for (let i = start; i < end; i++) {
     const s = segments[i];
+    if (bounds && s.start > bounds[1]) break;
     const minT = bounds ? Math.max(0, (bounds[0] - s.start) / s.length) : 0;
     const maxT = bounds ? Math.min(1, (bounds[1] - s.start) / s.length) : 1;
     if (minT > maxT) continue;
@@ -33,15 +34,18 @@ export function createRouteTracker(route) {
   const points = route.pts.filter((p) => p?.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
     .map(([lat, lon]) => project(lat, lon));
   const segments = [];
+  const distances = new Float64Array(points.length);
   let length = 0;
   for (let i = 1; i < points.length; i++) {
     const a = points[i - 1], b = points[i];
     const de = b.e - a.e, dn = b.n - a.n;
     const size = Math.hypot(de, dn);
+    distances[i] = length;
     if (size < 0.05) continue;
     segments.push({ ...a, start: length, length: size, ue: de / size, un: dn / size,
       heading: (Math.atan2(de, dn) * 180 / Math.PI + 360) % 360 });
     length += size;
+    distances[i] = length;
   }
   if (!segments.length) return null;
 
@@ -68,9 +72,27 @@ export function createRouteTracker(route) {
   let current = null, maneuverIndex = 0, latestFix = -Infinity, offRouteFixes = 0, result = null;
 
   return {
+    visibleRange() {
+      const meters = current?.meters || 0;
+      let first = 0, last = points.length - 1;
+      while (first < last) {
+        const mid = (first + last) >>> 1;
+        if (distances[mid] < meters - 150) first = mid + 1;
+        else last = mid;
+      }
+      first = Math.max(0, first - 1);
+      last = first;
+      while (last < points.length - 1 && distances[last] < meters + 650) last++;
+      return { first, last, from: distances[first] / length, to: distances[last] / length,
+        refresh: (distances[last] - 300) / length };
+    },
     update(fix, heading) {
       if (fix.timestamp <= latestFix) return result;
       const dt = Number.isFinite(latestFix) ? Math.max(0, (fix.timestamp - latestFix) / 1000) : 0;
+      if (dt > 5 || fix.relocated) {
+        current = null;
+        maneuverIndex = offRouteFixes = 0;
+      }
       latestFix = fix.timestamp;
       const point = project(fix.lat, fix.lon);
       const allowance = Math.max(45, (fix.speedKmh || 0) / 3.6 * dt + 30);
@@ -96,6 +118,7 @@ export function createRouteTracker(route) {
         distToStep: Math.max(0, (next?.meters ?? length) - traveled),
         remDistM,
         remDurS: Math.max(0, route.durS || 0) * remDistM / length,
+        deviationM: match.distance,
         offRoute: offRouteFixes >= 3,
         arrived: Boolean(current && remDistM < ARRIVAL_M &&
           Math.hypot(point.e - destination.e, point.n - destination.n) < ARRIVAL_M && match.distance < ARRIVAL_M)

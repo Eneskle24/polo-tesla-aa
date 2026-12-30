@@ -3,8 +3,8 @@ import { createBarbiePreset } from './barbie-preset.mjs';
 import { fetchOsmVectorTile } from './osm-vector-tiles.mjs';
 import { connectSeatAudio } from './seat-audio.mjs';
 import { createRouteTracker } from './navigation.mjs';
-import { classifyGpsFix, isGpsRelocation } from './gps.mjs';
-import { addRoadCell, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from './road-geometry.mjs';
+import { autoGearTarget, exceedsSpeedLimit, classifyGpsFix, isGpsRelocation } from './gps.mjs';
+import { roadChains, addRoadCell, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from './road-geometry.mjs';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
@@ -153,9 +153,7 @@ const SNOW_COUNT = 180;
 
 const MANUAL_PREVIEW_SPEED_MPS = 12.0;
 
-const DRIVE_TRIGGER_KMH = 4.0;
-const DRIVE_HOLD_MS = 1200;
-const PARK_TRIGGER_KMH = 1.5;
+const DRIVE_HOLD_MS = 1000;
 const PARK_HOLD_MS = 3000;
 const GPS_STALE_MS = 5000;
 const MAX_GPS_ACCURACY_M = 30;
@@ -181,7 +179,7 @@ const DOCK_IDLE_MS = 2000;
 
 const OSM_MATCH_MAX_DIST_M = 30.0;
 const OSM_CAR_MARGIN_M = 0.92;
-const GPS_ZERO_KMH_THRESHOLD = 2.0;
+const GPS_ZERO_KMH_THRESHOLD = 1.5;
 const OSM_PARKED_MAX_CARS = 152;
 const OSM_TRAFFIC_MAX_CARS = 32;
 const OSM_GREEN_MAX_TREES = 320;
@@ -251,8 +249,7 @@ let gpsKmh = 0;
 let gpsHasFix = false;
 let gpsPermState = 'unknown';
 let gpsLastUpdateMs = 0;
-let moveSinceMs = null;
-let stopSinceMs = null;
+let gearPendingSince = null;
 
 let gpsLat = null;
 let gpsLon = null;
@@ -398,9 +395,9 @@ function getXmasCountdownText() {
 }
 
 function isOsmRoadEffective() {
-  if (!gpsHasFix || roadMode === 'classic' || !osmRoadMesh || !osmData) return false;
-  const lat = osmTargetLat ?? gpsLat;
-  const lon = osmTargetLon ?? gpsLon;
+  if (!acceptedPose || roadMode === 'classic' || !osmRoadMesh || !osmData) return false;
+  const lat = gpsLat ?? osmTargetLat;
+  const lon = gpsLon ?? osmTargetLon;
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return true;
   return !isGpsRelocation({ lat, lon }, osmData, 390);
 }
@@ -784,6 +781,7 @@ let osmRouteMesh = null;
 let osmRouteMat = null;
 let osmRoutePtsEN = [];
 let routeRibbonDistances = [];
+let ribbonWindow = null;
 let routeTracker = null;
 let routeRequestId = 0;
 let pendingRouteRequest = null;
@@ -791,6 +789,7 @@ let placeRequestId = 0;
 let routeFetch, placeFetch;
 let osmRouteLastIdx = 0;
 let osmRouteLastReqMs = 0;
+let lastAutoRerouteMs = -Infinity;
 
 let osmIntersections = [];
 let osmAnchorLat = NaN;
@@ -1265,6 +1264,11 @@ function buildEnvUI() {
   buildNavModal();
 
   if (gpsBadge && gpsBadge.parentElement && !document.getElementById('env-badge')) {
+    if (typeof ResizeObserver === 'function') {
+      new ResizeObserver(([entry]) => {
+        speedHud.style.setProperty('--badge-height', Math.max(32, entry.contentRect.height) + 'px');
+      }).observe(gpsBadge.parentElement);
+    }
     envBadgeEl = document.createElement('button');
     envBadgeEl.type = 'button';
     envBadgeEl.id = 'env-badge';
@@ -1307,6 +1311,9 @@ function buildEnvUI() {
       return btn;
     });
     sec.appendChild(roadRow);
+    const signalNote = document.createElement('small');
+    signalNote.textContent = 'Trafik ışıkları simülasyondur. Gerçek ışık durumunu göstermez.';
+    sec.appendChild(signalNote);
 
     const coastTitle = document.createElement('div');
     coastTitle.className = 'env-config-title';
@@ -1436,30 +1443,18 @@ function setXmasMode(mode) {
   showToast(msg, 1600);
 }
 
-function getDefaultMaxSpeedKmh(hw, lanes) {
-  if (hw === 'motorway') return 120;
-  if (hw === 'trunk') return 80;
-  if (hw === 'primary') return 70;
-  if (hw === 'secondary' || hw === 'tertiary') return 50;
-  if (hw === 'unclassified') return lanes >= 2 ? 50 : 30;
-  if (hw === 'residential') return lanes >= 2 ? 50 : 30;
-  if (hw === 'living_street' || hw === 'service') return 20;
-  if (hw && hw.endsWith('_link')) return 40;
-  return 50;
-}
-
 function updateSpeedLimitHud() {
   if (!speedLimitPillEl) return;
   const showSpeedArea = effectiveGear === 'drive' || hudHidden;
-  const activeLimit = matchedMaxSpeed > 0 ? matchedMaxSpeed : (showSpeedArea ? 50 : 0);
+  const activeLimit = gpsHasFix && isOsmRoadEffective() ? matchedMaxSpeed : 0;
   const show = showSpeedArea && activeLimit > 0;
   speedLimitPillEl.classList.toggle('hidden', !show);
   if (!show) {
     speedLimitPillEl.classList.remove('over');
     return;
   }
-  speedLimitPillEl.textContent = String(activeLimit);
-  const isOver = Number.isFinite(activeLimit) && activeLimit > 0 && gpsHasFix && gpsKmh > activeLimit;
+  if (speedLimitPillEl.textContent !== String(activeLimit)) speedLimitPillEl.textContent = String(activeLimit);
+  const isOver = exceedsSpeedLimit(gpsKmh, activeLimit, gpsHasFix);
   speedLimitPillEl.classList.toggle('over', isOver);
 }
 
@@ -1698,7 +1693,7 @@ window.__onPlaceSearchResults = (list, requestId) => {
 
 function startRouteTo(destLat, destLon, destName) {
   if (!Number.isFinite(destLat) || !Number.isFinite(destLon)) return;
-  if (gpsLat === null || gpsLon === null) {
+  if (!gpsHasFix || gpsLat === null || gpsLon === null) {
     showToast('Rota için GPS konumu bekleniyor', 2000);
     return;
   }
@@ -1774,6 +1769,7 @@ window.__onRouteClear = () => {
   if (pendingRouteRequest !== null) return;
   osmRouteData = null;
   routeTracker = null;
+  ribbonWindow = null;
   osmRoutePtsEN = [];
   routeRibbonDistances = [];
   osmRouteLastIdx = 0;
@@ -1847,7 +1843,10 @@ function buildOsmRouteRibbon() {
 
   if (!osmRouteData || !Array.isArray(osmRouteData.pts) || osmRouteData.pts.length < 2) return;
 
-  const pts = osmRouteData.pts;
+  if (!routeTracker) return;
+  if (acceptedPose && gpsHasFix) routeTracker.update(acceptedPose, hasGpsHeading ? gpsHeadingDeg : null);
+  ribbonWindow = routeTracker.visibleRange();
+  const pts = osmRouteData.pts.slice(ribbonWindow.first, ribbonWindow.last + 1);
   const rawRouteEN = [];
   for (let i = 0; i < pts.length; i++) {
     const [e, n] = latLonToAnchorEN(pts[i][0], pts[i][1]);
@@ -1907,8 +1906,12 @@ function updateOsmRouteProgress() {
   const result = routeTracker.update(acceptedPose, gpsKmh >= HEADING_MIN_KMH && hasGpsHeading ? gpsHeadingDeg : null);
   if (!result) return;
 
-  const newIndex = findRouteRibbonIndex(result.fraction);
-  if (newIndex > osmRouteLastIdx) {
+  if (ribbonWindow && (result.fraction < ribbonWindow.from ||
+      (ribbonWindow.to < 1 && result.fraction >= ribbonWindow.refresh))) buildOsmRouteRibbon();
+  const localFraction = ribbonWindow ? (result.fraction - ribbonWindow.from) /
+    Math.max(1e-9, ribbonWindow.to - ribbonWindow.from) : result.fraction;
+  const newIndex = findRouteRibbonIndex(localFraction);
+  if (newIndex !== osmRouteLastIdx) {
     osmRouteLastIdx = newIndex;
     if (osmRouteMesh?.geometry.index) {
       const totalIndices = osmRouteMesh.geometry.index.count;
@@ -1922,8 +1925,11 @@ function updateOsmRouteProgress() {
     return;
   }
   updateNavHud(result);
-  if (result.offRoute && pendingRouteRequest === null &&
-      Date.now() - osmRouteLastReqMs > 40000 && Number.isFinite(osmRouteData.destLat)) {
+  const now = Date.now();
+  const delay = result.deviationM >= 140 ? 15000 : 25000;
+  if (result.offRoute && pendingRouteRequest === null && now - lastAutoRerouteMs >= 40000 &&
+      now - osmRouteLastReqMs >= delay && Number.isFinite(osmRouteData.destLat)) {
+    lastAutoRerouteMs = now;
     startRouteTo(osmRouteData.destLat, osmRouteData.destLon, osmRouteData.name);
   }
 }
@@ -3134,14 +3140,19 @@ function buildCarSnowOverlay(stage) {
   });
 
   // Tavan kar katmanı
-  const roofPatch = new THREE.Mesh(new THREE.PlaneGeometry(1.16, 1.48), carSnowMat);
+  const roofPatch = new THREE.Mesh(new THREE.PlaneGeometry(1.16, 1.48, 6, 6), carSnowMat);
+  const vertices = roofPatch.geometry.attributes.position;
+  for (let i = 0; i < vertices.count; i++) {
+    vertices.setZ(i, -0.11 * vertices.getX(i) ** 2 - 0.075 * vertices.getY(i) ** 2);
+  }
+  roofPatch.geometry.computeVertexNormals();
   roofPatch.rotation.x = -Math.PI / 2;
   roofPatch.position.set(anchors.roof.x, anchors.roof.y + 0.016, anchors.roof.z - 0.06);
   carSnowGroup.add(roofPatch);
 
   // Kaput kar katmanı (hafif öne eğimli)
   const hoodPatch = new THREE.Mesh(new THREE.PlaneGeometry(1.24, 0.88), carSnowMat);
-  hoodPatch.rotation.x = -Math.PI / 2 + 0.14;
+  hoodPatch.rotation.x = -Math.PI / 2 + anchors.hoodSlope;
   hoodPatch.position.set(anchors.hood.x, anchors.hood.y + 0.022, anchors.hood.z - 0.04);
   carSnowGroup.add(hoodPatch);
 
@@ -3164,6 +3175,7 @@ function syncXmasVisibility() {
   if (xmasFireworks) xmasFireworks.visible = active && !isDrive;
   if (xmasCarGroup) xmasCarGroup.visible = active;
   if (xmasTreeLights) xmasTreeLights.visible = active && !osmOn;
+  if (active && osmOn && !osmRoundaboutXmasGroup) buildOsmRoundaboutXmasTrees();
   if (osmRoundaboutXmasGroup) osmRoundaboutXmasGroup.visible = active && osmOn;
   for (let i = 0; i < xmasLampGroups.length; i++) {
     xmasLampGroups[i].visible = active && !osmOn;
@@ -3875,12 +3887,14 @@ function getSculptedCarGeos() {
 
     const hoodLen = Math.max(0.45, 0.43 * L - cowlZ);
     const hoodSnow = new THREE.BoxGeometry(W * 0.78, 0.045, hoodLen * 0.88);
+    hoodSnow.rotateX(Math.atan2(bodyTop - noseH, 0.46 * L - cowlZ));
     hoodSnow.translate(0, (bodyTop + noseH) * 0.5 + 0.022, cowlZ + hoodLen * 0.48);
     snowParts.push(hoodSnow);
 
     if (!isHatch && !isSuv && !isVan) {
       const trunkLen = Math.max(0.28, Math.abs(-0.46 * L - trunkZ));
       const trunkSnow = new THREE.BoxGeometry(W * 0.76, 0.042, trunkLen * 0.84);
+      trunkSnow.rotateX(-Math.atan2(bodyTop - tailH, trunkLen));
       trunkSnow.translate(0, (bodyTop + tailH) * 0.5 + 0.02, trunkZ - trunkLen * 0.45);
       snowParts.push(trunkSnow);
     }
@@ -4314,10 +4328,11 @@ function pushDashedStripAlongPolyline(pos, idx, vPts, yVals, latOff, halfStripW,
     const cx0 = x0 + nx * latOff, cz0 = z0 + nz * latOff;
     const slope = (yVals[i + 1] - yVals[i]) / segLen;
 
-    let s = 0;
-    while (s < segLen - 0.02) {
+    let s = vPts[i].junction ? 2.5 : 0;
+    const limit = segLen - (vPts[i + 1].junction ? 2.5 : 0);
+    while (s < limit - 0.02) {
       if (phase < dashLen) {
-        const rem = Math.min(dashLen - phase, segLen - s);
+        const rem = Math.min(dashLen - phase, limit - s);
         if (rem >= 0.08) {
           pushStripQuad(pos, idx, cx0 + ux * s, cz0 + uz * s, cx0 + ux * (s + rem), cz0 + uz * (s + rem), nx, nz, halfStripW,
             yVals[i] + slope * s + yLift, yVals[i] + slope * (s + rem) + yLift);
@@ -4326,7 +4341,7 @@ function pushDashedStripAlongPolyline(pos, idx, vPts, yVals, latOff, halfStripW,
         phase += rem;
         if (phase >= period - 0.001) phase = 0;
       } else {
-        const rem = Math.min(period - phase, segLen - s);
+        const rem = Math.min(period - phase, limit - s);
         s += rem;
         phase += rem;
         if (phase >= period - 0.001) phase = 0;
@@ -4401,11 +4416,25 @@ function pushMiteredRibbon(pos, uvs, idx, vPts, yVals, leftOff, rightOff, uvScal
 
   for (let i = 0; i < n - 1; i++) {
     const a = base + i * 2;
+    if (widthSpan < 0.3 && (vPts[i].junction || vPts[i + 1].junction)) {
+      const len = cumLen[i + 1] - cumLen[i];
+      const t0 = vPts[i].junction ? 2.5 / len : 0;
+      const t1 = vPts[i + 1].junction ? 1 - 2.5 / len : 1;
+      if (t1 <= t0) continue;
+      const start = pos.length / 3;
+      for (const t of [t0, t1]) {
+        for (let j = a * 3; j < a * 3 + 6; j++) pos.push(pos[j] + t * (pos[j + 6] - pos[j]));
+      }
+      idx.push(start, start+1, start+2, start+1, start+3, start+2);
+      continue;
+    }
     idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
   }
 }
 
+let sceneryTimer;
 function disposeOsmMeshes() {
+  clearTimeout(sceneryTimer);
   if (!osmWorldGroup) return;
   const disposeMeshGeo = (m) => { if (m) { osmWorldGroup.remove(m); if (m.geometry) m.geometry.dispose(); } };
   disposeMeshGeo(osmSidewalkMesh); osmSidewalkMesh = null;
@@ -4451,6 +4480,7 @@ function disposeOsmMeshes() {
   disposeInst(osmSignalGreenInst); osmSignalGreenInst = null;
   disposeMeshGeo(osmRouteMesh); osmRouteMesh = null;
   if (osmRoundaboutXmasGroup) {
+    osmRoundaboutXmasGroup.children.forEach(mesh => mesh.dispose());
     osmWorldGroup.remove(osmRoundaboutXmasGroup);
     osmRoundaboutXmasGroup = null;
   }
@@ -4480,6 +4510,7 @@ function isPointInPolygonRing(e, n, ring) {
 }
 
 function isPointInOsmSea(e, n, segments = osmSeaSegs) {
+  if (segments.water?.some(poly => containsArea(poly, e, n))) return true;
   if (!segments.length) return false;
   let bestDist = Infinity;
   let bestSigned = -1;
@@ -4531,12 +4562,17 @@ function isPointInOsmBuilding(e, n, margin = 0, cells = osmBuildingCells) {
   return false;
 }
 
+function containsArea(poly, e, n) {
+  return e >= poly.minE && e <= poly.maxE && n >= poly.minN && n <= poly.maxN &&
+    isPointInPolygonRing(e, n, poly.pts) && !poly.holes?.some(hole => isPointInPolygonRing(e, n, hole));
+}
+
 function isPointInOsmGreen(e, n, excludePitchOnly = false) {
   for (let i = 0; i < osmGreenPolys.length; i++) {
     const g = osmGreenPolys[i];
     if (excludePitchOnly && g.kind !== 'pitch') continue;
     if (e < g.minE || e > g.maxE || n < g.minN || n > g.maxN) continue;
-    if (isPointInPolygonRing(e, n, g.pts)) return true;
+    if (containsArea(g, e, n)) return true;
   }
   return false;
 }
@@ -4981,7 +5017,7 @@ function buildOsmGreenAreas(greenList) {
     pitch: { pos: [], uvs: [], idx: [], mat: osmPitchMat }
   };
 
-  const pushPolygonToBucket = (ringEN, kind, yLevel) => {
+  const pushPolygonToBucket = (ringEN, kind, yLevel, holes = []) => {
     const vec2s = ringEN.map((pt) => new THREE.Vector2(-pt.e, -pt.n));
     if (THREE.ShapeUtils.isClockWise(vec2s)) {
       vec2s.reverse();
@@ -4992,8 +5028,11 @@ function buildOsmGreenAreas(greenList) {
 
     const bKey = kind === 'forest' ? 'forest' : (kind === 'pitch' ? 'pitch' : 'park');
     const bk = buckets[bKey];
-    const tris = THREE.ShapeUtils.triangulateShape(vec2s, []);
+    const inner = holes.map(ring => ring.map(p => new THREE.Vector2(-p.e, -p.n)));
+    const tris = THREE.ShapeUtils.triangulateShape(vec2s, inner);
     if (!tris.length) return null;
+    const outer = ringEN;
+    if (holes.length) ringEN = outer.concat(...holes);
 
     const base = bk.pos.length / 3;
     let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
@@ -5013,7 +5052,7 @@ function buildOsmGreenAreas(greenList) {
       if (crossY >= 0) bk.idx.push(base + a, base + b, base + c);
       else bk.idx.push(base + a, base + c, base + b);
     }
-    return { kind, pts: ringEN, minE, maxE, minN, maxN, area };
+    return { kind, pts: outer, holes, minE, maxE, minN, maxN, area };
   };
 
   if (Array.isArray(greenList)) {
@@ -5031,7 +5070,15 @@ function buildOsmGreenAreas(greenList) {
         ringEN.pop();
       }
       if (ringEN.length < 3) continue;
-      const poly = pushPolygonToBucket(ringEN, item.k || 'park', -0.018);
+      const holes = (item.holes || []).map(ring => {
+        const points = ring.map(pair => {
+          const [e, n] = latLonToAnchorEN(...pair);
+          return {e, n};
+        });
+        if (points.length && points[0].e === points.at(-1).e && points[0].n === points.at(-1).n) points.pop();
+        return points;
+      }).filter(ring => ring.length >= 3);
+      const poly = pushPolygonToBucket(ringEN, item.k || 'park', -0.018, holes);
       if (poly) osmGreenPolys.push(poly);
     }
   }
@@ -5465,7 +5512,7 @@ function buildOsmLampsAndGreenTrees(osmTrees, osmLamps) {
         const [e, n] = latLonToAnchorEN(jLat, jLon);
 
         if (e < poly.minE || e > poly.maxE || n < poly.minN || n > poly.maxN) continue;
-        if (!isPointInPolygonRing(e, n, poly.pts)) continue;
+        if (!containsArea(poly, e, n)) continue;
         if (isPointInOsmGreen(e, n, true)) continue;
         if (isPointInOsmSea(e, n) || isPointInOsmBuilding(e, n, 0.8) || isPointOnAnyOsmRoad(e, n, 0.95)) continue;
         if (hasNearbyTree(e, n, isForest ? 22.0 : 34.0)) continue;
@@ -5701,15 +5748,23 @@ function buildOsmParkedAndTraffic() {
   }
 
   if (trafficWays.length > 0) {
-    for (let i = 0; i < OSM_TRAFFIC_MAX_CARS; i++) {
+    const capacity = trafficWays.reduce((sum, way) => sum + Math.max(1, Math.floor(way.totalLen / 26)), 0);
+    for (let i = 0; i < Math.min(capacity, OSM_TRAFFIC_MAX_CARS); i++) {
       const way = trafficWays[i % trafficWays.length];
       const sign = way.oneway === -1 ? -1 : (way.oneway === 1 ? 1 : (i % 2 === 0 ? 1 : -1));
       const corridor = getLaneCorridor(way.segs[0]);
       const laneIdx = i % corridor.centers.length;
       const laneLat = corridor.centers[laneIdx];
       const slotOnWay = Math.floor(i / trafficWays.length);
+      if (slotOnWay >= Math.max(1, Math.floor(way.totalLen / 26))) continue;
       const span = Math.max(12, way.totalLen - 8);
       const startDist = ((slotOnWay * 21.5 + i * 7.3) % span) + 4;
+      const spawnDist = sign === 1 ? startDist : Math.max(4, way.totalLen - startDist);
+      if (way.wayIdx === roadTrack?.wayIdx && sign === roadTrack.sign &&
+          Math.abs(roadTrack.lane - laneLat) < 2.5) continue;
+      const spawn = sampleTrackedWay(way, spawnDist);
+      if (Math.hypot(spawn.e - refE, spawn.n - refN) < 14 ||
+          osmTrafficCars.some(car => Math.hypot(car.e - spawn.e, car.n - spawn.n) < 10)) continue;
       const pIdx = i % profileCount;
       const prof = TRAFFIC_PROFILES[pIdx];
       const colHex = OSM_NEUTRAL_CAR_COLORS[(i * 3 + slotOnWay) % OSM_NEUTRAL_CAR_COLORS.length];
@@ -5722,18 +5777,12 @@ function buildOsmParkedAndTraffic() {
         sign,
         laneIdx,
         laneLat,
-        dist: sign === 1 ? startDist : Math.max(4, way.totalLen - startDist),
+        dist: spawnDist,
         baseSpeed,
         curSpeed: baseSpeed,
         yaw: NaN,
-        e: 0,
-        n: 0,
-        exiting: false,
-        exitE: 0,
-        exitN: 0,
-        exitUx: 0,
-        exitUz: 1,
-        exitTravel: 0,
+        e: spawn.e, n: spawn.n,
+        exiting: false, retry: 0,
         braking: false,
         pIdx,
         prof,
@@ -5743,6 +5792,7 @@ function buildOsmParkedAndTraffic() {
     }
 
     const tc = osmTrafficCars.length;
+    if (!tc) return;
     const isSnowNow = getEffectiveWeather() === 'snow' || isXmasSnowForced();
     for (let p = 0; p < profileCount; p++) {
       const bInst = new THREE.InstancedMesh(geos.bodyGeos[p], osmCarBodyMat, tc);
@@ -5789,10 +5839,12 @@ function getBridgeElevation(way, distM) {
 }
 
 function bridgeVertexHeight(way, distM) {
-  if (way.br !== 1 || way.totalLen < 6) return 0;
-  const ramp = Math.min(16.0, way.totalLen * 0.28);
+  const length = way.bridge?.length ?? way.totalLen;
+  if (way.br !== 1 || length < 6) return 0;
+  if (way.bridge) distM = way.bridge.offset + way.bridge.sign * distM;
+  const ramp = Math.min(16.0, length * 0.28);
   const up = smoothstep(0, ramp, distM);
-  const dn = 1.0 - smoothstep(way.totalLen - ramp, way.totalLen, distM);
+  const dn = 1.0 - smoothstep(length - ramp, length, distM);
   return Math.min(4.1, ramp * 0.14) * Math.min(up, dn);
 }
 
@@ -6164,35 +6216,16 @@ function findConnectedNextWay(curWay, curSign) {
   let best = null;
   let bestScore = -Infinity;
 
-  for (let w = 0; w < osmWays.length; w++) {
-    const cand = osmWays[w];
-    if (cand.wayIdx === curWay.wayIdx || !cand.segs.length || cand.hw === 'service' || cand.totalLen < 12) continue;
-
-    // Adayın başlangıcı (sign = +1 ile devam)
-    if (cand.oneway !== -1) {
-      const s0 = cand.segs[0];
-      const d0 = Math.hypot(s0.e0 - endE, s0.n0 - endN);
-      if (d0 <= 6.5) {
-        const dot = s0.ux * exitUx + s0.uz * exitUz;
-        if (dot > 0.25) {
-          const score = dot * 10 - d0;
-          if (score > bestScore) { bestScore = score; best = { way: cand, sign: 1 }; }
-        }
-      }
-    }
-
-    // Adayın sonu (sign = -1 ile devam)
-    if (cand.oneway !== 1) {
-      const sL = cand.segs[cand.segs.length - 1];
-      const dL = Math.hypot(sL.e1 - endE, sL.n1 - endN);
-      if (dL <= 6.5) {
-        const dot = (-sL.ux) * exitUx + (-sL.uz) * exitUz;
-        if (dot > 0.25) {
-          const score = dot * 10 - dL;
-          if (score > bestScore) { bestScore = score; best = { way: cand, sign: -1 }; }
-        }
-      }
-    }
+  const options = osmExitCells.get(roadCell(endE) + ',' + roadCell(endN));
+  if (!options) return null;
+  for (const exit of options) {
+    const cand = exit.way;
+    if (cand === curWay || cand.hw === 'service' || cand.totalLen < 12) continue;
+    const gap = Math.hypot(exit.e - endE, exit.n - endN);
+    if (gap > ROAD_LINK_GAP_M) continue;
+    const dot = (exit.segment.ux * exitUx + exit.segment.uz * exitUz) * exit.sign;
+    const score = dot * 10 - gap;
+    if (dot > -0.15 && score > bestScore) { bestScore = score; best = exit; }
   }
   return best;
 }
@@ -6200,37 +6233,27 @@ function findConnectedNextWay(curWay, curSign) {
 function respawnTrafficCarDistant(tc, idx) {
   const refE = osmHasSimPose ? osmSimE : 0;
   const refN = osmHasSimPose ? osmSimN : 0;
-  let bestWay = null;
-  let bestSign = 1;
-  let bestDist = -1;
-
+  let bestWay, bestSign, bestPoint, bestScore = Infinity;
   for (let w = 0; w < osmWays.length; w++) {
-    const cand = osmWays[w];
-    if (!cand.segs.length || cand.hw === 'service' || cand.totalLen < 22) continue;
-    if (!cand.isMultiLane && !cand.isRoundabout && osmWays.length > 6) continue;
-
-    const tryEnds = [];
-    if (cand.oneway !== -1) tryEnds.push({ sign: 1, pt: cand.pts[0] });
-    if (cand.oneway !== 1) tryEnds.push({ sign: -1, pt: cand.pts[cand.pts.length - 1] });
-
-    for (let k = 0; k < tryEnds.length; k++) {
-      const dPlayer = Math.hypot(tryEnds[k].pt.e - refE, tryEnds[k].pt.n - refN);
-      // Sis sınırına yakın/dışında (72–175 m) bir başlangıç noktası seç
-      const score = (dPlayer >= 72 && dPlayer <= 180) ? (200 + (dPlayer % 40) + ((w + idx) % 7)) : dPlayer;
-      if (score > bestDist) {
-        bestDist = score;
-        bestWay = cand;
-        bestSign = tryEnds[k].sign;
-      }
+    const cand = osmWays[(w + idx * 7) % osmWays.length];
+    if (cand.hw === 'service' || cand.totalLen < 22 || cand.wayIdx === roadTrack?.wayIdx) continue;
+    for (let sign = 1; sign >= -1; sign -= 2) {
+      if (cand.oneway && sign !== cand.oneway) continue;
+      const pt = sign > 0 ? cand.pts[0] : cand.pts.at(-1);
+      const dist = Math.hypot(pt.e - refE, pt.n - refN);
+      const score = Math.abs(dist - 135);
+      if (dist < 72 || score >= bestScore) continue;
+      if (osmTrafficCars.some(other => other !== tc && !other.exiting &&
+          Math.hypot(other.e - pt.e, other.n - pt.n) < 12)) continue;
+      bestWay = cand; bestSign = sign; bestPoint = pt; bestScore = score;
     }
   }
-
   if (!bestWay) {
-    bestWay = osmWays[tc.wayIdx] || osmWays[0];
-    bestSign = tc.sign;
+    tc.exiting = true;
+    tc.retry = 1 + idx * 0.07;
+    return;
   }
-  if (!bestWay || !bestWay.segs.length) return;
-
+  tc.e = bestPoint.e; tc.n = bestPoint.n;
   tc.wayIdx = bestWay.wayIdx;
   tc.sign = bestSign;
   tc.dist = bestSign === 1 ? 0.5 : Math.max(0.5, bestWay.totalLen - 0.5);
@@ -6238,7 +6261,7 @@ function respawnTrafficCarDistant(tc, idx) {
   tc.laneIdx = idx % corridor.centers.length;
   tc.laneLat = corridor.centers[tc.laneIdx];
   tc.exiting = false;
-  tc.exitTravel = 0;
+  tc.retry = 0;
   tc.curSpeed = tc.baseSpeed * 0.7;
   tc.yaw = NaN;
 }
@@ -6254,36 +6277,41 @@ function updateOsmTraffic(dt) {
 
   const heading = osmSimHeadingDeg * Math.PI / 180;
   const east = Math.sin(heading), north = Math.cos(heading);
-  // Önce tüm araçların hedef hızını (önündeki araç takip mesafesi + kullanıcı aracı + kırmızı trafik ışığı) güncelle
+  // Reuse linked lists per road and direction instead of comparing unrelated cars.
+  for (const tc of osmTrafficCars) {
+    const way = osmWays[tc.wayIdx];
+    if (way) way.forward = way.reverse = null;
+  }
+  for (const tc of osmTrafficCars) {
+    const way = osmWays[tc.wayIdx];
+    if (!way || tc.exiting) continue;
+    const key = tc.sign > 0 ? 'forward' : 'reverse';
+    tc.next = way[key];
+    way[key] = tc;
+  }
   for (let i = 0; i < osmTrafficCars.length; i++) {
     const tc = osmTrafficCars[i];
     if (tc.exiting) {
-      if (dt > 0) {
-        tc.curSpeed += (tc.baseSpeed - tc.curSpeed) * Math.min(1, dt * 3.5);
-        const step = tc.curSpeed * dt;
-        tc.exitE += tc.exitUx * step;
-        tc.exitN += tc.exitUz * step;
-        tc.exitTravel += step;
-        tc.wheelRot += step * 3.1;
-        tc.braking = false;
-        const dPlayer = osmHasSimPose ? Math.hypot(tc.exitE - osmSimE, tc.exitN - osmSimN) : tc.exitTravel;
-        if (dPlayer > 118 || tc.exitTravel > 95) {
-          respawnTrafficCarDistant(tc, i);
-        }
-      }
+      tc.retry -= dt;
+      if (tc.retry <= 0) respawnTrafficCarDistant(tc, i);
       continue;
     }
 
     const way = osmWays[tc.wayIdx];
     if (!way || !way.segs.length) continue;
 
+    if (roadTrack?.wayIdx === tc.wayIdx && roadTrack.sign === tc.sign &&
+        Math.abs(roadTrack.lane - tc.laneLat) < 2.5 && Math.abs(tc.dist - roadTrack.distance) > 55) {
+      // Only relocate distant cars. Nearby cars keep the footprint safety check.
+      respawnTrafficCarDistant(tc, i);
+      continue;
+    }
     let targetSpd = tc.baseSpeed;
     const sampleNow = sampleWayAtDistance(way, tc.dist);
 
     // 1) Aynı yol, aynı yön ve aynı şeritte öndeki araçla güvenli takip mesafesi
-    for (let j = 0; j < osmTrafficCars.length; j++) {
-      if (i === j) continue;
-      const other = osmTrafficCars[j];
+    for (let other = tc.sign > 0 ? way.forward : way.reverse; other; other = other.next) {
+      if (other === tc) continue;
       if (other.yielding || other.exiting || other.wayIdx !== tc.wayIdx || other.sign !== tc.sign) continue;
       if (Math.abs(other.laneLat - tc.laneLat) > 1.45) continue;
 
@@ -6365,23 +6393,11 @@ function updateOsmTraffic(dt) {
             const nWay = nextLink.way;
             tc.wayIdx = nWay.wayIdx;
             tc.sign = nextLink.sign;
-            tc.dist = nextLink.sign === 1 ? 0.15 : Math.max(0.15, nWay.totalLen - 0.15);
+            tc.dist = nextLink.distance;
             const nextCorr = getLaneCorridor(nWay.segs[0]);
             tc.laneLat = nextCorr.centers[tc.laneIdx % nextCorr.centers.length];
           } else {
-            // Bağlı yol yoksa aniden silmek veya yere gömmek yerine son teğet doğrultusunda uzağa/sise doğru sür
-            const endSeg = tc.sign === 1 ? way.segs[way.segs.length - 1] : way.segs[0];
-            const fwdE = endSeg.ux * tc.sign;
-            const fwdN = endSeg.uz * tc.sign;
-            const rgtE = fwdN, rgtN = -fwdE;
-            const baseE = tc.sign === 1 ? endSeg.e1 : endSeg.e0;
-            const baseN = tc.sign === 1 ? endSeg.n1 : endSeg.n0;
-            tc.exiting = true;
-            tc.exitE = baseE + rgtE * tc.laneLat;
-            tc.exitN = baseN + rgtN * tc.laneLat;
-            tc.exitUx = fwdE;
-            tc.exitUz = fwdN;
-            tc.exitTravel = 0;
+            respawnTrafficCarDistant(tc, i);
           }
         }
       }
@@ -6390,15 +6406,8 @@ function updateOsmTraffic(dt) {
 
   for (let i = 0; i < osmTrafficCars.length; i++) {
     const tc = osmTrafficCars[i];
-    let ce, cn, fwdE, fwdN, roadY;
-
-    if (tc.exiting) {
-      ce = tc.exitE;
-      cn = tc.exitN;
-      fwdE = tc.exitUx;
-      fwdN = tc.exitUz;
-      roadY = 0;
-    } else {
+    let ce = tc.e, cn = tc.n, fwdE = 0, fwdN = 1, roadY = 0, slope = 0;
+    if (!tc.exiting) {
       const way = osmWays[tc.wayIdx];
       if (!way || !way.segs.length) continue;
       const sample = sampleWayAtDistance(way, tc.dist);
@@ -6411,6 +6420,7 @@ function updateOsmTraffic(dt) {
       ce = sample.e + rgtE * tc.laneLat;
       cn = sample.n + rgtN * tc.laneLat;
       roadY = seg.y0 + (seg.y1 - seg.y0) * sample.localT;
+      slope = tc.sign * (seg.y1 - seg.y0) / seg.len;
     }
 
     tc.e = ce; tc.n = cn;
@@ -6440,7 +6450,7 @@ function updateOsmTraffic(dt) {
     const sideGap = 1.15 + across * halfLength + parallel * halfWidth;
     const endGap = 2.5 + parallel * halfLength + across * halfWidth;
     const buffer = tc.yielding ? 1.5 : 0;
-    tc.yielding = osmHasSimPose && lateral < sideGap + buffer &&
+    tc.yielding = tc.exiting || osmHasSimPose && lateral < sideGap + buffer &&
       along > -endGap - buffer && along < Math.max(10, gpsKmh / 3.6) + buffer;
     if (tc.yielding) {
       // Keep simulating without drawing any part of this car inside the reserved corridor.
@@ -6448,7 +6458,7 @@ function updateOsmTraffic(dt) {
       for (let p = 0; p < osmTrafficBodyInsts.length; p++) {
         osmTrafficBodyInsts[p].setMatrixAt(i, tmpDummy.matrix);
         osmTrafficCabInsts[p].setMatrixAt(i, tmpDummy.matrix);
-        osmTrafficSnowInsts[p].setMatrixAt(i, tmpDummy.matrix);
+        if (osmTrafficSnowInsts[p]?.visible) osmTrafficSnowInsts[p].setMatrixAt(i, tmpDummy.matrix);
       }
       for (let k = 0; k < 4; k++) osmTrafficWheelInst.setMatrixAt(i * 4 + k, tmpDummy.matrix);
       for (let k = 0; k < 2; k++) {
@@ -6461,7 +6471,7 @@ function updateOsmTraffic(dt) {
     for (let p = 0; p < osmTrafficBodyInsts.length; p++) {
       if (p === tc.pIdx) {
         tmpDummy.position.set(vx, roadY, vz);
-        tmpDummy.rotation.set(0, yaw, 0);
+        tmpDummy.rotation.set(-Math.atan(slope), yaw, 0);
         tmpDummy.scale.set(1, 1, 1);
       } else {
         tmpDummy.position.set(0, -60, 0);
@@ -6471,7 +6481,7 @@ function updateOsmTraffic(dt) {
       tmpDummy.updateMatrix();
       osmTrafficBodyInsts[p].setMatrixAt(i, tmpDummy.matrix);
       osmTrafficCabInsts[p].setMatrixAt(i, tmpDummy.matrix);
-      if (osmTrafficSnowInsts[p]) osmTrafficSnowInsts[p].setMatrixAt(i, tmpDummy.matrix);
+      if (osmTrafficSnowInsts[p]?.visible) osmTrafficSnowInsts[p].setMatrixAt(i, tmpDummy.matrix);
     }
 
     if (osmTrafficWheelInst) {
@@ -6479,7 +6489,7 @@ function updateOsmTraffic(dt) {
       const hl = prof.lBody * 0.31;
       const wOffs = [[-hw, hl], [hw, hl], [-hw, -hl], [hw, -hl]];
       for (let k = 0; k < 4; k++) {
-        tmpDummy.position.set(vx + rgtX * wOffs[k][0] + fwdX * wOffs[k][1], roadY + 0.295, vz + rgtZ * wOffs[k][0] + fwdZ * wOffs[k][1]);
+        tmpDummy.position.set(vx + rgtX * wOffs[k][0] + fwdX * wOffs[k][1], roadY + 0.295 + slope * wOffs[k][1], vz + rgtZ * wOffs[k][0] + fwdZ * wOffs[k][1]);
         tmpDummy.rotation.set(tc.wheelRot, yaw, Math.PI / 2);
         tmpDummy.scale.set(1, 1, 1);
         tmpDummy.updateMatrix();
@@ -6497,12 +6507,12 @@ function updateOsmTraffic(dt) {
       const sideSign = s === 0 ? -1 : 1;
       tmpDummy.rotation.set(0, yaw, 0);
       tmpDummy.scale.set(tailW, tailH, 0.06);
-      tmpDummy.position.set(vx + fwdX * rearOff + rgtX * sideSign * lampOff, lampY, vz + fwdZ * rearOff + rgtZ * sideSign * lampOff);
+      tmpDummy.position.set(vx + fwdX * rearOff + rgtX * sideSign * lampOff, lampY + slope * rearOff, vz + fwdZ * rearOff + rgtZ * sideSign * lampOff);
       tmpDummy.updateMatrix();
       osmTrafficTailInst.setMatrixAt(i * 2 + s, tmpDummy.matrix);
 
       tmpDummy.scale.set(0.36, 0.12, 0.06);
-      tmpDummy.position.set(vx + fwdX * frontOff + rgtX * sideSign * lampOff, lampY, vz + fwdZ * frontOff + rgtZ * sideSign * lampOff);
+      tmpDummy.position.set(vx + fwdX * frontOff + rgtX * sideSign * lampOff, lampY + slope * frontOff, vz + fwdZ * frontOff + rgtZ * sideSign * lampOff);
       tmpDummy.updateMatrix();
       osmTrafficHeadInst.setMatrixAt(i * 2 + s, tmpDummy.matrix);
     }
@@ -6511,7 +6521,7 @@ function updateOsmTraffic(dt) {
   for (let p = 0; p < osmTrafficBodyInsts.length; p++) {
     osmTrafficBodyInsts[p].instanceMatrix.needsUpdate = true;
     osmTrafficCabInsts[p].instanceMatrix.needsUpdate = true;
-    if (osmTrafficSnowInsts[p]) osmTrafficSnowInsts[p].instanceMatrix.needsUpdate = true;
+    if (osmTrafficSnowInsts[p]?.visible) osmTrafficSnowInsts[p].instanceMatrix.needsUpdate = true;
   }
   if (osmTrafficWheelInst) osmTrafficWheelInst.instanceMatrix.needsUpdate = true;
   osmTrafficTailInst.instanceMatrix.needsUpdate = true;
@@ -6519,7 +6529,7 @@ function updateOsmTraffic(dt) {
 }
 
 function buildOsmRoundaboutXmasTrees() {
-  if (!osmWorldGroup || !osmRoundaboutIslands.length) return;
+  if (!isXmasActive() || osmRoundaboutXmasGroup || !osmWorldGroup || !osmRoundaboutIslands.length) return;
   if (!osmXmasTreeSharedGeos) {
     osmXmasTreeSharedGeos = {
       trunk: new THREE.CylinderGeometry(0.22, 0.32, 1.05, 7),
@@ -6551,44 +6561,34 @@ function buildOsmRoundaboutXmasTrees() {
   const tierY = [1.55, 2.55, 3.48, 4.28];
   const tierR = [1.52, 1.22, 0.88, 0.52];
 
-  for (let i = 0; i < osmRoundaboutIslands.length; i++) {
-    const isl = osmRoundaboutIslands[i];
-    // Kavşak adası yeterince geniş değilse yola taşmamak için atla
-    if (!isl || isl.rInner < 1.65) continue;
-    const safeScale = Math.max(0.75, Math.min(1.65, (isl.rInner - 0.55) / 1.95));
-
-    const tree = new THREE.Group();
-    tree.position.set(-isl.ce, 0.03, isl.cn);
-    tree.scale.setScalar(safeScale);
-
-    const trunk = new THREE.Mesh(osmXmasTreeSharedGeos.trunk, osmXmasTreeSharedMats.trunk);
-    trunk.position.y = 0.52;
-    tree.add(trunk);
-
-    for (let t = 0; t < 4; t++) {
-      const cone = new THREE.Mesh(osmXmasTreeSharedGeos.cones[t], osmXmasTreeSharedMats.pine);
-      cone.position.y = tierY[t];
-      tree.add(cone);
-    }
-
-    const star = new THREE.Mesh(osmXmasTreeSharedGeos.star, osmXmasTreeSharedMats.star);
-    star.position.y = 5.02;
-    tree.add(star);
-
-    // Renkli parlayan yılbaşı süsleri / ışıkları
-    for (let k = 0; k < 16; k++) {
-      const tierIdx = Math.min(3, Math.floor(k / 4));
-      const ang = k * 1.65 + i * 0.7;
-      const rad = tierR[tierIdx] * (0.78 + (k % 2) * 0.14);
-      const oy = tierY[tierIdx] - 0.36 + (k % 4) * 0.18;
-      const orb = new THREE.Mesh(osmXmasTreeSharedGeos.orb, osmXmasTreeSharedMats.orbs[k % 4]);
-      orb.position.set(Math.cos(ang) * rad, oy, Math.sin(ang) * rad);
-      tree.add(orb);
-    }
-
-    osmRoundaboutXmasGroup.add(tree);
+  const islands = osmRoundaboutIslands.filter(isl => isl.rInner >= 1.65);
+  const geo = osmXmasTreeSharedGeos, mat = osmXmasTreeSharedMats;
+  const batch = (geometry, material, count = 1) => {
+    const mesh = new THREE.InstancedMesh(geometry, material, islands.length * count);
+    osmRoundaboutXmasGroup.add(mesh);
+    return mesh;
+  };
+  if (islands.length) {
+    const trunk = batch(geo.trunk, mat.trunk), star = batch(geo.star, mat.star);
+    const cones = geo.cones.map(g => batch(g, mat.pine));
+    const orbs = mat.orbs.map(m => batch(geo.orb, m, 4));
+    const matrix = new THREE.Matrix4();
+    islands.forEach((isl, i) => {
+      const scale = Math.min(1.65, (isl.rInner - 0.55) / 1.95);
+      const place = (mesh, slot, x, y, z) => {
+        matrix.makeScale(scale, scale, scale).setPosition(-isl.ce + x*scale, 0.03 + y*scale, isl.cn + z*scale);
+        mesh.setMatrixAt(slot, matrix);
+      };
+      place(trunk, i, 0, 0.52, 0);
+      place(star, i, 0, 5.02, 0);
+      cones.forEach((cone, t) => place(cone, i, 0, tierY[t], 0));
+      for (let k = 0; k < 16; k++) {
+        const t = Math.floor(k / 4), ang = k * 1.65 + i * 0.7;
+        const rad = tierR[t] * (0.78 + (k % 2) * 0.14);
+        place(orbs[k % 4], i * 4 + t, Math.cos(ang)*rad, tierY[t] - 0.36 + (k%4)*0.18, Math.sin(ang)*rad);
+      }
+    });
   }
-
   osmRoundaboutXmasGroup.visible = isXmasActive();
   osmWorldGroup.add(osmRoundaboutXmasGroup);
 }
@@ -6607,7 +6607,16 @@ function refreshOsmCoastFallback() {
     const t = Math.max(0, Math.min(s.len, de * s.ue + dn * s.un));
     return Math.hypot(de - t * s.ue, dn - t * s.un) < 120;
   });
-  const coastOn = coastEff && !nearShore && !osmData?.water?.length;
+  const nearbyWater = coastEff && osmSeaSegs.water?.some(poly => {
+    if (Math.max(poly.maxE - poly.minE, poly.maxN - poly.minN) < 140) return false;
+    const radians = osmSimHeadingDeg * Math.PI / 180;
+    for (const d of [30, 65, 115]) {
+      if (containsArea(poly, osmSimE - sideSign * d * Math.cos(radians),
+          osmSimN + sideSign * d * Math.sin(radians))) return true;
+    }
+    return false;
+  });
+  const coastOn = coastEff && !nearShore && !nearbyWater;
   osmCoastFallbackGroup.visible = coastOn;
   if (!coastOn) return;
   if (osmSeaFallbackMesh) osmSeaFallbackMesh.position.x = sideSign * 100;
@@ -6645,13 +6654,19 @@ async function prepareOsmSceneData(payload, prepared, isCurrent) {
   }
 
   const water = [];
+  seaSegments.water = [];
   for (const polygon of payload.water || []) {
     const pause = yieldIfBusy();
     if (pause && !(await pause)) return null;
-    water.push(polygon.map((ring) => ring.map(([lat, lon]) => {
-      const { e, n } = prepared.project(lat, lon);
-      return new THREE.Vector2(-e, -n);
-    })));
+    const rings = polygon.map(ring => ring.map(pair => prepared.project(...pair)));
+    if (!rings[0]?.length) continue;
+    const area = { pts: rings[0], holes: rings.slice(1), minE: Infinity, maxE: -Infinity, minN: Infinity, maxN: -Infinity };
+    for (const {e, n} of area.pts) {
+      area.minE = Math.min(area.minE, e); area.maxE = Math.max(area.maxE, e);
+      area.minN = Math.min(area.minN, n); area.maxN = Math.max(area.maxN, n);
+    }
+    seaSegments.water.push(area);
+    water.push(rings.map(ring => ring.map(({e,n}) => new THREE.Vector2(-e, -n))));
   }
   const footprints = await prepareOsmBuildingFootprints(
     Array.isArray(payload.blds) ? payload.blds : [], prepared.project, seaSegments, yieldIfBusy);
@@ -6663,6 +6678,47 @@ async function prepareOsmSceneData(payload, prepared, isCurrent) {
     road.metrics = resolveOsmRoadMetrics(road.way);
     road.wayPts = smoothWayPolyline(road.rawPts, road.metrics.isRoundabout,
       road.metrics.halfW, prepared.isPinnedNode, intersects, islands);
+  }
+  const roads = prepared.rawWaysConverted;
+  for (const chain of roadChains(roads.filter(r => r.metrics.isRoundabout))) {
+    if (!chain.closed || chain.parts.length < 2) continue;
+    const pts = [];
+    let width = 0;
+    for (const {road} of chain.parts) {
+      width = Math.max(width, road.metrics.halfW);
+      for (const p of road.wayPts) pts.push(p);
+    }
+    const fit = fitCircleKasa(pts);
+    if (!fit) continue;
+    let min = Infinity, max = 0;
+    for (const p of pts) {
+      const radius = Math.hypot(p.e - fit.ce, p.n - fit.cn);
+      min = Math.min(min, radius); max = Math.max(max, radius);
+    }
+    if (min - width >= 1.65 && max <= 75 && max < min * 1.6) {
+      islands.push({ ce: fit.ce, cn: fit.cn, rInner: min - width });
+    }
+  }
+  for (const {parts, closed} of roadChains(roads.filter(r => r.way.br === 1))) {
+    if (closed) continue;
+    let length = 0;
+    for (const {road, reversed} of parts) {
+      const dense = [road.wayPts[0]];
+      const offset = length;
+      for (let i = 1; i < road.wayPts.length; i++) {
+        const a = road.wayPts[i - 1], b = road.wayPts[i];
+        const d = Math.hypot(b.e - a.e, b.n - a.n);
+        const count = Math.min(32, Math.ceil(d / 6));
+        for (let k = 1; k < count; k++) dense.push({
+          e: a.e + (b.e - a.e) * k / count, n: a.n + (b.n - a.n) * k / count
+        });
+        dense.push(b);
+        length += d;
+      }
+      road.wayPts = dense;
+      road.bridge = { offset: reversed ? length : offset, sign: reversed ? -1 : 1 };
+    }
+    for (const {road} of parts) road.bridge.length = length;
   }
   return { ...prepared, ...footprints, coast, water, seaSegments, islands };
 }
@@ -6752,6 +6808,7 @@ function rebuildOsmGeometry(prepared) {
       turnLanes: typeof way.tl === 'string' ? way.tl : '',
       oneway,
       br: wayBr,
+      bridge: rawWaysConverted[rw].bridge,
       ms: wayMs,
       name,
       rawPts,
@@ -6765,7 +6822,7 @@ function rebuildOsmGeometry(prepared) {
     let cumWayD = 0;
 
     for (let i = 0; i < wayPts.length; i++) {
-      vPts.push({ vx: -wayPts[i].e, vz: wayPts[i].n });
+      vPts.push({ vx: -wayPts[i].e, vz: wayPts[i].n, junction: prepared.isPinnedNode(wayPts[i]) });
       yVals.push(bridgeVertexHeight(wayObj, cumWayD));
       if (i < wayPts.length - 1) {
         const e0 = wayPts[i].e, n0 = wayPts[i].n;
@@ -6778,6 +6835,7 @@ function rebuildOsmGeometry(prepared) {
           const segObj = {
             wayIdx: wayObj.wayIdx,
             segIdx: waySegs.length,
+            junction: vPts[i].junction,
             y0: yVals[i],
             y1: bridgeVertexHeight(wayObj, cumWayD + segLen),
             e0, n0, e1, n1,
@@ -6916,10 +6974,15 @@ function rebuildOsmGeometry(prepared) {
   }
 
   buildOsmRoadArrows();
-  buildOsmBuildingsGeometry();
-  buildOsmLampsAndGreenTrees(osmData.trees, osmData.lamps);
   buildOsmRoundaboutXmasTrees();
-  buildOsmParkedAndTraffic();
+  // Finish the road first. A replacement tile cancels outstanding scenery work.
+  sceneryTimer = setTimeout(() => {
+    buildOsmBuildingsGeometry();
+    sceneryTimer = setTimeout(() => {
+      buildOsmLampsAndGreenTrees(osmData.trees, osmData.lamps);
+      sceneryTimer = setTimeout(buildOsmParkedAndTraffic, 0);
+    }, 0);
+  }, 0);
   buildOsmRouteRibbon();
   refreshOsmCoastFallback();
 
@@ -7011,7 +7074,7 @@ function selectRoad(match, entry = match) {
   osmMatchedWayIdx = roadTrack.wayIdx;
   osmMatchedTravelSign = roadTrack.sign;
   matchedRoadName = match.seg.name || '';
-  matchedMaxSpeed = match.seg.maxSpeed || getDefaultMaxSpeedKmh(match.seg.hw, match.seg.lanes);
+  matchedMaxSpeed = Number.isFinite(match.seg.maxSpeed) ? match.seg.maxSpeed : 0;
   updateEnvBadge();
   updateSpeedLimitHud();
 }
@@ -7047,8 +7110,7 @@ function chooseConnectedRoad(way, track, remaining) {
   const ranked = [];
   for (const exit of options) {
     if (exit.way === way || Math.hypot(exit.e - end.e, exit.n - end.n) > ROAD_LINK_GAP_M) continue;
-    const distance = Math.min(8, exit.way.totalLen);
-    const ahead = sampleTrackedWay(exit.way, exit.sign === 1 ? distance : exit.way.totalLen - distance);
+    const ahead = sampleTrackedWay(exit.way, exit.distance + exit.sign * 8);
     const outHeading = headingAt(ahead, exit.sign);
     const turn = Math.abs(shortestAngleDiffDeg(outHeading, heading));
     if (turn > 120) continue;
@@ -7082,8 +7144,8 @@ function sampleRoadJoin(join, t) {
 
 function beginRoadJoin(exit, way, remaining) {
   const start = roadLanePose(roadTrack, way, roadTrack.distance);
-  const distanceIntoExit = Math.min(exit.way.totalLen, 5);
-  const entryDistance = exit.sign === 1 ? distanceIntoExit : exit.way.totalLen - distanceIntoExit;
+  const distanceIntoExit = Math.min(5, exit.sign > 0 ? exit.way.totalLen - exit.distance : exit.distance);
+  const entryDistance = exit.distance + exit.sign * distanceIntoExit;
   const entry = sampleTrackedWay(exit.way, entryDistance);
   const prevFixDistance = roadTrack.fixDistance;
   const prevTrackDistance = roadTrack.distance;
@@ -7166,7 +7228,10 @@ function refreshRoadMatch() {
       { wayIdx: best.seg.wayIdx, sign: best.travelSign });
     const remaining = roadTrack.sign === 1 ? way.totalLen - roadTrack.distance : roadTrack.distance;
     const sameWay = best.seg.wayIdx === roadTrack.wayIdx;
-    const connected = !sameWay && entry?.dist <= 4 && (way.isClosedLoop || remaining <= 10);
+    const nearbyExits = osmExitCells.get(roadCell(sample.e) + ',' + roadCell(sample.n));
+    const connected = !sameWay && entry?.dist <= 4 && (remaining <= 10 ||
+      nearbyExits?.some(exit => exit.way.wayIdx === best.seg.wayIdx && exit.sign === best.travelSign &&
+        Math.hypot(exit.e - sample.e, exit.n - sample.n) <= ROAD_LINK_GAP_M));
     const turnsBack = sameWay && hasGpsHeading && current &&
       Math.abs(shortestAngleDiffDeg(gpsHeadingDeg, current.travelBearingDeg)) > 120;
     if (moving && fitsHeading && (improves || connected || turnsBack)) {
@@ -7193,6 +7258,8 @@ function refreshRoadMatch() {
     roadCandidate = null;
   }
 
+  if (current && current.dist <= Math.min(3, current.seg.halfW) && moving && hasGpsHeading &&
+      Math.abs(shortestAngleDiffDeg(gpsHeadingDeg, current.travelBearingDeg)) <= 100 && roadCandidate) return;
   if (!current || (moving && hasGpsHeading &&
       Math.abs(shortestAngleDiffDeg(gpsHeadingDeg, current.travelBearingDeg)) > 70)) {
     roadTrack = null;
@@ -7212,6 +7279,7 @@ function refreshRoadMatch() {
 function updateOsmMotion(dt, speedMps) {
   osmTravelM = 0;
   if (!osmRotGroup || !osmWorldGroup || !acceptedPose) return 0;
+  if (!gpsHasFix) { updateOsmTraffic(dt); return 0; }
   const now = Date.now();
   const age = Math.max(0, (now - acceptedPose.timestamp) / 1000);
   const coast = Math.max(0, 1 - Math.max(0, age - GPS_COAST_SEC) / 1.5);
@@ -7319,6 +7387,7 @@ function syncRoadVisibility() {
   if (osmGroup) osmGroup.visible = osmOn;
   if (teslaLaneMesh) teslaLaneMesh.visible = isDrive && (!osmOn || !osmRouteMesh);
   if (osmOn) refreshOsmCoastFallback();
+  updateSpeedLimitHud();
   syncXmasVisibility();
 }
 
@@ -7329,16 +7398,20 @@ window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, beari
   if (acceptedPose && timestamp <= acceptedPose.timestamp) return;
   const reacquiring = acceptedPose && (!hadFix || mockChanged || timestamp - acceptedPose.timestamp > GPS_STALE_MS);
   const jump = isGpsRelocation(fix, acceptedPose, 140);
-  const sample = classifyGpsFix(fix, reacquiring ? null : acceptedPose, outlierPose, gpsKmh, Date.now(), {
+  const sample = classifyGpsFix(fix, mockChanged ? null : acceptedPose, outlierPose, gpsKmh, Date.now(), {
     accuracy: MAX_GPS_ACCURACY_M, stale: GPS_STALE_MS
   });
   if (!sample) return;
-  if (!sample.accepted) {
+  // Native poses already passed the engine's consistency check before map updates.
+  if (!sample.accepted && window.AndroidBridge) sample.relocated = true;
+  if (!sample.accepted && !window.AndroidBridge) {
     outlierPose = sample.candidate;
     return;
   }
 
-  if (reacquiring || sample.relocated) {
+  if (reacquiring || sample.relocated || jump) {
+    gearPendingSince = null;
+    fix.relocated = true;
     hasGpsHeading = false;
     osmHasSimPose = false;
     osmSimY = 0;
@@ -7364,7 +7437,7 @@ window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, beari
 
   outlierPose = null;
   acceptedPose = fix;
-  if (jump || fix.mock || reacquiring) {
+  if (jump || fix.mock || reacquiring || !hadFix) {
     osmTargetLat = lat;
     osmTargetLon = lon;
   }
@@ -7377,9 +7450,11 @@ window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, beari
   if (fix.mock && gpsKmh === 0 && headingDeg >= 0 && osmHasSimPose && gpsHeadingDeg !== osmSimHeadingDeg) {
     osmSimHeadingDeg = gpsHeadingDeg;
     osmRotGroup.rotation.y = gpsHeadingDeg * Math.PI / 180;
+    refreshOsmCoastFallback();
     updateOsmTraffic(0);
   }
-  if (jump || mockChanged || reacquiring || !hadFix) {
+  const shouldDisplayMap = effectiveGear === 'drive' ? isOsmRoadEffective() : showParkedOsm();
+  if (jump || mockChanged || reacquiring || !hadFix || osmGroup?.visible !== shouldDisplayMap) {
     syncRoadVisibility();
     updateEnvBadge();
   }
@@ -7484,8 +7559,8 @@ window.__onRoadsUpdate = async (payload, contentKey) => {
     if (!projected || !pending()) return;
     const prepared = await prepareOsmSceneData(payload, projected, pending);
     if (!prepared || !pending()) return;
-    if (gpsHasFix && isGpsRelocation({ lat, lon }, acceptedPose, 390)) return;
-    if (!prepared.rawWaysConverted.some(({ wayPts }) => wayPts.length >= 2)) return;
+    if (acceptedPose && isGpsRelocation({ lat, lon }, acceptedPose, 390)) return;
+    if (!prepared.rawWaysConverted.some(({ wayPts }) => wayPts.length >= 2)) throw new Error('No usable roads');
     osmData = payload;
     if (scene) {
       rebuildOsmGeometry(prepared);
@@ -7495,6 +7570,7 @@ window.__onRoadsUpdate = async (payload, contentKey) => {
     lastRoadTileKey = key;
     updateEnvBadge();
   } catch (error) {
+    if (!pending()) return;
     if (scene) syncRoadVisibility();
     if (payload.source !== 'openfreemap' && osmRoadState === 'ready') {
       osmRoadState = 'unavailable';
@@ -8876,41 +8952,38 @@ function setControlMode(mode) {
   btnModeAuto.classList.toggle('active', mode === 'auto');
   btnModePark.classList.toggle('active', mode === 'park');
   btnModeDrive.classList.toggle('active', mode === 'drive');
-  moveSinceMs = null; stopSinceMs = null;
+  gearPendingSince = null;
   if (mode === 'park') applyEffectiveGear('park');
   else if (mode === 'drive') applyEffectiveGear('drive');
   else {
-    applyEffectiveGear(gpsKmh >= DRIVE_TRIGGER_KMH ? 'drive' : 'park');
+    evaluateAutoGear(Date.now());
     if (gpsPermState === 'denied' && window.AndroidBridge?.requestLocationPermission) window.AndroidBridge.requestLocationPermission();
   }
 }
 
 function updateSpeedDisplay() {
+  updateSpeedLimitHud();
   const shownKmh = Math.round(gpsKmh);
-  speedValueEl.textContent = String(shownKmh);
+  speedValueEl.textContent = !gpsHasFix && acceptedPose ? '—' : String(shownKmh);
   if (effectiveGear === 'drive') {
-    speedSubEl.textContent = gpsHasFix && gpsKmh >= 1.5 ? 'GPS Hız' : (controlMode === 'drive' ? (gpsHasFix ? 'GPS: Duruyor' : 'Önizleme') : 'GPS Hız');
+    if (!gpsHasFix && acceptedPose) speedSubEl.textContent = 'GPS aranıyor';
+    else if (controlMode === 'drive' && gpsKmh < 1.5) speedSubEl.textContent = gpsHasFix ? 'GPS: Duruyor' : 'Önizleme';
+    else speedSubEl.textContent = 'GPS Hız';
   }
   gpsBadge.classList.remove('ready', 'denied');
   if (gpsPermState === 'denied') { gpsBadge.classList.add('denied'); gpsText.textContent = 'Konum izni ver'; }
-  else if (gpsHasFix) { gpsBadge.classList.add('ready'); gpsText.textContent = `GPS • ${shownKmh} km/s`; }
+  else if (gpsHasFix) { gpsBadge.classList.add('ready'); gpsText.textContent = `GPS • ${shownKmh} km/sa`; }
   else { gpsText.textContent = 'GPS aranıyor...'; }
 }
 
 function evaluateAutoGear(now) {
   if (controlMode !== 'auto') return;
-  if (effectiveGear === 'park') {
-    stopSinceMs = null;
-    if (gpsHasFix && gpsKmh >= DRIVE_TRIGGER_KMH) {
-      if (moveSinceMs === null) moveSinceMs = now;
-      if (now - moveSinceMs >= DRIVE_HOLD_MS) { moveSinceMs = null; applyEffectiveGear('drive'); }
-    } else moveSinceMs = null;
-  } else {
-    moveSinceMs = null;
-    if (!gpsHasFix || gpsKmh <= PARK_TRIGGER_KMH) {
-      if (stopSinceMs === null) stopSinceMs = now;
-      if (now - stopSinceMs >= PARK_HOLD_MS) { stopSinceMs = null; applyEffectiveGear('park'); }
-    } else stopSinceMs = null;
+  const target = autoGearTarget(effectiveGear, gpsHasFix, gpsKmh);
+  if (!target) { gearPendingSince = null; return; }
+  if (gearPendingSince === null) gearPendingSince = now;
+  if (now - gearPendingSince >= (target === 'drive' ? DRIVE_HOLD_MS : PARK_HOLD_MS)) {
+    gearPendingSince = null;
+    applyEffectiveGear(target);
   }
 }
 
@@ -8920,19 +8993,8 @@ window.__onGpsUpdate = (_rawKmh, hasFix, _accuracy, permState) => {
     gpsHasFix = false;
     gpsKmh = 0;
     outlierPose = null;
-    if (acceptedPose) {
-      gpsLat = gpsLon = null;
-      osmHasSimPose = false;
-      osmMatchedWayIdx = -1;
-      matchedRoadName = '';
-      matchedMaxSpeed = 0;
-      roadTrack = null;
-      roadJoin = null;
-      roadCandidate = null;
-      hasGpsHeading = false;
-      updateEnvBadge();
-      syncRoadVisibility();
-    }
+    gearPendingSince = null;
+    // Keep the last map transform until an accepted live fix arrives.
   }
   updateSpeedDisplay();
 };
@@ -9363,7 +9425,10 @@ function setupArticulatedParts(stage, modelRoot, chassisGroup = stage) {
     if (unionBox.isEmpty()) return;
     const center = unionBox.getCenter(new THREE.Vector3());
     const isLeftSide = center.x >= 0;
-    const hinge = new THREE.Vector3(isLeftSide ? unionBox.max.x : unionBox.min.x, center.y, unionBox.max.z - 0.04);
+    const hinge = nodes[0].getWorldPosition(new THREE.Vector3());
+    if (Math.abs(hinge.z - unionBox.max.z) > 0.35 || Math.abs(hinge.x - center.x) > 0.32) {
+      hinge.set(isLeftSide ? unionBox.max.x : unionBox.min.x, center.y, unionBox.max.z - 0.04);
+    }
     const pivot = new THREE.Group();
     pivot.position.copy(chassisGroup.worldToLocal(hinge));
     chassisGroup.add(pivot);
@@ -9377,7 +9442,10 @@ function setupArticulatedParts(stage, modelRoot, chassisGroup = stage) {
     doorSlots.TRUNK.forEach((n) => unionBox.union(computeVisibleBox(n)));
     if (!unionBox.isEmpty()) {
       const center = unionBox.getCenter(new THREE.Vector3());
-      const hinge = new THREE.Vector3(center.x, unionBox.max.y, unionBox.max.z - 0.03);
+      const hinge = doorSlots.TRUNK[0].getWorldPosition(new THREE.Vector3());
+      if (Math.abs(hinge.y - unionBox.max.y) > 0.25 || Math.abs(hinge.z - unionBox.max.z) > 0.35) {
+        hinge.set(center.x, unionBox.max.y, unionBox.max.z - 0.03);
+      }
       const pivot = new THREE.Group();
       pivot.position.copy(chassisGroup.worldToLocal(hinge));
       chassisGroup.add(pivot);
@@ -9839,6 +9907,9 @@ function stopCarLoop() {
 window.__setHostRenderPaused = (paused) => {
   hostRenderPaused = paused;
   if (paused) {
+    gearPendingSince = null;
+    if (danceMode) setDanceMode(false, true);
+    if (activeTab === 'fireplace') pauseFireplace();
     stopCarLoop();
     cancelVectorRoadTimer();
     vectorRoadRequest?.controller.abort();
@@ -9849,9 +9920,11 @@ window.__setHostRenderPaused = (paused) => {
 };
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) stopFallbackGeolocation();
+  if (document.hidden) { gearPendingSince = null; stopFallbackGeolocation(); }
   else initFallbackGeolocation();
   if (document.hidden) {
+    if (danceMode) setDanceMode(false, true);
+    if (activeTab === 'fireplace') pauseFireplace();
     stopCarLoop();
     cancelVectorRoadTimer();
     vectorRoadRequest?.controller.abort();
@@ -10060,23 +10133,35 @@ fpVideo.addEventListener('error', () => {
   showFpError(`Şömine açılamadı (Kod ${code})`);
 });
 
+let playbackId = 0, duckUntil = 0;
 function playFireplaceFromGesture() {
+  const id = ++playbackId;
+  const current = () => id === playbackId && activeTab === 'fireplace' && !document.hidden && !hostRenderPaused;
+  if (!current()) return;
   resetFpIdle(); hideFpError();
   if (fpVideo.error || fpVideo.readyState === 0) { fpVideo.src = VIDEO_URL; fpVideo.load(); }
-  fpVideo.play().then(() => { btnFpPlay.textContent = 'Duraklat'; btnFpPlay.classList.add('active'); }).catch(() => {
+  fpVideo.play().then(() => { if (!current()) return; btnFpPlay.textContent = 'Duraklat'; btnFpPlay.classList.add('active'); }).catch(() => {
+    if (!current()) return;
     fpVideo.muted = true; btnFpMute.textContent = 'Sesi Aç'; btnFpMute.classList.add('active');
-    fpVideo.play().then(() => showToast('Ses için "Sesi Aç" butonuna dokun.', 2400)).catch(() => showFpError('Video başlatılamadı'));
+    fpVideo.play().then(() => current() && showToast('Ses için "Sesi Aç" butonuna dokun.', 2400)).catch(() => current() && showFpError('Video başlatılamadı'));
   });
 }
 
-function pauseFireplace() { if (!fpVideo.paused) fpVideo.pause(); btnFpPlay.textContent = 'Oynat'; btnFpPlay.classList.remove('active'); }
+function pauseFireplace() {
+  playbackId++;
+  clearTimeout(fpIdleTimer);
+  if (!fpVideo.paused) fpVideo.pause();
+  btnFpPlay.textContent = 'Oynat';
+  btnFpPlay.classList.remove('active');
+}
 
 function duckFireplace(durationMs) {
   if (fpVideo.paused || fpVideo.muted) return;
   if (fpDuckTimer === null) fpSavedVol = fpVideo.volume;
-  fpVideo.volume = Math.max(0.05, fpSavedVol * 0.22);
+  fpVideo.volume = fpSavedVol * 0.22;
+  duckUntil = Math.max(duckUntil, performance.now() + durationMs);
   clearTimeout(fpDuckTimer);
-  fpDuckTimer = setTimeout(() => { fpVideo.volume = fpSavedVol; fpDuckTimer = null; }, durationMs);
+  fpDuckTimer = setTimeout(() => { fpVideo.volume = fpSavedVol; fpDuckTimer = null; }, duckUntil - performance.now());
 }
 
 btnFpPlay.addEventListener('click', (e) => { e.stopPropagation(); if (fpVideo.paused) playFireplaceFromGesture(); else { pauseFireplace(); resetFpIdle(); } });
@@ -10084,7 +10169,7 @@ btnFpMute.addEventListener('click', (e) => { e.stopPropagation(); fpVideo.muted 
 fpVolume.addEventListener('pointerdown', (e) => { e.stopPropagation(); resetFpIdle(); });
 fpVolume.addEventListener('touchstart', (e) => { e.stopPropagation(); resetFpIdle(); }, { passive: true });
 fpVolume.addEventListener('input', () => {
-  const val = parseFloat(fpVolume.value); fpSavedVol = val; fpVideo.volume = val;
+  const val = parseFloat(fpVolume.value); fpSavedVol = val; fpVideo.volume = fpDuckTimer === null ? val : val * 0.22;
   if (val > 0 && fpVideo.muted) { fpVideo.muted = false; btnFpMute.textContent = 'Sesi Kapat'; btnFpMute.classList.remove('active'); }
   resetFpIdle();
 });
@@ -10112,22 +10197,29 @@ async function ensureAudioReady() {
     audioCtx = new AudioCtx();
   }
   if (audioCtx.state === 'suspended') await audioCtx.resume().catch(() => {});
-  if (!soundBuffers.length && !soundsLoading) {
+  if (soundBuffers.filter(Boolean).length < SOUND_URLS.length && !soundsLoading) {
     fartStatus.textContent = 'Ses efektleri yükleniyor...';
-    soundsLoading = Promise.all(SOUND_URLS.map(async (url) => {
+    soundsLoading = Promise.allSettled(SOUND_URLS.map(async (url, i) => {
+      if (soundBuffers[i]) return soundBuffers[i];
       const res = await fetch(url);
       if (!res.ok) throw new Error(url + ' (' + res.status + ')');
       return audioCtx.decodeAudioData(await res.arrayBuffer());
     })).then((buffers) => {
-      soundBuffers.push(...buffers);
-      fartStatus.textContent = buffers.length + ' ses efekti hazır - bir koltuğa dokun.';
+      buffers.forEach((result, i) => {
+        if (result.status === 'fulfilled') soundBuffers[i] = result.value;
+        else console.warn(SOUND_URLS[i], result.reason);
+      });
+      const count = soundBuffers.filter(Boolean).length;
+      const stereo = audioCtx.destination.maxChannelCount !== 4;
+      fartStatus.textContent = count ? count + ' efekt hazır.' +
+        (stereo ? ' Arka koltuklar stereo simülasyonla çalar.' : ' Bir koltuğa dokun.') : 'Ses efektleri yüklenemedi.';
     }).catch((error) => {
       console.error('Ses yükleme hatası:', error);
       fartStatus.textContent = 'Ses efektleri yüklenemedi.';
     }).finally(() => { soundsLoading = null; });
   }
   if (soundsLoading) await soundsLoading;
-  return soundBuffers.length > 0;
+  return soundBuffers.some(Boolean);
 }
 
 function animateSeat(seatKey) {
@@ -10139,10 +10231,12 @@ function animateSeat(seatKey) {
 
 async function fireSeatSound(seatKey) {
   const ready = await ensureAudioReady();
-  if (!ready || !audioCtx) return;
+  if (!ready || !audioCtx) { fartStatus.textContent = 'Ses efektleri yüklenemedi.'; return; }
   const meta = SEAT_META[seatKey] || SEAT_META.FL;
-  const idx = selectedSoundIdx >= 0 && selectedSoundIdx < soundBuffers.length ? selectedSoundIdx : Math.floor(Math.random() * soundBuffers.length);
+  const available = SOUND_URLS.map((_, i) => i).filter(i => soundBuffers[i]);
+  const idx = selectedSoundIdx >= 0 ? selectedSoundIdx : available[Math.floor(Math.random() * available.length)];
   const buffer = soundBuffers[idx];
+  if (!buffer) { fartStatus.textContent = 'Seçilen efekt yüklenemedi.'; return; }
   const src = audioCtx.createBufferSource();
   src.buffer = buffer;
   src.playbackRate.value = 0.86 + Math.random() * 0.28;

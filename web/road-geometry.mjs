@@ -33,7 +33,44 @@ export async function prepareRoadTile(ways, lat, lon, isCurrent, yieldFrame = ()
     }
   }
   if (!isCurrent()) return null;
-  return { project, rawWaysConverted, isPinnedNode: (point) => (nodeWayCounts.get(nodeKey(point.e, point.n)) || 0) >= 2 };
+  const isPinnedNode = point => nodeWayCounts.get(nodeKey(point.e, point.n)) >= 2;
+  // Allow through connections, but not dead-end driveways to individual buildings.
+  const roads = rawWaysConverted.filter(({way, rawPts}) => !way.driveway ||
+    (isPinnedNode(rawPts[0]) && isPinnedNode(rawPts.at(-1))));
+  return { project, rawWaysConverted: roads, isPinnedNode };
+}
+
+// Follow unambiguous end-to-end chains without merging road IDs or lane attributes.
+export function roadChains(roads) {
+  const ends = new Map(), visited = new Set(), chains = [];
+  const key = p => nodeKey(p.e, p.n);
+  for (const road of roads) {
+    for (const p of [road.wayPts[0], road.wayPts.at(-1)]) {
+      const id = key(p);
+      if (!ends.has(id)) ends.set(id, []);
+      ends.get(id).push(road);
+    }
+  }
+  for (const open of [true, false]) {
+    for (const seed of roads) {
+      if (visited.has(seed)) continue;
+      const a = key(seed.wayPts[0]), b = key(seed.wayPts.at(-1));
+      if (open && ends.get(a).length === 2 && ends.get(b).length === 2) continue;
+      const start = ends.get(a).length !== 2 ? a : b;
+      const parts = [];
+      let id = start, road = seed;
+      while (road && !visited.has(road)) {
+        visited.add(road);
+        const reversed = key(road.wayPts[0]) !== id;
+        parts.push({ road, reversed });
+        id = key(reversed ? road.wayPts[0] : road.wayPts.at(-1));
+        const next = ends.get(id);
+        road = next.length === 2 ? next.find(item => !visited.has(item)) : null;
+      }
+      chains.push({ parts, closed: id === start });
+    }
+  }
+  return chains;
 }
 
 const ROAD_INDEX_CELL_M = 40;
@@ -65,16 +102,24 @@ export function indexRoadGeometry(osmSegments, osmWays, osmSegmentCells, osmExit
   }
 
   for (const way of osmWays) {
-    if (way.isClosedLoop || !way.segs.length) continue;
-    for (const sign of [1, -1]) {
-      if (way.oneway && way.oneway !== sign) continue;
-      const segment = sign === 1 ? way.segs[0] : way.segs[way.segs.length - 1];
-      const e = sign === 1 ? segment.e0 : segment.e1;
-      const n = sign === 1 ? segment.n0 : segment.n1;
-      const exit = { way, sign, e, n };
-      for (let x = roadCell(e - gapM); x <= roadCell(e + gapM); x++) {
-        for (let z = roadCell(n - gapM); z <= roadCell(n + gapM); z++) {
-          addRoadCell(osmExitCells, x, z, exit);
+    if (!way.segs.length) continue;
+    for (let i = 0; i <= way.segs.length; i++) {
+      if (i === way.segs.length && way.isClosedLoop) continue;
+      const before = way.segs[i - 1] || (way.isClosedLoop ? way.segs.at(-1) : null);
+      const after = way.segs[i];
+      if (i && after && !after.junction) continue;
+      for (const sign of [1, -1]) {
+        if (way.oneway && way.oneway !== sign) continue;
+        const segment = sign === 1 ? after : before;
+        if (!segment) continue;
+        const e = sign === 1 ? segment.e0 : segment.e1;
+        const n = sign === 1 ? segment.n0 : segment.n1;
+        const distance = (segment.cumStart || 0) + (sign < 0 ? segment.len : 0);
+        const exit = { way, sign, e, n, distance, segment };
+        for (let x = roadCell(e - gapM); x <= roadCell(e + gapM); x++) {
+          for (let z = roadCell(n - gapM); z <= roadCell(n + gapM); z++) {
+            addRoadCell(osmExitCells, x, z, exit);
+          }
         }
       }
     }
@@ -122,7 +167,10 @@ export function findRoadMatch(segments, e, n, refHeadingDeg, useHeading, isMovin
     if (useHeading) {
       const angDiff = Math.abs(shortestAngleDiffDeg(refHeadingDeg, travelBearingDeg));
       headingPenalty = (angDiff / 45.0) * (isMoving ? 5.5 : 2.5);
-      if (!lock && isMoving && angDiff > 65) continue;
+      if (!lock && isMoving && angDiff > 65) {
+        if (angDiff > 100 || dist > Math.min(3, seg.halfW)) continue;
+        headingPenalty += 5;
+      }
       if (seg.oneway !== 0 && angDiff > 105) headingPenalty += 12.0;
     }
 

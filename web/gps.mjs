@@ -1,3 +1,14 @@
+export function autoGearTarget(gear, hasFix, speed) {
+  if (!hasFix) return null;
+  if (gear === 'park' && speed > 3) return 'drive';
+  if (gear === 'drive' && speed <= 1.5) return 'park';
+  return null;
+}
+
+export function exceedsSpeedLimit(speed, limit, hasFix) {
+  return hasFix && Number.isFinite(limit) && limit > 0 && speed > limit;
+}
+
 export function classifyGpsFix(fix, previous, outlier, lastSpeedKmh, now, limits) {
   const { lat, lon, accuracy, timestamp, speedKmh } = fix;
   if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lon) || Math.abs(lon) > 180 ||
