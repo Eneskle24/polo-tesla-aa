@@ -933,7 +933,7 @@ public class PoloWebEngine implements LocationListener {
             }
         }
 
-        if (!simulating) fetchWeatherIfNeeded(lat, lon);
+        fetchWeatherIfNeeded(lat, lon);
         if (loc.isFromMockProvider() || (isGpsSource && acc <= 100f)
                 || (!Double.isFinite(roadTargetLat) && !isGpsSource && acc <= 1500f)) {
             boolean moved = !Double.isFinite(lastSentLat) || distanceMeters(lat, lon, lastSentLat, lastSentLon) >= 20.0;
@@ -1274,6 +1274,7 @@ public class PoloWebEngine implements LocationListener {
     private static int parseMaxSpeedKmh(String raw) {
         if (raw == null || raw.isEmpty()) return 0;
         String s = raw.trim().toLowerCase(Locale.US);
+        if ("tr:urban".equals(s)) return 50;
         if (!s.matches("[0-9]{1,3} *(km/h|kmh|kph|mph)?")) return 0;
         double v = parsePositiveMeters(s);
         if (s.endsWith("mph")) v *= 1.60934;
