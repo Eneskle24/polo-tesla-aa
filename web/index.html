@@ -22,6 +22,7 @@
           <span class="gps-dot"></span>
           <span id="gps-text">GPS bekleniyor</span>
         </button>
+        <span id="weather-chip" class="gps-pill"></span>
       </div>
 
       <div id="top-right-stack" class="top-right-stack">
@@ -75,6 +76,7 @@
         <button id="btn-trunk" class="chip-btn toggle-btn" type="button">Bagaj</button>
         <button id="btn-dance" class="chip-btn toggle-btn" type="button">Dans Modu</button>
         <button id="btn-theme" class="chip-btn toggle-btn" type="button">Tema: Oto</button>
+        <button id="btn-simulation" class="chip-btn toggle-btn" aria-pressed="false" type="button">Simülasyon</button>
       </div>
 
       <audio
@@ -179,6 +181,7 @@
   </main>
 
   <!-- Alt Menü -->
+  <button id="dock-toggle" type="button" aria-controls="bottom-dock" aria-label="Menüyü gizle">⌄</button>
   <nav id="bottom-dock" class="dock" aria-label="Ana Menü">
     <button class="dock-btn active" data-tab="car" type="button">
       <svg viewBox="0 0 24 24" class="dock-icon">

@@ -72,6 +72,21 @@ export function createRouteTracker(route) {
   let current = null, maneuverIndex = 0, latestFix = -Infinity, offRouteFixes = 0, result = null;
 
   return {
+    length,
+    progressMeters: () => current?.meters || 0,
+    sample(distance) {
+      const d = Math.max(0, Math.min(distance, length));
+      let lo = 0, hi = segments.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >>> 1;
+        if (segments[mid].start <= d) lo = mid;
+        else hi = mid - 1;
+      }
+      const seg = segments[lo];
+      const offset = d - seg.start;
+      return {lat: origin[0] + (seg.n + offset*seg.un)/METERS_PER_DEGREE,
+        lon: origin[1] + (seg.e + offset*seg.ue)/metersPerLon, heading: seg.heading};
+    },
     visibleRange() {
       const meters = current?.meters || 0;
       let first = 0, last = points.length - 1;

@@ -175,7 +175,7 @@ const ROAD_LINK_GAP_M = 2.5;
 const ROAD_LINK_LOOK_AHEAD_M = 8;
 const ROAD_JOIN_SAMPLES = 12;
 const FP_IDLE_MS = 3500;
-const DOCK_IDLE_MS = 2000;
+const DOCK_IDLE_MS = 3000;
 
 const OSM_MATCH_MAX_DIST_M = 30.0;
 const OSM_CAR_MARGIN_M = 0.92;
@@ -421,23 +421,20 @@ const dockButtons = document.querySelectorAll('.dock-btn');
 const bottomDock = document.getElementById('bottom-dock');
 let dockIdleTimer;
 
-function wakeDock() {
-  bottomDock.classList.remove('is-idle');
-  document.body.classList.remove('dock-idle');
-  bottomDock.inert = false;
+const dockToggle = document.getElementById('dock-toggle');
+function setDockOpen(open) {
   clearTimeout(dockIdleTimer);
-  dockIdleTimer = setTimeout(() => {
-    bottomDock.classList.add('is-idle');
-    document.body.classList.add('dock-idle');
-    bottomDock.inert = true;
-  }, DOCK_IDLE_MS);
+  bottomDock.classList.toggle('is-idle', !open);
+  document.body.classList.toggle('dock-idle', !open);
+  bottomDock.inert = !open;
+  dockToggle.textContent = open ? '⌄' : '⌃';
+  dockToggle.setAttribute('aria-expanded', String(open));
+  dockToggle.setAttribute('aria-label', open ? 'Menüyü gizle' : 'Menüyü aç');
+  if (open) dockIdleTimer = setTimeout(() => setDockOpen(false), DOCK_IDLE_MS);
 }
-
-document.addEventListener('pointerdown', () => clearTimeout(dockIdleTimer), { capture: true, passive: true });
-document.addEventListener('pointerup', () => setTimeout(wakeDock, 0), { capture: true, passive: true });
-document.addEventListener('pointercancel', wakeDock, { capture: true, passive: true });
-document.addEventListener('keydown', wakeDock, true);
-wakeDock();
+dockToggle.addEventListener('click', () => setDockOpen(bottomDock.classList.contains('is-idle')));
+bottomDock.addEventListener('pointerdown', () => setDockOpen(true));
+setDockOpen(true);
 const views = {
   car: document.getElementById('view-car'),
   fireplace: document.getElementById('view-fireplace'),
@@ -445,8 +442,9 @@ const views = {
 };
 
 function switchTab(tab) {
-  wakeDock();
+  if (!bottomDock.classList.contains("is-idle")) setDockOpen(true);
   if (tab === activeTab) return;
+  if (simulation && tab !== 'car') switchSimulation(false);
   activeTab = tab;
 
   dockButtons.forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tab));
@@ -859,7 +857,6 @@ function updateEnvBadge() {
   }
   if (isOsmRoadEffective()) {
     parts.push(matchedRoadName || 'OSM Sokak');
-    parts.push(osmData.source === 'openfreemap' ? '© OpenStreetMap · © OpenMapTiles' : '© OpenStreetMap');
   } else if (roadMode !== 'classic' && (effectiveGear === 'drive' || roadMode === 'osm' || acceptedPose?.mock)) {
     if (osmRoadState === 'unavailable') parts.push('OSM bağlantısı bekleniyor');
     else if (osmRoadState === 'loading') parts.push('OSM yolu ve binalar yükleniyor');
@@ -872,12 +869,10 @@ function updateEnvBadge() {
     parts.push(matchedRoadName ? matchedRoadName : 'Şehir Sürüşü');
   }
 
-  const condLabel = WEATHER_LABELS[weather] || 'Açık';
-  if (weatherOverride === 'auto' && wxData && Number.isFinite(wxData.tempC)) {
-    parts.push(`${Math.round(wxData.tempC)}° ${condLabel}`);
-  } else {
-    parts.push(condLabel);
-  }
+  const icons = { clear: '☀️', cloudy: '☁️', fog: '🌫️', rain: '🌧️', snow: '❄️', storm: '⛈️' };
+  const temp = Number.isFinite(wxData?.tempC) ? Math.round(wxData.tempC) + '° ' : '';
+  document.getElementById('weather-chip').textContent =
+    (icons[weather] || '☀️') + ' ' + temp + (WEATHER_LABELS[weather] || 'Açık');
 
   envBadgeEl.textContent = parts.join('  •  ');
   envBadgeEl.classList.remove('hidden');
@@ -947,7 +942,7 @@ window.__onUiPrefsSync = (prefsObj) => {
     syncXmasVisibility();
     needTheme = true;
   }
-  if (typeof prefsObj.road_mode === 'string' && ['auto', 'osm', 'classic'].includes(prefsObj.road_mode) && prefsObj.road_mode !== roadMode) {
+  if (!simulation && typeof prefsObj.road_mode === 'string' && ['auto', 'osm', 'classic'].includes(prefsObj.road_mode) && prefsObj.road_mode !== roadMode) {
     roadMode = prefsObj.road_mode;
     roadModeButtons.forEach((b) => b.classList.toggle('active', b.dataset.envRoad === roadMode));
     syncRoadVisibility();
@@ -1262,13 +1257,9 @@ function buildEnvUI() {
   }
 
   buildNavModal();
+  readNavStore();
 
   if (gpsBadge && gpsBadge.parentElement && !document.getElementById('env-badge')) {
-    if (typeof ResizeObserver === 'function') {
-      new ResizeObserver(([entry]) => {
-        speedHud.style.setProperty('--badge-height', Math.max(32, entry.contentRect.height) + 'px');
-      }).observe(gpsBadge.parentElement);
-    }
     envBadgeEl = document.createElement('button');
     envBadgeEl.type = 'button';
     envBadgeEl.id = 'env-badge';
@@ -1398,6 +1389,7 @@ function buildEnvUI() {
 }
 
 function setRoadMode(mode) {
+  if (simulation) switchSimulation(false);
   roadMode = mode;
   writeUiPref('road_mode', mode);
   roadModeButtons.forEach((b) => b.classList.toggle('active', b.dataset.envRoad === mode));
@@ -1476,36 +1468,83 @@ function cycleOrResetCamera() {
 /* =========================
    ÜCRETSİZ ROTA & FAVORİ YÖNETİMİ (OSRM + PHOTON/NOMINATIM)
 ========================= */
+function validPlace(p) {
+  return Number.isFinite(p?.lat) && Number.isFinite(p.lon) && Math.abs(p.lat) <= 90 && Math.abs(p.lon) <= 180;
+}
+
 function readNavStore() {
-  let raw = '';
-  try {
-    if (window.AndroidBridge && typeof window.AndroidBridge.getNavFavorites === 'function') {
-      raw = window.AndroidBridge.getNavFavorites() || '';
-    }
-  } catch (_) {}
-  if (!raw) {
-    try { raw = localStorage.getItem('polo_nav_store') || ''; } catch (_) {}
+  const stores = [];
+  for (const read of [() => window.AndroidBridge?.getNavFavorites?.(), () => localStorage.getItem('polo_nav_store')]) {
+    try {
+      const data = JSON.parse(read());
+      if (!Array.isArray(data?.favs)) continue;
+      const slots = new Set();
+      const favs = data.favs.filter(validPlace).filter(item => {
+        if (!['home','work'].includes(item.slot)) return true;
+        if (slots.has(item.slot)) return false;
+        slots.add(item.slot);
+        return true;
+      }).map((item,i) => ({...item, id:item.id || item.slot + '-' + i}));
+      stores.push({version: Number(data.version) || 0, favs,
+        recents: Array.isArray(data.recents) ? data.recents.filter(validPlace) : []});
+    } catch (_) {}
   }
+  stores.sort((a,b) => b.version - a.version || b.favs.length - a.favs.length);
+  const store = stores[0] || {version:0, favs:[], recents:[]};
+  if (stores.length && (stores.length < 2 || stores[1].version !== store.version ||
+      stores[1].favs.length !== store.favs.length)) persistPlaces(store);
+  return store;
+}
+
+function persistPlaces(store) {
+  const json = JSON.stringify(store);
+  let saved = false;
   try {
-    const parsed = raw ? JSON.parse(raw) : null;
-    if (parsed && typeof parsed === 'object') {
-      return {
-        favs: Array.isArray(parsed.favs) ? parsed.favs : [],
-        recents: Array.isArray(parsed.recents) ? parsed.recents : []
-      };
+    if (window.AndroidBridge?.saveNavFavorites) {
+      window.AndroidBridge.saveNavFavorites(json);
+      saved = true;
     }
   } catch (_) {}
-  return { favs: [], recents: [] };
+  try { localStorage.setItem('polo_nav_store', json); saved = true; } catch (_) {}
+  if (!saved) showToast('Kayıt saklanamadı', 2000);
+  return saved;
 }
 
 function writeNavStore(store) {
-  const str = JSON.stringify(store);
-  try {
-    if (window.AndroidBridge && typeof window.AndroidBridge.saveNavFavorites === 'function') {
-      window.AndroidBridge.saveNavFavorites(str);
-    }
-  } catch (_) {}
-  try { localStorage.setItem('polo_nav_store', str); } catch (_) {}
+  store.version = Math.max(Date.now(), store.version + 1);
+  return persistPlaces(store);
+}
+
+function placeAction(label, action, danger = false) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'env-pill-btn' + (danger ? ' delete-place' : '');
+  button.textContent = label;
+  button.addEventListener('click', action);
+  return button;
+}
+
+function placeRow(parent, button, place, saved) {
+  const row = document.createElement('div');
+  row.className = 'place-row';
+  row.append(button);
+  if (saved) {
+    const remove = placeAction('✕', () => {
+      const question = document.createElement('small');
+      question.textContent = place.name + ' kaydı silinsin mi?';
+      row.replaceChildren(question, placeAction('İptal', renderNavLists), placeAction('Sil', () => {
+        const store = readNavStore();
+        store.favs = store.favs.filter(item => item.id !== place.id);
+        store.recents = store.recents.filter(item => item.lat !== place.lat || item.lon !== place.lon);
+        if (writeNavStore(store)) renderNavLists();
+      }, true));
+    }, true);
+    remove.setAttribute('aria-label', place.name + ' kaydını sil');
+    row.append(remove);
+  } else {
+    row.append(placeAction('☆', () => saveNavSlot('fav', place.name || 'Favori', place.lat, place.lon)));
+  }
+  parent.append(row);
 }
 
 function saveNavSlot(slotKey, label, lat, lon) {
@@ -1514,9 +1553,11 @@ function saveNavSlot(slotKey, label, lat, lon) {
     return;
   }
   const store = readNavStore();
-  store.favs = store.favs.filter((f) => f.slot !== slotKey);
-  store.favs.unshift({ slot: slotKey, name: label, lat, lon });
-  writeNavStore(store);
+  const single = slotKey === 'home' || slotKey === 'work';
+  if (single) store.favs = store.favs.filter(f => f.slot !== slotKey);
+  const id = single ? slotKey : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+  store.favs.unshift({ id, slot: slotKey, name: label, lat, lon });
+  if (!writeNavStore(store)) return;
   renderNavLists();
   showToast(`${label} kaydedildi`, 1500);
 }
@@ -1541,7 +1582,7 @@ function buildNavModal() {
       <div class="config-header">
         <div>
           <div class="config-title">Rota ve Hedef</div>
-          <div class="config-subtitle">Ücretsiz OSM / OSRM Navigasyon</div>
+          <div class="config-subtitle">© OpenStreetMap katkıcıları · OpenMapTiles · OSRM</div>
         </div>
         <button id="btn-nav-close" class="icon-close-btn" type="button" aria-label="Kapat">×</button>
       </div>
@@ -1552,6 +1593,7 @@ function buildNavModal() {
       <div class="nav-fav-actions">
         <button id="btn-save-home" class="env-pill-btn" type="button">Mevcut Konum = Ev</button>
         <button id="btn-save-work" class="env-pill-btn" type="button">Mevcut Konum = İş</button>
+        <button id="btn-save-fav" class="env-pill-btn" type="button">☆ Konumu kaydet</button>
         <button id="btn-nav-clear" class="env-pill-btn hidden" type="button">Rotayı Bitir</button>
       </div>
       <div id="nav-results-wrap" class="nav-list hidden"></div>
@@ -1571,6 +1613,10 @@ function buildNavModal() {
   document.getElementById('nav-search-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') triggerPlaceSearch();
   });
+  document.getElementById('btn-save-fav').addEventListener('click', () => {
+    const name = matchedRoadName || 'Favori';
+    saveNavSlot('fav', name, gpsLat, gpsLon);
+  });
   document.getElementById('btn-save-home').addEventListener('click', () => saveNavSlot('home', 'Ev', gpsLat, gpsLon));
   document.getElementById('btn-save-work').addEventListener('click', () => saveNavSlot('work', 'İş', gpsLat, gpsLon));
   document.getElementById('btn-nav-clear').addEventListener('click', () => {
@@ -1588,7 +1634,7 @@ function renderNavLists() {
   host.textContent = '';
 
   const items = [];
-  store.favs.forEach((f) => items.push({ ...f, tag: 'Favori' }));
+  store.favs.forEach(f => items.push({ ...f, saved:true, tag: f.lat.toFixed(5) + ', ' + f.lon.toFixed(5) }));
   store.recents.forEach((r) => items.push({ ...r, tag: 'Son' }));
 
   if (!items.length) {
@@ -1611,7 +1657,7 @@ function renderNavLists() {
     btn.appendChild(nameSpan);
     btn.appendChild(tagSpan);
     btn.addEventListener('click', () => startRouteTo(it.lat, it.lon, it.name));
-    host.appendChild(btn);
+    placeRow(host, btn, it, it.saved);
   });
 }
 
@@ -1687,11 +1733,16 @@ window.__onPlaceSearchResults = (list, requestId) => {
       btn.appendChild(subSpan);
     }
     btn.addEventListener('click', () => startRouteTo(item.lat, item.lon, item.name));
-    resWrap.appendChild(btn);
+    placeRow(resWrap, btn, item, false);
   });
 };
 
 function startRouteTo(destLat, destLon, destName) {
+  if (simulation) {
+    simulation.speed = gpsKmh = 0;
+    if (osmHasSimPose) [gpsLat,gpsLon] = anchorENToLatLon(osmSimE,osmSimN);
+    publishSimulation(simulation);
+  }
   if (!Number.isFinite(destLat) || !Number.isFinite(destLon)) return;
   if (!gpsHasFix || gpsLat === null || gpsLon === null) {
     showToast('Rota için GPS konumu bekleniyor', 2000);
@@ -1748,7 +1799,7 @@ function cancelActiveRoute() {
   pendingRouteRequest = null;
   routeFetch?.abort();
   window.__onRouteClear();
-  window.AndroidBridge?.clearRoute();
+  window.AndroidBridge?.clearRoute?.();
 }
 
 window.__onRouteUpdate = (payload, requestId) => {
@@ -1757,6 +1808,7 @@ window.__onRouteUpdate = (payload, requestId) => {
   if (payload.ts && payload.ts === osmRouteData?.ts) return;
   pendingRouteRequest = null;
   osmRouteData = payload;
+  if (simulation) { simulation.speed = 0; simulation.routeMatch = null; simulation.seg = null; }
   routeTracker = createRouteTracker(payload);
   osmRouteLastReqMs = Date.now();
   buildOsmRouteRibbon();
@@ -1919,7 +1971,7 @@ function updateOsmRouteProgress() {
       osmRouteMesh.geometry.setDrawRange(start, totalIndices - start);
     }
   }
-  if (result.arrived) {
+  if (!simulation && result.arrived) {
     showToast('Hedefe ulaştınız', 2400);
     cancelActiveRoute();
     return;
@@ -1927,7 +1979,7 @@ function updateOsmRouteProgress() {
   updateNavHud(result);
   const now = Date.now();
   const delay = result.deviationM >= 140 ? 15000 : 25000;
-  if (result.offRoute && pendingRouteRequest === null && now - lastAutoRerouteMs >= 40000 &&
+  if (!simulation && result.offRoute && pendingRouteRequest === null && now - lastAutoRerouteMs >= 40000 &&
       now - osmRouteLastReqMs >= delay && Number.isFinite(osmRouteData.destLat)) {
     lastAutoRerouteMs = now;
     startRouteTo(osmRouteData.destLat, osmRouteData.destLon, osmRouteData.name);
@@ -2672,7 +2724,7 @@ function buildWeatherEffects() {
   snowGeo.setAttribute('position', snowPosAttr);
   const flakeTex = createSoftGlowTexture('rgba(255,255,255,0.95)', 'rgba(230,242,255,0.45)', 'rgba(255,255,255,0)');
   snowMat = new THREE.PointsMaterial({
-    map: flakeTex, size: 0.2, transparent: true, opacity: 0.85, depthWrite: false, color: 0xf1f5f9
+    map: flakeTex, size: 0.32, toneMapped: false, transparent: true, opacity: 0.85, depthWrite: false, color: 0xf1f5f9
   });
   snowPoints = new THREE.Points(snowGeo, snowMat);
   snowPoints.frustumCulled = false;
@@ -7194,6 +7246,7 @@ function advanceRoadJoin(step) {
 }
 
 function refreshRoadMatch() {
+  if (simulation) return;
   if (!gpsHasFix || !acceptedPose || !osmSegments.length || Date.now() - acceptedPose.timestamp > GPS_STALE_MS) return;
   const [e, n] = latLonToAnchorEN(acceptedPose.lat, acceptedPose.lon);
   const moving = gpsKmh >= GPS_ZERO_KMH_THRESHOLD;
@@ -7276,9 +7329,260 @@ function refreshRoadMatch() {
   roadTrack.targetLane = roadTrack.center + Math.max(-0.4, Math.min(0.4, correction * 0.18));
 }
 
+const simButton = document.getElementById('btn-simulation');
+let simulation = null;
+let lastRealFix;
+try { lastRealFix = JSON.parse(readUiPref('last_real', null, 'null')); } catch (_) {}
+
+function publishSimulation(s) {
+  const timestamp = Date.now();
+  acceptedPose = {lat:gpsLat, lon:gpsLon, speedKmh:gpsKmh, timestamp, accuracy:3};
+  gpsLastUpdateMs = timestamp;
+  gpsHasFix = true;
+  gpsHeadingDeg = osmSimHeadingDeg;
+  hasGpsHeading = true;
+  updateSpeedDisplay();
+  if (window.AndroidBridge?.simulationPose) {
+    window.AndroidBridge.simulationPose(gpsLat, gpsLon, gpsHeadingDeg, s.speed);
+  } else window.__onRoadState('loading', gpsLat, gpsLon);
+}
+
+function switchSimulation(on, arrived = false) {
+  if (!!simulation === on) return;
+  simButton.classList.toggle('active', on);
+  simButton.setAttribute('aria-pressed', String(on));
+  roadTrack = roadCandidate = roadJoin = outlierPose = null;
+  osmMatchedWayIdx = -1;
+  matchedMaxSpeed = 0;
+  matchedRoadName = '';
+  osmHasSimPose = hasGpsHeading = false;
+  osmSimY = gpsKmh = 0;
+  gearPendingSince = null;
+  if (on) {
+    const {favs} = readNavStore();
+    const start = [acceptedPose?.mock ? null : acceptedPose, lastRealFix,
+      favs.find(f => f.slot === 'home'), favs.find(f => f.slot === 'work')].find(validPlace)
+      || {lat:41.019, lon:28.8926};
+    simulation = {speed:0, elapsed:0, live:null, roadMode, source:null, tracker:null,
+      manualPark:controlMode === 'park', initialFix:acceptedPose};
+    if (simulation.manualPark) setControlMode('drive');
+    if (controlMode === 'auto') driveCamStyle = 'follow';
+    if (roadMode === 'classic') roadMode = 'auto';
+    gpsLat = start.lat;
+    gpsLon = start.lon;
+    osmSimHeadingDeg = gpsHeadingDeg || 0;
+    osmTargetLat = gpsLat; osmTargetLon = gpsLon;
+    publishSimulation(simulation);
+    applyEffectiveGear('drive');
+    if (!isOsmRoadEffective()) showToast('Simülasyon için yol verisi bekleniyor', 2000);
+    if (osmRouteData && pendingRouteRequest === null) {
+      const current = routeTracker?.update(acceptedPose, null);
+      if (current?.deviationM > 35 && Number.isFinite(osmRouteData.destLat))
+        startRouteTo(osmRouteData.destLat, osmRouteData.destLon, osmRouteData.name);
+    }
+  } else {
+    const previous = simulation;
+    simulation = null;
+    if (previous.roadMode === 'classic') roadMode = 'classic';
+    acceptedPose = null;
+    gpsHasFix = false;
+    gpsLat = gpsLon = osmTargetLat = osmTargetLon = null;
+    gpsLastUpdateMs = 0;
+    pendingRoadTile = null;
+    lastRoadTileKey = null;
+    cancelVectorRoadTimer();
+    vectorRoadRequest?.controller.abort();
+    if (pendingRouteRequest !== null) cancelActiveRoute();
+    if (osmRouteData) routeTracker = createRouteTracker(osmRouteData);
+    window.AndroidBridge?.stopSimulation?.();
+    if (controlMode === 'drive' && (arrived || previous.manualPark)) setControlMode('park');
+    else if (controlMode !== 'drive') applyEffectiveGear('park');
+    if (previous.live) window.__onGpsPose(...previous.live);
+    else if (!window.AndroidBridge && previous.initialFix) {
+      const fix = previous.initialFix;
+      window.__onGpsPose(fix.lat,fix.lon,-1,fix.speedKmh,fix.accuracy,fix.timestamp,-1,fix.mock);
+    }
+    updateSpeedDisplay();
+  }
+  syncRoadVisibility();
+  updateEnvBadge();
+}
+simButton.addEventListener('click', () => switchSimulation(!simulation));
+
+function touringRoad(way) {
+  if (!way || way.totalLen < 3 || way.halfW < 2.35) return false;
+  return /^(motorway|trunk|primary|secondary|tertiary|unclassified)(_link)?$/.test(way.hw)
+    || (way.isRoundabout && way.hw !== 'service' && way.hw !== 'living_street');
+}
+
+function startTour(s) {
+  s.loopExit = s.lastLoop = s.turning = null;
+  const [e,n] = latLonToAnchorEN(gpsLat,gpsLon);
+  const eligible = osmSegments.filter(seg => touringRoad(osmWays[seg.wayIdx]));
+  const m = findRoadMatch(eligible,e,n,osmSimHeadingDeg,s.source !== null,true,null,-1,1,400)
+    || findRoadMatch(eligible,e,n,0,false,false,null,-1,1,400);
+  s.source = osmWays;
+  if (!m) {
+    switchSimulation(false);
+    showToast('Yakında uygun ana yol bulunamadı',2200);
+    return;
+  }
+  s.way = osmWays[m.seg.wayIdx];
+  s.distance = roadDistance(m);
+  s.sign = m.travelSign;
+  s.exit = undefined;
+}
+
+function tourExit(s, at = s.sign > 0 ? s.way.totalLen : 0) {
+  const end = sampleTrackedWay(s.way, at);
+  const options = osmExitCells.get(roadCell(end.e)+','+roadCell(end.n)) || [];
+  let best = null, score = Infinity;
+  for (const exit of options) {
+    if (exit.way === s.way || !touringRoad(exit.way) ||
+        Math.hypot(end.e-exit.e,end.n-exit.n) > ROAD_LINK_GAP_M) continue;
+    const turn = Math.abs(shortestAngleDiffDeg(headingAt(end,s.sign),
+      exit.segment.bearingDeg + (exit.sign < 0 ? 180 : 0)));
+    if (turn < score) { score = turn; best = exit; }
+  }
+  return best;
+}
+
+function simulationMotion(dt) {
+  const s = simulation;
+  if (pendingRouteRequest !== null) {
+    s.speed = gpsKmh = 0;
+    updateOsmTraffic(dt);
+    return 0;
+  }
+  const before = osmSimHeadingDeg;
+  const routed = !!routeTracker;
+  if (s.tracker !== routeTracker) {
+    s.tracker = routeTracker;
+    s.distance = routeTracker?.progressMeters() || 0;
+    s.source = null;
+  }
+  if (!routed && s.source !== osmWays) startTour(s);
+  if (s !== simulation || (!routed && !s.way)) return 0;
+  // Leave a mapped roundabout at a connected main-road node on the next pass.
+  if (!routed && s.way.isClosedLoop && s.way.isRoundabout && s.lastLoop !== s.way) {
+    s.lastLoop = s.way;
+    let nearest = Infinity;
+    for (const segment of s.way.segs) {
+      if (!segment.junction) continue;
+      const offset = (segment.cumStart - s.distance) * s.sign;
+      const ahead = offset > 1 ? offset : offset + s.way.totalLen;
+      if (ahead >= nearest) continue;
+      const exit = tourExit(s, segment.cumStart);
+      if (exit) { s.loopExit = {exit, distance:segment.cumStart}; nearest = ahead; }
+    }
+  }
+  if (!routed && s.loopExit && Math.abs(s.distance-s.loopExit.distance)<1) {
+    const {exit} = s.loopExit;
+    s.way = exit.way; s.distance = exit.distance; s.sign = exit.sign;
+    s.exit = undefined; s.loopExit = s.lastLoop = null;
+  }
+  const remaining = routed ? routeTracker.length - s.distance :
+    s.sign > 0 ? s.way.totalLen - s.distance : s.distance;
+  if (!routed && remaining < 24 && s.exit === undefined && !s.way.isClosedLoop) {
+    s.exit = tourExit(s);
+    // A divided road may end beside the start of its return carriageway.
+    if (!s.exit && s.way.oneway) {
+      const end = sampleTrackedWay(s.way, s.sign > 0 ? s.way.totalLen : 0);
+      const nearby = osmSegmentCells.get(roadCell(end.e) + ',' + roadCell(end.n)) || [];
+      const reverse = normalizeDeg(headingAt(end, s.sign) + 180);
+      const back = findRoadMatch(nearby.filter(seg => seg.wayIdx !== s.way.wayIdx &&
+        touringRoad(osmWays[seg.wayIdx]) && seg.br === s.way.br),end.e,end.n,reverse,true,true,null,-1,1,12);
+      if (back && back.dist <= 12 && Math.abs(shortestAngleDiffDeg(back.travelBearingDeg,reverse)) < 50) {
+        const way = osmWays[back.seg.wayIdx], distance = roadDistance(back);
+        if ((back.travelSign > 0 ? way.totalLen-distance : distance) > 5)
+          s.exit = {way, distance, sign:back.travelSign, returnLane:true};
+      }
+    }
+  }
+  const preview = routed ? routeTracker.sample(s.distance + 12).heading :
+    s.exit ? headingAt(sampleTrackedWay(s.exit.way,s.exit.distance),s.exit.sign) :
+    headingAt(sampleTrackedWay(s.way,s.distance + 12*s.sign),s.sign);
+  const turn = Math.abs(shortestAngleDiffDeg(preview,before));
+  const limit = (routed ? matchedMaxSpeed : s.way.ms) || 45;
+  let desired = Math.min(limit / 3.6, turn > 55 ? 4.2 : turn > 22 ? 7 : Infinity);
+  if (routed) desired = Math.min(desired, Math.sqrt(4 * Math.max(0,remaining)));
+  else if (s.exit === null || s.exit?.returnLane) desired = Math.min(desired, Math.sqrt(4*remaining));
+  if (s.turning) {
+    if (Math.abs(shortestAngleDiffDeg(s.turning.heading, before)) > 20) desired = 0;
+    else s.turning = null;
+  }
+  s.speed += Math.max(-3*dt, Math.min(2.3*dt, desired-s.speed));
+  s.speed = Math.min(s.speed, limit/3.6);
+  const step = Math.min(remaining,s.speed*dt);
+  let e,n,heading,seg;
+  if (routed) {
+    s.distance += step;
+    const pose = routeTracker.sample(s.distance);
+    [e,n] = latLonToAnchorEN(pose.lat,pose.lon);
+    heading = pose.heading;
+    if (s.elapsed + dt >= 0.25 || !osmHasSimPose || s.routeMatch === undefined || s.source !== osmWays) {
+      s.source = osmWays;
+      s.routeMatch = matchOsmSegment(e,n,heading,true,true);
+    }
+    seg = s.routeMatch?.dist < 12 ? s.routeMatch.seg : null;
+  } else {
+    s.distance += step*s.sign;
+    if (remaining <= step + 0.001 && dt > 0) {
+      if (s.way.isClosedLoop) s.distance = s.sign > 0 ? 0 : s.way.totalLen;
+      else if (s.exit) {
+        s.way = s.exit.way; s.sign = s.exit.sign; s.distance = s.exit.distance;
+        if (s.exit.returnLane) {
+          s.turning = {heading:headingAt(sampleTrackedWay(s.way,s.distance),s.sign)};
+          s.speed = 0;
+        }
+      } else {
+        s.sign *= -1;
+        s.turning = {heading:headingAt(sampleTrackedWay(s.way, s.distance),s.sign)};
+        s.speed = 0;
+      }
+      s.exit = undefined;
+    }
+    const pose = sampleTrackedWay(s.way,s.distance);
+    seg = pose.seg; e = pose.e; n = pose.n; heading = headingAt(pose,s.sign);
+  }
+  if (s.seg !== seg) {
+    const changed = s.seg?.wayIdx !== seg?.wayIdx;
+    s.seg = seg;
+    matchedMaxSpeed = seg?.maxSpeed || 0;
+    matchedRoadName = seg?.name || '';
+    if (matchedMaxSpeed) s.speed = Math.min(s.speed, matchedMaxSpeed / 3.6);
+    if (changed) { s.elapsed = 1; updateEnvBadge(); }
+  }
+  const delta = shortestAngleDiffDeg(heading,before);
+  osmSimHeadingDeg = osmHasSimPose ? normalizeDeg(before + Math.max(-105*dt, Math.min(105*dt,delta))) : heading;
+  osmSimE = e; osmSimN = n;
+  osmSimY = seg ? seg.y0 + (seg.y1-seg.y0)*Math.max(0,Math.min(1,((e-seg.e0)*seg.ux+(n-seg.n0)*seg.uz)/seg.len)) : 0;
+  osmHasSimPose = true;
+  osmTravelM = step;
+  smoothedHeadingDeg = osmSimHeadingDeg;
+  osmRotGroup.rotation.y = osmSimHeadingDeg * Math.PI/180;
+  osmWorldGroup.position.set(e,-osmSimY,-n);
+  updateOsmTraffic(dt);
+  gpsKmh = s.speed*3.6;
+  s.elapsed += dt;
+  if (s.elapsed >= 0.25 || (routed && remaining <= step + 0.02)) {
+    s.elapsed = 0;
+    [gpsLat,gpsLon] = anchorENToLatLon(e,n);
+    publishSimulation(s);
+    if (routed && remaining <= step + 0.02) {
+      cancelActiveRoute();
+      switchSimulation(false,true);
+      showToast('Hedefe ulaştınız',2400);
+      return 0;
+    }
+  }
+  return dt > 0 ? shortestAngleDiffDeg(osmSimHeadingDeg,before)/dt : 0;
+}
+
 function updateOsmMotion(dt, speedMps) {
   osmTravelM = 0;
   if (!osmRotGroup || !osmWorldGroup || !acceptedPose) return 0;
+  if (simulation) return simulationMotion(dt);
   if (!gpsHasFix) { updateOsmTraffic(dt); return 0; }
   const now = Date.now();
   const age = Math.max(0, (now - acceptedPose.timestamp) / 1000);
@@ -7392,6 +7696,10 @@ function syncRoadVisibility() {
 }
 
 window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, bearingAccuracy, mock = false) => {
+  if (simulation) {
+    simulation.live = [lat,lon,headingDeg,speedKmh,accuracy,timestamp,bearingAccuracy,mock];
+    return;
+  }
   const fix = { lat, lon, accuracy, timestamp, speedKmh, mock: mock === true };
   const hadFix = gpsHasFix;
   const mockChanged = Boolean(acceptedPose?.mock) !== fix.mock;
@@ -7437,6 +7745,10 @@ window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, beari
 
   outlierPose = null;
   acceptedPose = fix;
+  if (!fix.mock && (!validPlace(lastRealFix) || isGpsRelocation(fix,lastRealFix,100))) {
+    lastRealFix = {lat,lon};
+    if (!window.AndroidBridge) writeUiPref('last_real', JSON.stringify(lastRealFix));
+  }
   if (jump || fix.mock || reacquiring || !hadFix) {
     osmTargetLat = lat;
     osmTargetLon = lon;
@@ -8570,6 +8882,25 @@ function updateSkyAndAtmosphere(dt, instant = false) {
   skyGroup.rotation.y = (smoothedHeadingDeg * Math.PI) / 180;
 }
 
+// Shared canopy vertex colours, computed once per geometry.
+function canopySnow(geo, mat, enabled, base) {
+  if (enabled && !geo.attributes.color) {
+    geo.computeBoundingBox();
+    const {min, max} = geo.boundingBox;
+    const pos = geo.attributes.position;
+    const colors = new Float32Array(pos.count * 3);
+    const tint = new THREE.Color();
+    for (let i = 0; i < pos.count; i++) {
+      const h = (pos.getY(i) - min.y) / (max.y - min.y || 1);
+      tint.setHex(base).lerp(snowWhite, smoothstep(0.44, 0.86, h)).toArray(colors, 3*i);
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  }
+  mat.color.setHex(enabled ? 0xffffff : base);
+  if (mat.vertexColors !== enabled) { mat.vertexColors = enabled; mat.needsUpdate = true; }
+}
+const snowWhite = new THREE.Color(0xf6fbff);
+
 function applyTheme() {
   const dark = isDarkEffective();
   const weather = getEffectiveWeather();
@@ -8585,7 +8916,7 @@ function applyTheme() {
 
   if (!scene) return;
 
-  const isWet = weather === 'rain' || weather === 'storm';
+  const isWet = !isSnowy && (weather === 'rain' || weather === 'storm');
   const rimI = dark ? 1.15 : 0.85;
   const fillI = dark ? 0.50 : 0.58;
   let roadHex = dark ? 0x1c222c : 0x4b5463;
@@ -8596,7 +8927,13 @@ function applyTheme() {
   let parkHex = dark ? 0x222a36 : 0xc4cfdc;
   const expo = dark ? 1.08 : 1.0;
 
-  if (weather === 'cloudy') {
+  if (isSnowy) {
+    roadHex = dark ? 0x182232 : 0x394659;
+    roadRough = 0.58;
+    shoulderHex = dark ? 0x8296b0 : 0xf4f9ff;
+    sidewalkHex = dark ? 0x9fb2cc : 0xffffff;
+    parkHex = dark ? 0x283445 : 0xd3dde8;
+  } else if (weather === 'cloudy') {
     roadHex = dark ? 0x1b212b : 0x47505e;
   } else if (weather === 'fog') {
     roadHex = dark ? 0x222935 : 0x555f6d;
@@ -8623,12 +8960,6 @@ function applyTheme() {
     shoulderHex = dark ? 0x29303d : 0x6b7787;
     sidewalkHex = dark ? 0x343d4c : 0x7b8798;
     parkHex = dark ? 0x121822 : 0x5d6a79;
-  } else if (isSnowy) {
-    roadHex = dark ? 0x252f3d : 0x687382;
-    roadRough = 0.70;
-    shoulderHex = dark ? 0x4c586b : 0xe2eaf2;
-    sidewalkHex = dark ? 0x5a677c : 0xebf1f7;
-    parkHex = dark ? 0x283445 : 0xd3dde8;
   }
 
   if (nightEnvTarget && dayEnvTarget) scene.environment = (dark ? nightEnvTarget : dayEnvTarget).texture;
@@ -8680,17 +9011,17 @@ function applyTheme() {
     osmSidewalkMat.needsUpdate = true;
   }
   if (osmForestMat) {
-    osmForestMat.color.setHex(isSnowy ? (dark ? 0x2d4a3e : 0x7fa38c) : (dark ? 0x224a2d : 0x376e3f));
+    osmForestMat.color.setHex(isSnowy ? (dark ? 0x8b9fb2 : 0xdbe9ef) : (dark ? 0x224a2d : 0x376e3f));
     osmForestMat.emissive.setHex(dark ? 0x0e2314 : 0x000000);
     osmForestMat.emissiveIntensity = dark ? 0.50 : 0.0;
   }
   if (osmGrassMat) {
-    osmGrassMat.color.setHex(isSnowy ? (dark ? 0x38594a : 0x9abaa5) : (dark ? 0x2d6139 : 0x4b9150));
+    osmGrassMat.color.setHex(isSnowy ? (dark ? 0xa0b6cc : 0xf0f8ff) : (dark ? 0x2d6139 : 0x4b9150));
     osmGrassMat.emissive.setHex(dark ? 0x132c19 : 0x000000);
     osmGrassMat.emissiveIntensity = dark ? 0.50 : 0.0;
   }
   if (osmPitchMat) {
-    osmPitchMat.color.setHex(isSnowy ? (dark ? 0x3d6150 : 0xa5c4b0) : (dark ? 0x326b3f : 0x55a15b));
+    osmPitchMat.color.setHex(isSnowy ? (dark ? 0x98afc5 : 0xe7f2fa) : (dark ? 0x326b3f : 0x55a15b));
     osmPitchMat.emissive.setHex(dark ? 0x15301c : 0x000000);
     osmPitchMat.emissiveIntensity = dark ? 0.48 : 0.0;
   }
@@ -8734,7 +9065,7 @@ function applyTheme() {
     osmTreeCrownMats.forEach((mat, idx) => {
       const dayCols = [0x1f5434, 0x31703c, 0x3b7a42, 0x488546];
       const nightCols = [0x1a442b, 0x265830, 0x2e6134, 0x376b37];
-      mat.color.setHex(dark ? nightCols[idx % 4] : dayCols[idx % 4]);
+      canopySnow(osmTreeCrownGeos[idx], mat, isSnowy, dark ? nightCols[idx % 4] : dayCols[idx % 4]);
       mat.emissive.setHex(dark ? 0x0b1f12 : 0x000000);
       mat.emissiveIntensity = dark ? 0.36 : 0.0;
     });
@@ -8799,9 +9130,9 @@ function applyTheme() {
   }
   if (snowPoints && snowMat) {
     snowPoints.visible = isSnowy;
-    snowMat.opacity = dark ? 0.86 : 0.92;
+    snowMat.opacity = 1;
   }
-  if (isXmasActive() && (weather === 'clear' || weather === 'cloudy' || isXmasSnowForced())) {
+  if (isXmasActive() && !isSnowy && (weather === 'clear' || weather === 'cloudy')) {
     shoulderMat.color.setHex(dark ? 0x3e4b5e : 0xdfe8f2);
     if (promenadeMat) promenadeMat.color.setHex(dark ? 0x3d4b5e : 0xdde7f2);
     parkFloorMat.color.setHex(dark ? 0x222e40 : 0xcad6e4);
@@ -8812,7 +9143,8 @@ function applyTheme() {
   if (trafficTailMat) trafficTailMat.color.setHex(dark || lowVis ? 0xff2222 : 0xaa1818);
   if (trafficHeadMat) trafficHeadMat.color.setHex(dark || lowVis ? 0xffffff : 0xe2e8f0);
 
-  treeCanopyMats.forEach((mat) => {
+  treeCanopyMats.forEach((mat, i) => {
+    canopySnow(treeCanopyInsts[i].geometry, mat, isSnowy, TREE_CANOPY_COLORS[i]);
     mat.emissive.setHex(dark ? 0x0a1c10 : 0x000000);
     mat.emissiveIntensity = dark ? 0.32 : 0.0;
   });
@@ -8948,6 +9280,7 @@ function applyEffectiveGear(gear, instantCam = false) {
 }
 
 function setControlMode(mode) {
+  if (simulation && mode === 'park') switchSimulation(false);
   controlMode = mode;
   btnModeAuto.classList.toggle('active', mode === 'auto');
   btnModePark.classList.toggle('active', mode === 'park');
@@ -8971,12 +9304,14 @@ function updateSpeedDisplay() {
     else speedSubEl.textContent = 'GPS Hız';
   }
   gpsBadge.classList.remove('ready', 'denied');
-  if (gpsPermState === 'denied') { gpsBadge.classList.add('denied'); gpsText.textContent = 'Konum izni ver'; }
+  if (simulation) gpsText.textContent = 'Simülasyon';
+  else if (gpsPermState === 'denied') { gpsBadge.classList.add('denied'); gpsText.textContent = 'Konum izni ver'; }
   else if (gpsHasFix) { gpsBadge.classList.add('ready'); gpsText.textContent = `GPS • ${shownKmh} km/sa`; }
   else { gpsText.textContent = 'GPS aranıyor...'; }
 }
 
 function evaluateAutoGear(now) {
+  if (simulation) return;
   if (controlMode !== 'auto') return;
   const target = autoGearTarget(effectiveGear, gpsHasFix, gpsKmh);
   if (!target) { gearPendingSince = null; return; }
@@ -8988,6 +9323,7 @@ function evaluateAutoGear(now) {
 }
 
 window.__onGpsUpdate = (_rawKmh, hasFix, _accuracy, permState) => {
+  if (simulation) return;
   gpsPermState = permState || gpsPermState;
   if (!hasFix && gpsHasFix) {
     gpsHasFix = false;
@@ -9774,7 +10110,7 @@ function startCarLoop() {
     const dt = Math.min(0.1, (now - lastTime) / 1000);
     lastTime = now;
 
-    if (gpsHasFix && Date.now() - gpsLastUpdateMs > GPS_STALE_MS) {
+    if (!simulation && gpsHasFix && Date.now() - gpsLastUpdateMs > GPS_STALE_MS) {
       window.__onGpsUpdate(0, false, 0, gpsPermState);
       stopFallbackGeolocation();
       initFallbackGeolocation();
@@ -9907,6 +10243,7 @@ function stopCarLoop() {
 window.__setHostRenderPaused = (paused) => {
   hostRenderPaused = paused;
   if (paused) {
+    if (simulation) switchSimulation(false);
     gearPendingSince = null;
     if (danceMode) setDanceMode(false, true);
     if (activeTab === 'fireplace') pauseFireplace();
