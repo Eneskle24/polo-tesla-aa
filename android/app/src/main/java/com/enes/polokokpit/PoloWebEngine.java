@@ -282,7 +282,7 @@ public class PoloWebEngine implements LocationListener {
     private final Handler mainHandler;
     private final SharedPreferences prefs;
     private final LocationManager locationManager;
-    private final ExecutorService netExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService netExecutor = Executors.newFixedThreadPool(4);
     private final AtomicBoolean weatherFetching = new AtomicBoolean(false);
     private final AtomicBoolean overpassFetching = new AtomicBoolean(false);
 
@@ -330,6 +330,14 @@ public class PoloWebEngine implements LocationListener {
     private volatile double roadTargetLon = Double.NaN;
     private boolean roadRequestsActive;
     private long nextGpsRestartMs;
+    private long restartDelay = 12000L;
+    private Location candidate;
+    private int candidateCount;
+    private long activeTileTime;
+    private double lastSentLat = Double.NaN, lastSentLon;
+    private static final Object CACHE_LOCK = new Object();
+    private static PoloWebEngine phone, projection;
+    private boolean resumed;
     private int surfaceTop;
     private boolean poseMock;
     private String roadLoadState = "waiting";
@@ -403,6 +411,7 @@ public class PoloWebEngine implements LocationListener {
             }
             long now = System.currentTimeMillis();
             if (roadRequestsActive && hasFineLocation() && age > 5500 && now >= nextGpsRestartMs) {
+                restartDelay = Math.min(60000L, restartDelay * 2);
                 stopGpsUpdates();
                 startGpsUpdates();
             }
@@ -418,8 +427,10 @@ public class PoloWebEngine implements LocationListener {
         this.prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         this.locationManager = (LocationManager) appContext.getSystemService(Context.LOCATION_SERVICE);
         loadCachedWeather();
-        loadRoadsCacheFromDisk();
-        lastRouteJson = prefs.getString(KEY_ACTIVE_ROUTE, null);
+        netExecutor.execute(() -> {
+            synchronized (CACHE_LOCK) { loadRoadsCacheFromDisk(); }
+        });
+        lastRouteJson = readRecentRoute();
     }
 
     private void loadCachedWeather() {
@@ -455,15 +466,16 @@ public class PoloWebEngine implements LocationListener {
                 JSONArray ways = tile.optJSONArray("ways");
                 double lat = tile.optDouble("lat"), lon = tile.optDouble("lon");
                 if (ways != null && ways.length() > 0 && Double.isFinite(lat) && Double.isFinite(lon)) {
-                    lastRoadsJson = json;
                     long savedAt = tile.optLong("ts", f.lastModified());
-                    synchronized (roadTileCache) {
-                        roadTileCache.add(new RoadTile(lat, lon, savedAt, json));
-                    }
-                    if (System.currentTimeMillis() - savedAt <= TILE_CACHE_TTL_MS) {
-                        overpassLat = lat;
-                        overpassLon = lon;
-                    }
+                    long age = System.currentTimeMillis() - savedAt;
+                    if (age < 0 || age > TILE_CACHE_TTL_MS) return;
+                    mainHandler.post(() -> {
+                        if (netExecutor.isShutdown() || lastRoadsJson != null) return;
+                        synchronized (roadTileCache) {
+                            roadTileCache.add(new RoadTile(lat, lon, savedAt, json));
+                        }
+                        fetchOverpassRoadsIfNeeded(roadTargetLat, roadTargetLon);
+                    });
                 }
             }
         } catch (Exception ignored) {
@@ -546,6 +558,7 @@ public class PoloWebEngine implements LocationListener {
                 super.onPageFinished(view, url);
                 if (!entryUrl.equals(url)) return;
                 setSurfaceTop(surfaceTop);
+                if (!roadRequestsActive) view.evaluateJavascript("window.__setHostRenderPaused?.(true)", null);
                 sentRoadsJson = null;
                 pushUiPrefsToJs();
                 pushGpsToJs(lastKmh, lastFixTimeMs > 0, lastAccuracy);
@@ -620,6 +633,10 @@ public class PoloWebEngine implements LocationListener {
     }
 
     public void onPermissionResult() {
+        if (!roadRequestsActive) {
+            if (projection != null && projection != this) projection.onPermissionResult();
+            return;
+        }
         if (hasFineLocation()) {
             startGpsUpdates();
         } else if (hasAnyLocation()) {
@@ -657,7 +674,7 @@ public class PoloWebEngine implements LocationListener {
             if (hasAnyLocation()) seedEnvFromCoarseLocation();
             return;
         }
-        nextGpsRestartMs = System.currentTimeMillis() + 12000L;
+        nextGpsRestartMs = System.currentTimeMillis() + restartDelay;
         if (!gpsListening) {
             try {
                 if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
@@ -726,20 +743,40 @@ public class PoloWebEngine implements LocationListener {
     }
 
     private void handleLocation(Location loc) {
-        if (loc == null) return;
+        if (!roadRequestsActive || loc == null) return;
         long now = System.currentTimeMillis();
         boolean mock = loc.isFromMockProvider();
         long timestamp = loc.getTime();
         if (now - timestamp > 5000L || timestamp > now + 1000L || timestamp <= lastFixTimeMs) return;
         float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
         if (mock) acc = Math.min(acc, 25f);
-        if (acc > 30f) return;
+        if (!Float.isFinite(acc) || acc < 0 || acc > 30f || !Double.isFinite(loc.getLatitude())
+                || !Double.isFinite(loc.getLongitude()) || Math.abs(loc.getLatitude()) > 90
+                || Math.abs(loc.getLongitude()) > 180 || !Float.isFinite(loc.getSpeed())) return;
+        // Gate the pose once, before updating the map, coast, weather and JS.
+        if (!mock && !poseMock && lastFixTimeMs > 0) {
+            double speed = Math.max(lastKmh / 3.6, loc.getSpeed());
+            double allowed = Math.min(140, Math.max(12, acc + lastAccuracy)
+                    + speed * (timestamp - lastFixTimeMs) * 0.0018);
+            if (distanceMeters(poseLat, poseLon, loc.getLatitude(), loc.getLongitude()) > allowed) {
+                if (candidate != null && timestamp <= candidate.getTime()) return;
+                double dt = candidate == null ? 4 : (timestamp - candidate.getTime()) / 1000.0;
+                candidateCount = dt <= 3 && loc.distanceTo(candidate) <= Math.max(12, acc + candidate.getAccuracy())
+                        + speed * dt ? candidateCount + 1 : 1;
+                candidate = new Location(loc);
+                if (candidateCount < 3) return;
+                hasPrevHeadingLoc = false;
+                lastHeadingDeg = Double.NaN;
+            }
+        }
+        candidate = null;
+        restartDelay = 12000L;
+        nextGpsRestartMs = now + restartDelay;
         if (poseMock != mock || timestamp - lastFixTimeMs > 5500L) {
             hasPrevHeadingLoc = false;
             lastHeadingDeg = Double.NaN;
         }
         poseMock = mock;
-        updateEnvFromLocation(loc, true);
 
         double kmh = loc.hasSpeed() ? Math.max(0.0, loc.getSpeed() * 3.6) : 0.0;
         lastLat = loc.getLatitude();
@@ -749,10 +786,11 @@ public class PoloWebEngine implements LocationListener {
         lastFixTimeMs = timestamp;
         poseLat = loc.getLatitude();
         poseLon = loc.getLongitude();
-        poseBearing = loc.hasBearing() ? normalizeBearing(loc.getBearing()) : -1.0;
-        poseBearingAccuracy = loc.hasBearingAccuracy() ? loc.getBearingAccuracyDegrees() : -1f;
+        poseBearing = loc.hasBearing() && Float.isFinite(loc.getBearing()) ? normalizeBearing(loc.getBearing()) : -1.0;
+        poseBearingAccuracy = loc.hasBearingAccuracy() && Float.isFinite(loc.getBearingAccuracyDegrees()) ? loc.getBearingAccuracyDegrees() : -1f;
         pushGpsToJs(kmh, true, acc);
         pushPoseToJs();
+        updateEnvFromLocation(loc, true);
     }
 
     private void updateEnvFromLocation(Location loc, boolean isGpsSource) {
@@ -760,7 +798,7 @@ public class PoloWebEngine implements LocationListener {
         float acc = loc.hasAccuracy() ? loc.getAccuracy() : 999f;
         double lat = loc.getLatitude();
         double lon = loc.getLongitude();
-        if (!isGpsSource && (loc.isFromMockProvider() || System.currentTimeMillis() - loc.getTime() > 10000L)) return;
+        if (!isGpsSource && (lastFixTimeMs > 0 || loc.isFromMockProvider() || System.currentTimeMillis() - loc.getTime() > 10000L)) return;
         if (!Double.isFinite(lat) || !Double.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return;
         if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || (isGpsSource && (acc <= 35f || loc.isFromMockProvider()))) {
             lastLat = lat;
@@ -866,7 +904,7 @@ public class PoloWebEngine implements LocationListener {
         fetchWeatherIfNeeded(lat, lon);
         if (loc.isFromMockProvider() || (isGpsSource && acc <= 100f)
                 || (!Double.isFinite(roadTargetLat) && !isGpsSource && acc <= 1500f)) {
-            boolean moved = !Double.isFinite(roadTargetLat) || distanceMeters(lat, lon, roadTargetLat, roadTargetLon) >= 20.0;
+            boolean moved = !Double.isFinite(lastSentLat) || distanceMeters(lat, lon, lastSentLat, lastSentLon) >= 20.0;
             roadTargetLat = lat;
             roadTargetLon = lon;
             if (moved) pushRoadStateToJs();
@@ -877,8 +915,8 @@ public class PoloWebEngine implements LocationListener {
     private static int resolveSeaSide(double carBearingDeg, double segBearingDeg, int currentSide) {
         double diff = ((carBearingDeg - segBearingDeg + 540.0) % 360.0) - 180.0;
         double cosDiff = Math.cos(Math.toRadians(diff));
-        if (cosDiff >= 0.28) return -1;
-        if (cosDiff <= -0.28) return 1;
+        if (cosDiff >= 0.10) return -1;
+        if (cosDiff <= -0.10) return 1;
         return currentSide;
     }
 
@@ -1011,6 +1049,8 @@ public class PoloWebEngine implements LocationListener {
     }
 
     private void pushRoadStateToJs() {
+        lastSentLat = roadTargetLat;
+        lastSentLon = roadTargetLon;
         String lat = Double.isFinite(roadTargetLat) ? Double.toString(roadTargetLat) : "null";
         String lon = Double.isFinite(roadTargetLon) ? Double.toString(roadTargetLon) : "null";
         evalJs("window.__onRoadState?.(" + JSONObject.quote(roadLoadState) + "," + lat + "," + lon + ");");
@@ -1029,8 +1069,11 @@ public class PoloWebEngine implements LocationListener {
 
     private void fetchOverpassRoadsIfNeeded(double lat, double lon) {
         if (!roadRequestsActive || !Double.isFinite(lat) || !Double.isFinite(lon)) return;
-        if (Double.isFinite(overpassLat) && distanceMeters(lat, lon, overpassLat, overpassLon) < OVERPASS_MIN_MOVE_M) {
+        if (System.currentTimeMillis() - activeTileTime <= TILE_CACHE_TTL_MS
+                && Double.isFinite(overpassLat)
+                && distanceMeters(lat, lon, overpassLat, overpassLon) < OVERPASS_MIN_MOVE_M) {
             setRoadState("ready");
+            if (sentRoadsJson != lastRoadsJson) pushRoadsToJs();
             return;
         }
 
@@ -1038,6 +1081,7 @@ public class PoloWebEngine implements LocationListener {
         if (cached != null) {
             overpassLat = cached.lat;
             overpassLon = cached.lon;
+            activeTileTime = cached.ts;
             lastRoadsJson = cached.json;
             setRoadState("ready");
             pushRoadsToJs();
@@ -1177,10 +1221,13 @@ public class PoloWebEngine implements LocationListener {
             if (distance <= OVERPASS_ROAD_RADIUS_M * 0.65) {
                 overpassLat = lat;
                 overpassLon = lon;
+                activeTileTime = now;
                 lastRoadsJson = result;
                 setRoadState("ready");
                 pushRoadsToJs();
-                netExecutor.execute(() -> saveRoadsCacheToDisk(result));
+                netExecutor.execute(() -> {
+                    synchronized (CACHE_LOCK) { saveRoadsCacheToDisk(result); }
+                });
                 if (distance < OVERPASS_MIN_MOVE_M) return;
             }
         } else if (distance <= OVERPASS_ROAD_RADIUS_M) {
@@ -1195,15 +1242,10 @@ public class PoloWebEngine implements LocationListener {
     private static int parseMaxSpeedKmh(String raw) {
         if (raw == null || raw.isEmpty()) return 0;
         String s = raw.trim().toLowerCase(Locale.US);
-        if (s.contains("motorway")) return 130;
-        if (s.contains("rural")) return 90;
-        if (s.contains("urban")) return 50;
-        if (s.contains("living_street")) return 20;
+        if (!s.matches("[0-9]{1,3} *(km/h|kmh|kph|mph)?")) return 0;
         double v = parsePositiveMeters(s);
-        if (v >= 10 && v <= 160) {
-            if (s.contains("mph")) v *= 1.60934;
-            return (int) Math.round(v);
-        }
+        if (s.endsWith("mph")) v *= 1.60934;
+        if (v >= 5 && v <= 160) return (int) Math.round(v);
         return 0;
     }
 
@@ -1296,7 +1338,20 @@ public class PoloWebEngine implements LocationListener {
         return list.size() >= 2 ? list : null;
     }
 
-    private static List<JSONArray> extractRelationOuterRings(JSONArray members, double scale, int maxPts) {
+    private static boolean containsPoint(JSONArray ring, JSONArray point) {
+        if (point == null) return false;
+        double x = point.optDouble(1), y = point.optDouble(0);
+        boolean inside = false;
+        for (int i = 0, k = ring.length() - 1; i < ring.length(); k = i++) {
+            JSONArray a = ring.optJSONArray(i), b = ring.optJSONArray(k);
+            double ay = a.optDouble(0), by = b.optDouble(0);
+            if ((ay > y) != (by > y) && x < a.optDouble(1) +
+                    (b.optDouble(1) - a.optDouble(1)) * (y - ay) / (by - ay)) inside = !inside;
+        }
+        return inside;
+    }
+
+    private static List<JSONArray> extractRelationRings(JSONArray members, double scale, int maxPts, boolean inner) {
         List<JSONArray> out = new ArrayList<>();
         if (members == null || members.length() == 0) return out;
         try {
@@ -1305,7 +1360,7 @@ public class PoloWebEngine implements LocationListener {
                 JSONObject mem = members.optJSONObject(m);
                 if (mem == null || !"way".equals(mem.optString("type"))) continue;
                 String role = mem.optString("role", "");
-                if (!role.isEmpty() && !"outer".equals(role)) continue;
+                if (inner ? !"inner".equals(role) : !role.isEmpty() && !"outer".equals(role)) continue;
                 List<double[]> pts = readGeomCoords(mem.optJSONArray("geometry"));
                 if (pts == null) continue;
                 double[] first = pts.get(0);
@@ -1415,7 +1470,7 @@ public class PoloWebEngine implements LocationListener {
                         double hM = parsePositiveMeters(tags.optString("height", ""));
                         int lv = (int) Math.round(parsePositiveMeters(tags.optString("building:levels", "")));
                         String bType = tags.optString("building", "");
-                        List<JSONArray> rings = extractRelationOuterRings(members, 100000.0, 110);
+                        List<JSONArray> rings = extractRelationRings(members, 100000.0, 110, false);
                         for (int r = 0; r < rings.size() && blds.length() < 450; r++) {
                             JSONObject bObj = new JSONObject();
                             bObj.put("id", relId);
@@ -1430,12 +1485,18 @@ public class PoloWebEngine implements LocationListener {
 
                     String gKind = classifyGreenKind(tags);
                     if (gKind != null && greens.length() < 140) {
-                        List<JSONArray> rings = extractRelationOuterRings(members, 100000.0, 96);
+                        List<JSONArray> rings = extractRelationRings(members, 100000.0, 96, false);
+                        List<JSONArray> holes = extractRelationRings(members, 100000.0, 96, true);
                         for (int r = 0; r < rings.size() && greens.length() < 140; r++) {
                             JSONObject gObj = new JSONObject();
                             gObj.put("id", relId);
                             gObj.put("k", gKind);
                             gObj.put("p", rings.get(r));
+                            JSONArray inner = new JSONArray();
+                            for (JSONArray hole : holes) {
+                                if (containsPoint(rings.get(r), hole.optJSONArray(0))) inner.put(hole);
+                            }
+                            if (inner.length() > 0) gObj.put("holes", inner);
                             greens.put(gObj);
                         }
                     }
@@ -1501,7 +1562,7 @@ public class PoloWebEngine implements LocationListener {
                 if (!DRIVING_ROAD.matcher(hw).matches()) continue;
                 if ("service".equals(hw)) {
                     String subtype = tags.optString("service", "");
-                    if ("parking_aisle".equals(subtype) || "driveway".equals(subtype)
+                    if ("parking_aisle".equals(subtype) || ("driveway".equals(subtype) && ("private".equals(tags.optString("access")) || "no".equals(tags.optString("access"))))
                             || "drive-through".equals(subtype) || "emergency_access".equals(subtype)) continue;
                 }
                 String name = tags.optString("name", "");
@@ -1519,7 +1580,7 @@ public class PoloWebEngine implements LocationListener {
                 int rbFlag = ("roundabout".equals(junc) || "circular".equals(junc)) ? 1 : 0;
 
                 int oneway = 0;
-                String ow = tags.optString("oneway", "no");
+                String ow = tags.optString("oneway", "");
                 if ("yes".equals(ow) || "1".equals(ow) || "true".equals(ow)) oneway = 1;
                 else if ("-1".equals(ow)) oneway = -1;
                 else if (rbFlag == 1 && !"no".equals(ow) && !"false".equals(ow) && !"0".equals(ow)) oneway = 1;
@@ -1555,6 +1616,7 @@ public class PoloWebEngine implements LocationListener {
                 JSONObject way = new JSONObject();
                 way.put("id", el.optLong("id", 0L));
                 way.put("h", hw);
+                if ("driveway".equals(tags.optString("service"))) way.put("driveway", true);
                 if (!name.isEmpty()) way.put("n", name);
                 if (lanes > 0) way.put("l", lanes);
                 if (widthM >= 1.8 && widthM <= 40.0) {
@@ -1600,13 +1662,24 @@ public class PoloWebEngine implements LocationListener {
 
     private void pushRoadsToJs() {
         String json = lastRoadsJson;
-        if (json == null || json.isEmpty()) return;
+        if (json == null || json.isEmpty() || System.currentTimeMillis() - activeTileTime > TILE_CACHE_TTL_MS) return;
         mainHandler.post(() -> {
             if (webView == null || !json.equals(lastRoadsJson) || json.equals(sentRoadsJson)) return;
             if (webView.getUrl() == null || !webView.getUrl().endsWith("/web/index.html")) return;
             sentRoadsJson = json;
             webView.evaluateJavascript("window.__onRoadsUpdate?.(" + json + "," + (++roadContentVersion) + ");", null);
         });
+    }
+
+    private String readRecentRoute() {
+        String json = prefs.getString(KEY_ACTIVE_ROUTE, null);
+        if (json == null) return null;
+        try {
+            long age = System.currentTimeMillis() - new JSONObject(json).optLong("ts", 0);
+            if (age >= 0 && age < 6L * 3600000L) return json;
+        } catch (org.json.JSONException ignored) {}
+        prefs.edit().remove(KEY_ACTIVE_ROUTE).apply();
+        return null;
     }
 
     private void pushRouteToJs() {
@@ -1914,11 +1987,10 @@ public class PoloWebEngine implements LocationListener {
     public void onProviderDisabled(String provider) {
         if (LocationManager.GPS_PROVIDER.equals(provider)) {
             lastKmh = 0.0;
-            lastFixTimeMs = 0L;
+            candidate = null;
             hasPrevHeadingLoc = false;
             lastHeadingDeg = Double.NaN;
             pushGpsToJs(0.0, false, 0f);
-            pushPoseToJs();
         }
     }
 
@@ -1950,6 +2022,15 @@ public class PoloWebEngine implements LocationListener {
     }
 
     public void onResume() {
+        resumed = true;
+        if (uiContext instanceof MainActivity) {
+            phone = this;
+            if (projection != null) { suspendEngine(); return; }
+        } else {
+            projection = this;
+            if (phone != null && phone.roadRequestsActive) phone.suspendEngine();
+        }
+        if (roadRequestsActive) return;
         roadRequestsActive = true;
         if (webView != null) webView.onResume();
         evalJs("window.__setHostRenderPaused?.(false)");
@@ -1961,13 +2042,22 @@ public class PoloWebEngine implements LocationListener {
         pushRoadStateToJs();
         pushRoadsToJs();
         fetchOverpassRoadsIfNeeded(roadTargetLat, roadTargetLon);
-        lastRouteJson = prefs.getString(KEY_ACTIVE_ROUTE, null);
+        lastRouteJson = readRecentRoute();
         pushRouteToJs();
         mainHandler.removeCallbacks(gpsHeartbeat);
         mainHandler.postDelayed(gpsHeartbeat, 1500);
     }
 
     public void onPause() {
+        resumed = false;
+        suspendEngine();
+        if (projection == this) {
+            projection = null;
+            if (phone != null && phone.resumed) phone.onResume();
+        }
+    }
+
+    private void suspendEngine() {
         roadRequestsActive = false;
         mainHandler.removeCallbacks(retryRoads);
         mainHandler.removeCallbacks(gpsHeartbeat);
@@ -1979,6 +2069,8 @@ public class PoloWebEngine implements LocationListener {
     }
 
     public void onDestroy() {
+        if (phone == this) phone = null;
+        if (projection == this) onPause();
         roadRequestsActive = false;
         mainHandler.removeCallbacks(retryRoads);
         mainHandler.removeCallbacks(gpsHeartbeat);
@@ -2076,7 +2168,9 @@ public class PoloWebEngine implements LocationListener {
         private final SharedPreferences prefs;
         private final long apkUpdateTime;
         private final CountDownLatch videoReadyLatch = new CountDownLatch(1);
-        private final ExecutorService executor = Executors.newCachedThreadPool();
+        private final ExecutorService executor = new java.util.concurrent.ThreadPoolExecutor(
+                8, 8, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+                new java.util.concurrent.ArrayBlockingQueue<>(16));
 
         private ServerSocket serverSocket;
         private volatile boolean running = false;
@@ -2151,7 +2245,11 @@ public class PoloWebEngine implements LocationListener {
             while (running && serverSocket != null && !serverSocket.isClosed()) {
                 try {
                     Socket socket = serverSocket.accept();
-                    executor.execute(() -> handleClient(socket));
+                    try {
+                        executor.execute(() -> handleClient(socket));
+                    } catch (java.util.concurrent.RejectedExecutionException full) {
+                        socket.close();
+                    }
                 } catch (IOException e) {
                     if (running) Log.w(TAG, "Accept hatasi: " + e.getMessage());
                 }
@@ -2163,6 +2261,7 @@ public class PoloWebEngine implements LocationListener {
                  BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
                  BufferedOutputStream out = new BufferedOutputStream(s.getOutputStream(), 32768)) {
 
+                s.setSoTimeout(10000);
                 s.setTcpNoDelay(true);
                 String reqLine = reader.readLine();
                 if (reqLine == null || reqLine.isEmpty()) return;

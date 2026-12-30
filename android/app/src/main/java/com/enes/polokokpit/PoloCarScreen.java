@@ -141,6 +141,16 @@ public class PoloCarScreen extends Screen implements SurfaceCallback {
         int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                 | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION;
 
+        try {
+            openDisplay(dm, surfaceContainer, width, height, dpi, flags);
+        } catch (RuntimeException failure) {
+            android.util.Log.e("PoloCarScreen", "Display unavailable", failure);
+            releaseDisplay();
+        }
+    }
+
+    private void openDisplay(DisplayManager dm, SurfaceContainer surfaceContainer,
+                             int width, int height, int dpi, int flags) {
         virtualDisplay = dm.createVirtualDisplay(
                 "PoloKokpitDisplay",
                 width,
@@ -153,6 +163,10 @@ public class PoloCarScreen extends Screen implements SurfaceCallback {
         boolean isDark = getCarContext().isDarkMode();
         int bgColor = isDark ? 0xFF080B10 : 0xFFD4DDE8;
 
+        if (virtualDisplay == null || virtualDisplay.getDisplay() == null || !virtualDisplay.getDisplay().isValid()) {
+            releaseDisplay();
+            return;
+        }
         presentation = new Presentation(
                 getCarContext(),
                 virtualDisplay.getDisplay(),
@@ -191,7 +205,7 @@ public class PoloCarScreen extends Screen implements SurfaceCallback {
         if (window != null) {
             window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         }
-        webEngine.onResume();
+        if (getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) webEngine.onResume();
         syncCarDarkMode();
     }
 
@@ -215,7 +229,7 @@ public class PoloCarScreen extends Screen implements SurfaceCallback {
         if (!stableBounds.isEmpty() && !area.intersect(stableBounds)) return;
         if (!visibleBounds.isEmpty() && !area.intersect(visibleBounds)) return;
         // Extend the scene behind the top action strip, preserving the other host insets.
-        webEngine.setSurfaceTop(visibleBounds.isEmpty() ? area.top : visibleBounds.top);
+        webEngine.setSurfaceTop(area.top);
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) view.getLayoutParams();
         int right = surfaceWidth - area.right;
         int bottom = surfaceHeight - area.bottom;
