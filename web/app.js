@@ -139,6 +139,7 @@ const OSM_BUILDING_LIMIT = 450;
 const BUILDING_REAR_M = 18;
 const BUILDING_AHEAD_MARGIN_M = 42;
 const BUILDING_QUEUE_MS = 350;
+const BUILDING_TRANSITION_SECONDS = 0.75;
 const BLD_SHOP_COLORS = [0x334155, 0x475569, 0x57534e, 0x3f3f46, 0x1e3a5f, 0x4c1d95];
 const BLD_HOUSE_COLORS = [0x64748b, 0x78716c, 0x4b5563, 0x374151, 0x52525b, 0x292524];
 
@@ -2398,7 +2399,7 @@ function applyBuildingMatrices(item, coastOn, effSide) {
     return;
   }
 
-  const height = item.h * (item.rise === undefined ? 1 : Math.max(0.02, smoothstep(0,1,item.rise)));
+  const height = item.h * Math.max(0.001, smoothstep(0, 1, item.rise ?? 1));
   tmpDummy.position.set(item.x, height * 0.5 - 0.02, item.z);
   tmpDummy.rotation.set(0, 0, 0);
   tmpDummy.scale.set(item.w, height, item.d);
@@ -5437,18 +5438,28 @@ function buildBuildingStream() {
     queue:[],retire:[],nextQueueAt:0,lat:osmAnchorLat,lon:osmAnchorLon,cos:osmCosLat};
 }
 
-function refreshBuildingLayer(stream, layer) {
-  if (layer.mesh) {
-    stream.group.remove(layer.mesh);
-    layer.mesh.geometry.dispose();
+function refreshBuildingLayer(stream, layer, releaseSharedAttributes = false) {
+  const previous = layer.mesh?.geometry;
+  if (previous) {
+    // Three r170 removes every attached GPU buffer when a geometry is disposed.
+    // Keep shared vertices, and keep the index if this layer is reusing it.
+    if (!releaseSharedAttributes) {
+      for (const name of Object.keys(stream.attributes)) previous.deleteAttribute(name);
+    }
+    if (previous.index === layer.index) previous.setIndex(null);
+    previous.dispose();
   }
   const geometry = new THREE.BufferGeometry();
   for (const [name,attribute] of Object.entries(stream.attributes)) geometry.setAttribute(name,attribute);
   geometry.setIndex(layer.index);
   geometry.setDrawRange(0,layer.end);
-  layer.mesh = new THREE.Mesh(geometry,layer.material);
-  layer.mesh.frustumCulled = false;
-  stream.group.add(layer.mesh);
+  if (layer.mesh) {
+    layer.mesh.geometry = geometry;
+  } else {
+    layer.mesh = new THREE.Mesh(geometry,layer.material);
+    layer.mesh.frustumCulled = false;
+    stream.group.add(layer.mesh);
+  }
 }
 
 function appendStreamBuilding(stream, item) {
@@ -5460,18 +5471,20 @@ function appendStreamBuilding(stream, item) {
     for (const [name, components] of [['position',3],['normal',3],['uv',2],['color',3]]) {
       stream.attributes[name] = makeBuildingAttribute(Float32Array,size,components,stream.attributes[name]);
     }
-    for (const layer of stream.layers) if (layer.index) refreshBuildingLayer(stream,layer);
+    let releaseSharedAttributes = true;
+    for (const layer of stream.layers) {
+      if (!layer.mesh) continue;
+      refreshBuildingLayer(stream, layer, releaseSharedAttributes);
+      releaseSharedAttributes = false;
+    }
   }
-  const minRise = item.fogged ? 1 : 0;
-  const heights = minRise < 1 ? new Float32Array(range.size) : null;
+  const heights = new Float32Array(range.size);
   for (let i = 0; i < range.size; i++) {
     const j = i*3;
     data.pos[j] = (data.pos[j] - item.originE) * stream.cos/osmCosLat;
     data.pos[j+2] += item.originN;
-    if (heights) {
-      heights[i] = data.pos[j+1];
-      data.pos[j+1] *= 0.02;
-    }
+    heights[i] = data.pos[j+1];
+    data.pos[j+1] = 0;
   }
   for (const [name,values] of [['position',data.pos],['normal',data.norm],['uv',data.uvs],['color',data.cols]]) {
     const attribute = stream.attributes[name];
@@ -5495,9 +5508,12 @@ function appendStreamBuilding(stream, item) {
     layer.mesh.geometry.setDrawRange(0,layer.end);
     indices.push({layer,block});
   });
-  const building = {key:item.key,e:item.e,n:item.n,radius:item.radius,range,indices,heights,rise:minRise};
+  const building = {
+    key:item.key, e:item.e, n:item.n, radius:item.radius, rearPad:item.rearPad,
+    range, indices, heights, rise:0, targetRise:1
+  };
   stream.active.set(item.key,building);
-  if (heights) stream.rising.add(building);
+  stream.rising.add(building);
 }
 
 function removeStreamBuilding(stream, building) {
@@ -5516,19 +5532,21 @@ function removeStreamBuilding(stream, building) {
 
 function updateBuildingRise(stream, dt) {
   const position = stream.attributes.position;
+  const step = dt / BUILDING_TRANSITION_SECONDS;
   for (const building of stream.rising) {
-    building.rise = Math.min(1,building.rise + dt/0.45);
-    const scale = Math.max(0.02,smoothstep(0,1,building.rise));
+    building.rise += Math.max(-step, Math.min(step, building.targetRise - building.rise));
+    if (building.rise <= 0 && building.targetRise === 0) {
+      removeStreamBuilding(stream,building);
+      continue;
+    }
+    const scale = smoothstep(0, 1, building.rise);
     const start = building.range.offset*3;
     for (let i = 0; i < building.heights.length; i++) {
       position.array[start + i*3 + 1] = building.heights[i]*scale;
     }
     position.addUpdateRange(start,building.range.size*3);
     position.needsUpdate = true;
-    if (building.rise === 1) {
-      building.heights = null;
-      stream.rising.delete(building);
-    }
+    if (building.rise === building.targetRise) stream.rising.delete(building);
   }
 }
 
@@ -5537,6 +5555,7 @@ function buildingPlacement(stream, entry, originE, originN) {
   const [lat,lon] = anchorENToLatLon(cenE,cenN);
   return {key:Math.round(lat*1e5)+','+Math.round(lon*1e5)+','+Math.round(entry.area/6),
     e:(cenE+originE)*stream.cos/osmCosLat,n:cenN+originN,originE,originN,entry,
+    rearPad:Math.hypot(maxE-minE,maxN-minN)/2,
     radius:Math.hypot(maxE-minE,maxN-minN,Math.min(60,Number(bld.h)||25))/2 + 3};
 }
 
@@ -5554,15 +5573,20 @@ function updateBuildingQueue(stream, now, originE, originN) {
     const e = building.e*cosRatio-originE-osmSimE, n = building.n-originN-osmSimN;
     const distance = Math.hypot(e,n);
     const ahead = e*forwardE + n*forwardN;
-    const close = ahead >= -BUILDING_REAR_M - building.radius && distance <= far + BUILDING_AHEAD_MARGIN_M;
+    const behind = ahead < -BUILDING_REAR_M - building.rearPad;
+    const close = !behind && distance <= far + BUILDING_AHEAD_MARGIN_M;
     const x = -e*viewCos+n*viewSin;
     const z = e*viewSin+n*viewCos;
-    return {close,distance,ahead,x,z};
+    return {close,behind,distance,ahead,x,z};
   };
   for (const building of stream.active.values()) {
     const placement = measure(building);
-    if (!placement.close && !buildingVisible(placement.x,building.radius-osmSimY,placement.z,building.radius)) {
-      stream.retire.push(building);
+    if (placement.behind || (!placement.close &&
+        !buildingVisible(placement.x,building.radius-osmSimY,placement.z,building.radius))) {
+      if (building.targetRise !== 0) stream.retire.push(building);
+    } else if (building.targetRise === 0) {
+      building.targetRise = 1;
+      stream.rising.add(building);
     }
   }
   for (const entry of osmParsedBlds) {
@@ -5586,29 +5610,19 @@ function buildOsmBuildingsBatchFrame(dt, now) {
   stream.group.position.set(originE,0,-originN);
   // Re-evaluate the window at low frequency, with a tile swap invalidating the queue.
   if (now >= stream.nextQueueAt) updateBuildingQueue(stream,now,originE,originN);
-  const deadline = performance.now() + 1.25;
   for (let count = 0; count < 2 && stream.retireIndex < stream.retire.length; count++) {
     const building = stream.retire[stream.retireIndex++];
-    const de = building.e*stream.group.scale.x-originE-osmSimE;
-    const dn = building.n-originN-osmSimN;
-    const yaw = osmRotGroup.rotation.y;
-    if (!buildingVisible(-de*Math.cos(yaw)+dn*Math.sin(yaw),building.radius-osmSimY,
-        de*Math.sin(yaw)+dn*Math.cos(yaw),building.radius)) removeStreamBuilding(stream,building);
+    building.targetRise = 0;
+    stream.rising.add(building);
   }
   updateBuildingRise(stream,dt);
+
+  // Always give the nearest missing building a turn. Check the time before a second build.
+  const deadline = performance.now() + 1.25;
   for (let count = 0; count < 2 && stream.active.size < OSM_BUILDING_LIMIT; count++) {
-    if (stream.queueIndex >= stream.queue.length || performance.now() >= deadline) break;
+    if (stream.queueIndex >= stream.queue.length || (count > 0 && performance.now() >= deadline)) break;
     const item = stream.queue[stream.queueIndex++];
-    if (stream.active.has(item.key)) continue;
-    // A building already in clear air grows from the ground over a few frames.
-    const e = item.e*osmCosLat/stream.cos-originE-osmSimE;
-    const n = item.n-originN-osmSimN;
-    const viewYaw = osmRotGroup.rotation.y;
-    const x = -e*Math.cos(viewYaw)+n*Math.sin(viewYaw);
-    const z = e*Math.sin(viewYaw)+n*Math.cos(viewYaw);
-    buildingViewPoint.set(x,0,z).applyMatrix4(camera.matrixWorldInverse);
-    item.fogged = -buildingViewPoint.z > (scene.fog?.far || 165) + item.radius;
-    appendStreamBuilding(stream,item);
+    if (!stream.active.has(item.key)) appendStreamBuilding(stream,item);
   }
 }
 
@@ -10145,17 +10159,17 @@ function updateDynamicRoadWorld(speedMps, dt) {
     for (let i = 0; i < buildingItems.length; i++) {
       const item = buildingItems[i];
       item.z -= dz;
-      if (item.z < BLD_MIN_Z && !buildingVisible(item.x,item.h*0.5,item.z,
-          Math.hypot(item.w,item.h,item.d)*0.5)) {
+      const retiring = item.z + item.d/2 < BLD_MIN_Z;
+      if (retiring || item.rise !== undefined) {
+        const direction = retiring ? -1 : 1;
+        item.rise = Math.max(0, Math.min(1, (item.rise ?? 1) + direction*dt/BUILDING_TRANSITION_SECONDS));
+        if (item.rise === 1 && !retiring) item.rise = undefined;
+      }
+      if (retiring && item.rise === 0) {
         const depth = Math.max(BLD_SPAN_Z + BLD_MIN_Z, (scene.fog?.far || 0) + 15);
         const ahead = buildingItems.reduce((z,other) => other.side === item.side ? Math.max(z,other.z) : z, depth - 7);
         randomizeBuildingItem(item, Math.max(depth, ahead + 7));
-        item.rise = 0;
         bldDirty = true;
-      }
-      if (item.rise !== undefined) {
-        item.rise += dt / 0.45;
-        if (item.rise >= 1) item.rise = undefined;
       }
       applyBuildingMatrices(item, coastOn, effSide);
     }
