@@ -77,12 +77,14 @@ body {
 #app {
   position: relative;
   width: 100vw;
+  height: calc(100% - var(--dock-h));
   height: calc(100dvh - var(--dock-h));
   overflow: hidden;
 }
 
 body.zen-mode #app,
 body.dock-idle #app {
+  height: 100%;
   height: 100dvh;
 }
 
@@ -131,7 +133,7 @@ body.dock-idle #app {
 
 .top-right-stack {
   position: absolute;
-  top: 12px;
+  top: calc(12px + var(--host-top, 0px));
   right: 16px;
   z-index: 8;
   display: flex;

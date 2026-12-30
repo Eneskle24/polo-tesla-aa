@@ -1,4 +1,4 @@
-import { VectorTile } from '@mapbox/vector-tile';
+import { VectorTile, classifyRings } from '@mapbox/vector-tile';
 import Pbf from 'pbf';
 
 const TILE_ROOT = 'https://tiles.openfreemap.org/planet';
@@ -6,7 +6,7 @@ const ROAD_RADIUS = 400;
 const BUILDING_RADIUS = 230;
 const roadClasses = {
   motorway: 'motorway', trunk: 'trunk', primary: 'primary', secondary: 'secondary',
-  tertiary: 'tertiary', minor: 'residential', service: 'service', track: 'service'
+  tertiary: 'tertiary', minor: 'residential'
 };
 let index;
 const cache = new Map();
@@ -56,18 +56,43 @@ function exteriorRings(geometry) {
 }
 
 export function decodeRoadTiles(tiles, lat, lon) {
-  const ways = [], blds = [];
+  const ways = [], blds = [], greens = [], water = [];
+  const greenBounds = bounds(lat, lon, 280);
+  const seenAreas = new Set();
   const seenRoads = new Set(), seenBuildings = new Set();
   const roadBounds = bounds(lat, lon, ROAD_RADIUS);
   const buildingBounds = bounds(lat, lon, BUILDING_RADIUS);
   for (const { tile, bytes } of tiles) {
     const model = new VectorTile(new Pbf(bytes));
+    for (const name of ['landcover', 'landuse', 'park', 'water']) {
+      const layer = model.layers[name];
+      const isWater = name === 'water';
+      const target = isWater ? water : greens;
+      const limit = isWater ? 60 : 140;
+      for (let i = 0; i < (layer?.length || 0) && target.length < limit; i++) {
+        const feature = layer.feature(i);
+        if (feature.type !== 3) continue;
+        const kind = feature.properties.class;
+        if (!isWater && name !== 'park' && !/^(park|forest|wood|grass|grassland|garden|meadow|scrub|pitch|recreation_ground|village_green|orchard|cemetery)$/.test(kind)) continue;
+        for (const polygon of classifyRings(feature.loadGeometry())) {
+          if (target.length >= limit) break;
+          const toGps = (ring) => ring.map((point) => gpsPoint(tile, point, feature.extent));
+          const p = toGps(polygon[0]);
+          if (!intersects(p, isWater ? roadBounds : greenBounds)) continue;
+          const key = [isWater, p.length, p[0], p[1], p[p.length >> 1]].join('/');
+          if (seenAreas.has(key)) continue;
+          seenAreas.add(key);
+          if (isWater) water.push([p, ...polygon.slice(1).map(toGps)]);
+          else greens.push({ p, k: kind === 'wood' ? 'forest' : kind });
+        }
+      }
+    }
     const transport = model.layers.transportation;
     for (let i = 0; i < (transport?.length || 0); i++) {
       const feature = transport.feature(i);
       const props = feature.properties;
       const hw = roadClasses[props.class];
-      if (!hw || feature.type !== 2 || props.indoor === 1) continue;
+      if (!hw || feature.type !== 2 || props.indoor === 1 || props.service || /^(alley|driveway|parking_aisle|service|track|path|pedestrian|footway|steps)$/.test(props.subclass)) continue;
       for (const line of feature.loadGeometry()) {
         const p = line.map((point) => gpsPoint(tile, point, feature.extent));
         if (p.length < 2 || !intersects(p, roadBounds)) continue;
@@ -95,7 +120,7 @@ export function decodeRoadTiles(tiles, lat, lon) {
       }
     }
   }
-  return { source: 'openfreemap', lat, lon, ways, blds };
+  return { source: 'openfreemap', lat, lon, ways, blds, greens, water };
 }
 
 async function checkedFetch(url, signal) {

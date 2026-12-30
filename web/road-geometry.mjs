@@ -12,6 +12,7 @@ export async function prepareRoadTile(ways, lat, lon, isCurrent, yieldFrame = ()
   for (let w = 0; w < ways.length; w++) {
     if (!isCurrent()) return null;
     const way = ways[w];
+    if (way?.h && !/^(?:(?:motorway|trunk|primary|secondary|tertiary)(?:_link)?|residential|unclassified|living_street)$/.test(way.h)) continue;
     if (!Array.isArray(way?.p) || way.p.length < 2) continue;
     const rawPts = new Array(way.p.length);
     const seen = new Set();
@@ -121,10 +122,11 @@ export function findRoadMatch(segments, e, n, refHeadingDeg, useHeading, isMovin
     if (useHeading) {
       const angDiff = Math.abs(shortestAngleDiffDeg(refHeadingDeg, travelBearingDeg));
       headingPenalty = (angDiff / 45.0) * (isMoving ? 5.5 : 2.5);
+      if (!lock && isMoving && angDiff > 65) continue;
       if (seg.oneway !== 0 && angDiff > 105) headingPenalty += 12.0;
     }
 
-    const typePenalty = seg.hw === 'service' ? 3.5 : 0;
+    const typePenalty = seg.hw === 'living_street' ? 4 : seg.halfW < 2.6 ? 2 : 0;
     const sameWayBonus = seg.wayIdx === osmMatchedWayIdx ? -3.2 : 0;
     const score = dist + headingPenalty + typePenalty + sameWayBonus;
 

@@ -177,7 +177,7 @@ const ROAD_LINK_GAP_M = 2.5;
 const ROAD_LINK_LOOK_AHEAD_M = 8;
 const ROAD_JOIN_SAMPLES = 12;
 const FP_IDLE_MS = 3500;
-const DOCK_IDLE_MS = 5000;
+const DOCK_IDLE_MS = 2000;
 
 const OSM_MATCH_MAX_DIST_M = 30.0;
 const OSM_CAR_MARGIN_M = 0.92;
@@ -264,7 +264,7 @@ let osmData = null;
 let matchedRoadName = '';
 let matchedMaxSpeed = 0;
 let driveCamStyle = readUiPref('drive_cam_style', CAM_MODE_ORDER, 'follow');
-let userPickedCamInPark = false;
+
 let prevCarSpeedMps = 0;
 let smoothCarAccelMps2 = 0;
 let isCarBraking = false;
@@ -398,7 +398,7 @@ function getXmasCountdownText() {
 }
 
 function isOsmRoadEffective() {
-  if (roadMode === 'classic' || !osmRoadMesh || !osmData) return false;
+  if (!gpsHasFix || roadMode === 'classic' || !osmRoadMesh || !osmData) return false;
   const lat = osmTargetLat ?? gpsLat;
   const lon = osmTargetLon ?? gpsLon;
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return true;
@@ -448,6 +448,7 @@ const views = {
 };
 
 function switchTab(tab) {
+  wakeDock();
   if (tab === activeTab) return;
   activeTab = tab;
 
@@ -923,16 +924,12 @@ function updateCamButtonsUI() {
 }
 
 function getActiveCameraPreset() {
-  if (effectiveGear === 'park' && !userPickedCamInPark && driveCamStyle === 'follow') {
-    return VIEW_PRESETS.park;
-  }
   return VIEW_PRESETS[driveCamStyle] || VIEW_PRESETS.drive;
 }
 
 function setCameraStyle(style, save = true) {
   if (!CAM_MODE_ORDER.includes(style)) return;
   driveCamStyle = style;
-  if (effectiveGear === 'park') userPickedCamInPark = true;
   if (save) writeUiPref('drive_cam_style', style);
   updateCamButtonsUI();
   if (camera && controls) {
@@ -961,7 +958,7 @@ window.__onUiPrefsSync = (prefsObj) => {
     themeMode = prefsObj.theme_mode;
     needTheme = true;
   }
-  if (typeof prefsObj.drive_cam_style === 'string' && CAM_MODE_ORDER.includes(prefsObj.drive_cam_style) && prefsObj.drive_cam_style !== driveCamStyle) {
+  if (controlMode !== 'auto' && typeof prefsObj.drive_cam_style === 'string' && CAM_MODE_ORDER.includes(prefsObj.drive_cam_style) && prefsObj.drive_cam_style !== driveCamStyle) {
     setCameraStyle(prefsObj.drive_cam_style, false);
   }
   if (typeof prefsObj.hud_hidden === 'string') {
@@ -3914,10 +3911,11 @@ function buildOsmScene() {
   osmGroundMesh = new THREE.Mesh(new THREE.PlaneGeometry(1400, 1400), osmGroundMat);
   osmGroundMesh.rotation.x = -Math.PI / 2;
   osmGroundMesh.position.y = -0.22;
-  osmGroup.add(osmGroundMesh);
+
 
   osmRotGroup = new THREE.Group();
   osmWorldGroup = new THREE.Group();
+  osmWorldGroup.add(osmGroundMesh);
   osmRotGroup.add(osmWorldGroup);
   osmGroup.add(osmRotGroup);
 
@@ -4227,7 +4225,7 @@ function resolveOsmRoadMetrics(way) {
   return { hw, rawLanes, lanes, totalWidth, halfW, isMultiLane, isNarrowOrSingle: isSingleLane, isSingleLane, isRoundabout };
 }
 
-function pushStripQuad(pos, idx, x0, z0, x1, z1, nx, nz, halfStripW, y) {
+function pushStripQuad(pos, idx, x0, z0, x1, z1, nx, nz, halfStripW, y, endY = y) {
   const lx0 = x0 + nx * halfStripW;
   const lz0 = z0 + nz * halfStripW;
   const rx0 = x0 - nx * halfStripW;
@@ -4237,7 +4235,7 @@ function pushStripQuad(pos, idx, x0, z0, x1, z1, nx, nz, halfStripW, y) {
   const rx1 = x1 - nx * halfStripW;
   const rz1 = z1 - nz * halfStripW;
   const base = pos.length / 3;
-  pos.push(lx0, y, lz0, rx0, y, rz0, lx1, y, lz1, rx1, y, rz1);
+  pos.push(lx0, y, lz0, rx0, y, rz0, lx1, endY, lz1, rx1, endY, rz1);
   idx.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
 }
 
@@ -4314,14 +4312,15 @@ function pushDashedStripAlongPolyline(pos, idx, vPts, yVals, latOff, halfStripW,
     const ux = dx / segLen, uz = dz / segLen;
     const nx = uz, nz = -ux;
     const cx0 = x0 + nx * latOff, cz0 = z0 + nz * latOff;
-    const yAvg = (yVals[i] + yVals[i + 1]) * 0.5 + yLift;
+    const slope = (yVals[i + 1] - yVals[i]) / segLen;
 
     let s = 0;
     while (s < segLen - 0.02) {
       if (phase < dashLen) {
         const rem = Math.min(dashLen - phase, segLen - s);
         if (rem >= 0.08) {
-          pushStripQuad(pos, idx, cx0 + ux * s, cz0 + uz * s, cx0 + ux * (s + rem), cz0 + uz * (s + rem), nx, nz, halfStripW, yAvg);
+          pushStripQuad(pos, idx, cx0 + ux * s, cz0 + uz * s, cx0 + ux * (s + rem), cz0 + uz * (s + rem), nx, nz, halfStripW,
+            yVals[i] + slope * s + yLift, yVals[i] + slope * (s + rem) + yLift);
         }
         s += rem;
         phase += rem;
@@ -4371,7 +4370,7 @@ function pushMiteredRibbon(pos, uvs, idx, vPts, yVals, leftOff, rightOff, uvScal
       } else {
         mx /= ml; mz /= ml;
         const dot = Math.max(0.42, mx * nNext.nx + mz * nNext.nz);
-        const scale = Math.min(1.62, 1.0 / dot);
+        const scale = Math.min(1.25, 1.0 / dot);
         miterN[i] = { nx: mx * scale, nz: mz * scale };
       }
     } else if (nNext) {
@@ -4578,12 +4577,25 @@ function sLenSafe(seg) {
   return seg.len || 0;
 }
 
-function buildOsmCoastGeometry(coastList) {
-  if (!coastList.length) return;
+function buildOsmCoastGeometry(coastList, water) {
+  if (!coastList.length && !water.length) return;
   const pos = [];
   const uvs = [];
   const idx = [];
   const seaWidth = 260;
+  // Vector tiles contain closed water polygons, including islands, not oriented coastline ways.
+  for (const rings of water) {
+    const contour = rings[0];
+    const triangles = THREE.ShapeUtils.triangulateShape(contour, rings.slice(1));
+    const base = pos.length / 3;
+    for (const ring of rings) {
+      for (const point of ring) {
+        pos.push(point.x, -0.12, -point.y);
+        uvs.push(point.x / 18, -point.y / 18);
+      }
+    }
+    for (const [a, b, c] of triangles) idx.push(base + a, base + b, base + c);
+  }
 
   for (let c = 0; c < coastList.length; c++) {
     const enPts = coastList[c];
@@ -4896,8 +4908,9 @@ function smoothWayPolyline(rawPts, isRoundabout, halfW, isPinnedFn,
       const projN = p1.n + chordN * t;
       let offE = q.e - projE, offN = q.n - projN;
       const dev = Math.hypot(offE, offN);
-      if (dev > 1.65) {
-        const sc = 1.65 / dev;
+      const maxDeviation = Math.min(1.65, chordLen * 0.2);
+      if (dev > maxDeviation) {
+        const sc = maxDeviation / dev;
         offE *= sc; offN *= sc;
       }
       let fe = projE + offE, fn = projN + offN;
@@ -5433,8 +5446,8 @@ function buildOsmLampsAndGreenTrees(osmTrees, osmLamps) {
     const isScrub = poly.kind === 'scrub';
     const stepLat = isForest ? 0.000072 : 0.000098;
     const stepLon = stepLat / osmCosLat;
-    const [minLat, minLon] = anchorENToLatLon(poly.minE, poly.minN);
-    const [maxLat, maxLon] = anchorENToLatLon(poly.maxE, poly.maxN);
+    const [minLat, minLon] = anchorENToLatLon(Math.max(-280, poly.minE), Math.max(-280, poly.minN));
+    const [maxLat, maxLon] = anchorENToLatLon(Math.min(280, poly.maxE), Math.min(280, poly.maxN));
 
     const iLat0 = Math.floor(minLat / stepLat);
     const iLat1 = Math.ceil(maxLat / stepLat);
@@ -5770,11 +5783,17 @@ function buildOsmParkedAndTraffic() {
 }
 
 function getBridgeElevation(way, distM) {
-  if (!way || way.br !== 1 || way.totalLen < 6) return 0;
+  if (!way || way.br !== 1 || !way.segs.length) return 0;
+  const { seg, localT } = sampleTrackedWay(way, distM);
+  return seg.y0 + (seg.y1 - seg.y0) * localT;
+}
+
+function bridgeVertexHeight(way, distM) {
+  if (way.br !== 1 || way.totalLen < 6) return 0;
   const ramp = Math.min(16.0, way.totalLen * 0.28);
   const up = smoothstep(0, ramp, distM);
   const dn = 1.0 - smoothstep(way.totalLen - ramp, way.totalLen, distM);
-  return 4.1 * Math.min(up, dn);
+  return Math.min(4.1, ramp * 0.14) * Math.min(up, dn);
 }
 
 function getSignalPhaseState(phaseGroup) {
@@ -6233,6 +6252,8 @@ function updateOsmTraffic(dt) {
   const s0 = getSignalPhaseState(0);
   const s1 = getSignalPhaseState(1);
 
+  const heading = osmSimHeadingDeg * Math.PI / 180;
+  const east = Math.sin(heading), north = Math.cos(heading);
   // Önce tüm araçların hedef hızını (önündeki araç takip mesafesi + kullanıcı aracı + kırmızı trafik ışığı) güncelle
   for (let i = 0; i < osmTrafficCars.length; i++) {
     const tc = osmTrafficCars[i];
@@ -6263,7 +6284,7 @@ function updateOsmTraffic(dt) {
     for (let j = 0; j < osmTrafficCars.length; j++) {
       if (i === j) continue;
       const other = osmTrafficCars[j];
-      if (other.exiting || other.wayIdx !== tc.wayIdx || other.sign !== tc.sign) continue;
+      if (other.yielding || other.exiting || other.wayIdx !== tc.wayIdx || other.sign !== tc.sign) continue;
       if (Math.abs(other.laneLat - tc.laneLat) > 1.45) continue;
 
       let gap = (other.dist - tc.dist) * tc.sign;
@@ -6280,7 +6301,7 @@ function updateOsmTraffic(dt) {
     }
 
     // 1b) Kullanıcının Polo aracına yaklaşıyorsa yere batıp kaybolmak yerine yumuşakça frenle
-    if (sampleNow && osmHasSimPose && targetSpd > 0.1) {
+    if (!tc.yielding && sampleNow && osmHasSimPose && targetSpd > 0.1) {
       const fwdE = sampleNow.seg.ux * tc.sign;
       const fwdN = sampleNow.seg.uz * tc.sign;
       const rgtE = fwdN, rgtN = -fwdE;
@@ -6389,7 +6410,7 @@ function updateOsmTraffic(dt) {
       const rgtN = -fwdE;
       ce = sample.e + rgtE * tc.laneLat;
       cn = sample.n + rgtN * tc.laneLat;
-      roadY = Math.max(0, getBridgeElevation(way, tc.dist));
+      roadY = seg.y0 + (seg.y1 - seg.y0) * sample.localT;
     }
 
     tc.e = ce; tc.n = cn;
@@ -6407,6 +6428,35 @@ function updateOsmTraffic(dt) {
     const yaw = tc.yaw;
     const fwdX = Math.sin(yaw), fwdZ = Math.cos(yaw);
     const rgtX = -fwdZ, rgtZ = fwdX;
+
+    // Project the moving car's footprint onto the Polo axes after turns and respawns.
+    const de = ce - osmSimE, dn = cn - osmSimN;
+    const along = de * east + dn * north;
+    const lateral = Math.abs(de * north - dn * east);
+    const across = Math.abs(fwdX * north + fwdZ * east);
+    const parallel = Math.abs(fwdZ * north - fwdX * east);
+    const halfWidth = prof.w * 0.51 + 0.06;
+    const halfLength = prof.lBody * 0.5;
+    const sideGap = 1.15 + across * halfLength + parallel * halfWidth;
+    const endGap = 2.5 + parallel * halfLength + across * halfWidth;
+    const buffer = tc.yielding ? 1.5 : 0;
+    tc.yielding = osmHasSimPose && lateral < sideGap + buffer &&
+      along > -endGap - buffer && along < Math.max(10, gpsKmh / 3.6) + buffer;
+    if (tc.yielding) {
+      // Keep simulating without drawing any part of this car inside the reserved corridor.
+      tmpDummy.matrix.makeScale(0, 0, 0);
+      for (let p = 0; p < osmTrafficBodyInsts.length; p++) {
+        osmTrafficBodyInsts[p].setMatrixAt(i, tmpDummy.matrix);
+        osmTrafficCabInsts[p].setMatrixAt(i, tmpDummy.matrix);
+        osmTrafficSnowInsts[p].setMatrixAt(i, tmpDummy.matrix);
+      }
+      for (let k = 0; k < 4; k++) osmTrafficWheelInst.setMatrixAt(i * 4 + k, tmpDummy.matrix);
+      for (let k = 0; k < 2; k++) {
+        osmTrafficTailInst.setMatrixAt(i * 2 + k, tmpDummy.matrix);
+        osmTrafficHeadInst.setMatrixAt(i * 2 + k, tmpDummy.matrix);
+      }
+      continue;
+    }
 
     for (let p = 0; p < osmTrafficBodyInsts.length; p++) {
       if (p === tc.pIdx) {
@@ -6551,7 +6601,13 @@ function refreshOsmCoastFallback() {
     if (coastEff) bosphorusBridgeOsm.position.x = sideSign * 68;
   }
   if (!osmCoastFallbackGroup) return;
-  const coastOn = !osmCoastMesh && coastEff;
+  // A distant coastline in a 400 m tile may be entirely beyond the visible shore.
+  const nearShore = coastEff && osmSeaSegs.some((s) => {
+    const de = osmSimE - s.e0, dn = osmSimN - s.n0;
+    const t = Math.max(0, Math.min(s.len, de * s.ue + dn * s.un));
+    return Math.hypot(de - t * s.ue, dn - t * s.un) < 120;
+  });
+  const coastOn = coastEff && !nearShore && !osmData?.water?.length;
   osmCoastFallbackGroup.visible = coastOn;
   if (!coastOn) return;
   if (osmSeaFallbackMesh) osmSeaFallbackMesh.position.x = sideSign * 100;
@@ -6588,6 +6644,15 @@ async function prepareOsmSceneData(payload, prepared, isCurrent) {
     }
   }
 
+  const water = [];
+  for (const polygon of payload.water || []) {
+    const pause = yieldIfBusy();
+    if (pause && !(await pause)) return null;
+    water.push(polygon.map((ring) => ring.map(([lat, lon]) => {
+      const { e, n } = prepared.project(lat, lon);
+      return new THREE.Vector2(-e, -n);
+    })));
+  }
   const footprints = await prepareOsmBuildingFootprints(
     Array.isArray(payload.blds) ? payload.blds : [], prepared.project, seaSegments, yieldIfBusy);
   if (!footprints || !isCurrent()) return null;
@@ -6599,7 +6664,7 @@ async function prepareOsmSceneData(payload, prepared, isCurrent) {
     road.wayPts = smoothWayPolyline(road.rawPts, road.metrics.isRoundabout,
       road.metrics.halfW, prepared.isPinnedNode, intersects, islands);
   }
-  return { ...prepared, ...footprints, coast, seaSegments, islands };
+  return { ...prepared, ...footprints, coast, water, seaSegments, islands };
 }
 
 function rebuildOsmGeometry(prepared) {
@@ -6622,6 +6687,8 @@ function rebuildOsmGeometry(prepared) {
   osmExitCells.clear();
   roadJoin = null;
   osmMatchedWayIdx = -1;
+  matchedRoadName = '';
+  matchedMaxSpeed = 0;
   roadTrack = null;
   roadCandidate = null;
 
@@ -6629,7 +6696,7 @@ function rebuildOsmGeometry(prepared) {
   osmBuildingCells = prepared.buildingCells;
   osmParsedBlds = prepared.buildings;
   osmRoundaboutIslands = prepared.islands;
-  buildOsmCoastGeometry(prepared.coast);
+  buildOsmCoastGeometry(prepared.coast, prepared.water);
   const { rawWaysConverted } = prepared;
 
   const swPos = [];
@@ -6699,7 +6766,7 @@ function rebuildOsmGeometry(prepared) {
 
     for (let i = 0; i < wayPts.length; i++) {
       vPts.push({ vx: -wayPts[i].e, vz: wayPts[i].n });
-      yVals.push(getBridgeElevation(wayObj, cumWayD));
+      yVals.push(bridgeVertexHeight(wayObj, cumWayD));
       if (i < wayPts.length - 1) {
         const e0 = wayPts[i].e, n0 = wayPts[i].n;
         const e1 = wayPts[i + 1].e, n1 = wayPts[i + 1].n;
@@ -6711,6 +6778,8 @@ function rebuildOsmGeometry(prepared) {
           const segObj = {
             wayIdx: wayObj.wayIdx,
             segIdx: waySegs.length,
+            y0: yVals[i],
+            y1: bridgeVertexHeight(wayObj, cumWayD + segLen),
             e0, n0, e1, n1,
             len: segLen,
             cumStart: cumWayD,
@@ -6855,7 +6924,7 @@ function rebuildOsmGeometry(prepared) {
   refreshOsmCoastFallback();
 
   refreshRoadMatch();
-  if (acceptedPose && !osmHasSimPose) updateOsmMotion(0, 0);
+  if (gpsHasFix && acceptedPose && !osmHasSimPose) updateOsmMotion(0, 0);
 
   if (osmRotGroup && osmWorldGroup && osmHasSimPose) {
     osmRotGroup.rotation.y = (osmSimHeadingDeg * Math.PI) / 180;
@@ -6961,7 +7030,7 @@ function roadLanePose(track, way, distance) {
     e: sample.e + fwdN * lane,
     n: sample.n - fwdE * lane,
     fwdE, fwdN,
-    meters: roadDistance({ seg: sample.seg, t: sample.localT })
+    y: sample.seg.y0 + (sample.seg.y1 - sample.seg.y0) * sample.localT
   };
 }
 
@@ -6983,23 +7052,14 @@ function chooseConnectedRoad(way, track, remaining) {
     const outHeading = headingAt(ahead, exit.sign);
     const turn = Math.abs(shortestAngleDiffDeg(outHeading, heading));
     if (turn > 120) continue;
-    let routeDistance = Infinity;
-    const routeEnd = Math.min(osmRoutePtsEN.length, osmRouteLastIdx + 36);
-    for (let i = osmRouteLastIdx; i < routeEnd; i++) {
-      const point = osmRoutePtsEN[i];
-      routeDistance = Math.min(routeDistance, Math.hypot(point.e - ahead.e, point.n - ahead.n));
-    }
     const observed = roadCandidate?.wayIdx === exit.way.wayIdx && roadCandidate.sign === exit.sign;
     const headingError = hasGpsHeading ? Math.abs(shortestAngleDiffDeg(outHeading, gpsHeadingDeg)) : Infinity;
-    ranked.push({ exit, routeDistance, observed, headingError, turn });
+    if (hasGpsHeading && headingError > ROAD_SWITCH_HEADING_DEG) continue;
+    ranked.push({ exit, observed, headingError, turn });
   }
-  // An observed turn wins over the planned route when the driver chooses another exit.
+  // Only measured direction and connected road geometry can select an exit.
   const observed = ranked.find((item) => item.observed && item.headingError <= ROAD_SWITCH_HEADING_DEG);
   if (observed) return observed.exit;
-  const byRoute = ranked.filter((item) => item.routeDistance <= 4).sort((x, y) => x.routeDistance - y.routeDistance);
-  if (byRoute.length && (byRoute.length === 1 || byRoute[1].routeDistance - byRoute[0].routeDistance >= 2)) {
-    return byRoute[0].exit;
-  }
   const straight = ranked.filter((item) => item.turn <= 27).sort((x, y) => x.turn - y.turn);
   if (straight.length && (straight.length === 1 || straight[1].turn - straight[0].turn >= 15)) {
     return straight[0].exit;
@@ -7034,7 +7094,7 @@ function beginRoadJoin(exit, way, remaining) {
     (prevSign * (prevFixDistance - prevTrackDistance) - remaining - distanceIntoExit);
   const end = roadLanePose(roadTrack, exit.way, entryDistance);
   const join = { start, end, handle: Math.max(0.8, Math.min(4, (remaining + distanceIntoExit) * 0.42)),
-    lengths: [0], traveled: 0, startY: osmSimY, endY: getBridgeElevation(exit.way, entryDistance) };
+    lengths: [0], traveled: 0, startY: osmSimY, endY: end.y };
   let previous = start;
   for (let i = 1; i <= ROAD_JOIN_SAMPLES; i++) {
     const point = sampleRoadJoin(join, i / ROAD_JOIN_SAMPLES);
@@ -7068,11 +7128,11 @@ function advanceRoadJoin(step) {
   osmSimE = next.e;
   osmSimN = next.n;
   osmSimHeadingDeg = normalizeDeg(Math.atan2(next.fwdE, next.fwdN) * 180 / Math.PI);
-  osmSimY = getBridgeElevation(way, next.meters);
+  osmSimY = next.y;
 }
 
 function refreshRoadMatch() {
-  if (!acceptedPose || !osmSegments.length || Date.now() - acceptedPose.timestamp > GPS_STALE_MS) return;
+  if (!gpsHasFix || !acceptedPose || !osmSegments.length || Date.now() - acceptedPose.timestamp > GPS_STALE_MS) return;
   const [e, n] = latLonToAnchorEN(acceptedPose.lat, acceptedPose.lon);
   const moving = gpsKmh >= GPS_ZERO_KMH_THRESHOLD;
   const best = matchOsmSegment(e, n, gpsHeadingDeg, hasGpsHeading, moving);
@@ -7081,7 +7141,7 @@ function refreshRoadMatch() {
     const previous = osmHasSimPose
       ? matchOsmSegment(osmSimE, osmSimN, osmSimHeadingDeg, true, moving)
       : null;
-    if (previous?.dist <= 5) {
+    if (previous?.dist <= 5 && previous.seg.wayIdx === best.seg.wayIdx && previous.travelSign === best.travelSign) {
       const lock = { wayIdx: previous.seg.wayIdx, sign: previous.travelSign };
       const fix = matchOsmSegment(e, n, gpsHeadingDeg, hasGpsHeading, moving, lock);
       selectRoad(fix || previous, previous);
@@ -7133,7 +7193,16 @@ function refreshRoadMatch() {
     roadCandidate = null;
   }
 
-  if (!current) return;
+  if (!current || (moving && hasGpsHeading &&
+      Math.abs(shortestAngleDiffDeg(gpsHeadingDeg, current.travelBearingDeg)) > 70)) {
+    roadTrack = null;
+    osmMatchedWayIdx = -1;
+    matchedRoadName = '';
+    matchedMaxSpeed = 0;
+    updateEnvBadge();
+    updateSpeedLimitHud();
+    return;
+  }
   roadTrack.fixDistance = roadDistance(current);
   const deviation = current.rawLatOffset - roadTrack.center;
   const correction = Math.sign(deviation) * Math.max(0, Math.abs(deviation) - LANE_DEADZONE_M);
@@ -7158,9 +7227,9 @@ function updateOsmMotion(dt, speedMps) {
     const approach = Math.min(ROAD_LINK_LOOK_AHEAD_M, Math.max(2.5, speed * 0.28));
     if (remaining <= approach) {
       const cached = roadTrack.exitChoice;
-      if (!cached || cached.pose !== acceptedPose || cached.route !== osmRoutePtsEN || cached.idx !== osmRouteLastIdx) {
+      if (!cached || cached.pose !== acceptedPose) {
         roadTrack.exitChoice = {
-          pose: acceptedPose, route: osmRoutePtsEN, idx: osmRouteLastIdx,
+          pose: acceptedPose,
           exit: chooseConnectedRoad(way, roadTrack, remaining)
         };
       }
@@ -7195,27 +7264,21 @@ function updateOsmMotion(dt, speedMps) {
         osmSimE = laneE;
         osmSimN = laneN;
       } else {
-        const bearing = normalizeDeg(Math.atan2(offsetE, offsetN) * 180 / Math.PI);
-        const angle = shortestAngleDiffDeg(bearing, osmSimHeadingDeg);
-        const turn = Math.max(-145 * dt, Math.min(145 * dt, angle));
-        osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + turn);
-        const radians = osmSimHeadingDeg * Math.PI / 180;
-        const step = budget * Math.max(0, Math.cos(angle * Math.PI / 180));
-        osmSimE += Math.sin(radians) * step;
-        osmSimN += Math.cos(radians) * step;
+        // Correct the translation independently of yaw, even if the fix is behind us.
+        osmSimE += offsetE * budget / gap;
+        osmSimN += offsetN * budget / gap;
       }
       const delta = shortestAngleDiffDeg(tangent, osmSimHeadingDeg);
-      if (!roadTrack.joining && Math.abs(delta) > 5) {
-        roadTrack.joining = true;
-        osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + Math.max(-145 * dt, Math.min(145 * dt, delta)));
-      }
+      osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + Math.max(-145 * dt, Math.min(145 * dt, delta)));
+      if (Math.abs(delta) > 5) roadTrack.joining = true;
     } else {
       osmSimE = laneE;
       osmSimN = laneN;
       osmSimHeadingDeg = tangent;
     }
-    osmSimY += (getBridgeElevation(way, pose.meters) - osmSimY) * (1 - Math.exp(-7 * dt));
+    osmSimY = pose.y;
   } else {
+    osmSimY = 0;
     const [e, n] = latLonToAnchorEN(acceptedPose.lat, acceptedPose.lon);
     if (!osmHasSimPose) {
       osmSimE = e;
@@ -7238,6 +7301,7 @@ function updateOsmMotion(dt, speedMps) {
     }
   }
 
+  if (!hadPose && acceptedPose.mock && hasGpsHeading && !speed) osmSimHeadingDeg = gpsHeadingDeg;
   if (hadPose) osmTravelM = Math.hypot(osmSimE - previousE, osmSimN - previousN);
   osmHasSimPose = true;
   smoothedHeadingDeg = osmSimHeadingDeg;
@@ -7260,8 +7324,12 @@ function syncRoadVisibility() {
 
 window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, bearingAccuracy, mock = false) => {
   const fix = { lat, lon, accuracy, timestamp, speedKmh, mock: mock === true };
+  const hadFix = gpsHasFix;
+  const mockChanged = Boolean(acceptedPose?.mock) !== fix.mock;
+  if (acceptedPose && timestamp <= acceptedPose.timestamp) return;
+  const reacquiring = acceptedPose && (!hadFix || mockChanged || timestamp - acceptedPose.timestamp > GPS_STALE_MS);
   const jump = isGpsRelocation(fix, acceptedPose, 140);
-  const sample = classifyGpsFix(fix, acceptedPose, outlierPose, gpsKmh, Date.now(), {
+  const sample = classifyGpsFix(fix, reacquiring ? null : acceptedPose, outlierPose, gpsKmh, Date.now(), {
     accuracy: MAX_GPS_ACCURACY_M, stale: GPS_STALE_MS
   });
   if (!sample) return;
@@ -7270,9 +7338,20 @@ window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, beari
     return;
   }
 
+  if (reacquiring || sample.relocated) {
+    hasGpsHeading = false;
+    osmHasSimPose = false;
+    osmSimY = 0;
+    roadTrack = null;
+    roadCandidate = null;
+    roadJoin = null;
+    osmMatchedWayIdx = -1;
+    matchedRoadName = '';
+    matchedMaxSpeed = 0;
+  }
   const reliableBearing = headingDeg >= 0 && Number.isFinite(bearingAccuracy) &&
     bearingAccuracy >= 0 && bearingAccuracy <= RELIABLE_HEADING_MAX_ERROR_DEG;
-  if (speedKmh >= HEADING_MIN_KMH || (reliableBearing && speedKmh >= RELIABLE_HEADING_MIN_KMH)) {
+  if ((fix.mock && headingDeg >= 0) || speedKmh >= HEADING_MIN_KMH || (reliableBearing && speedKmh >= RELIABLE_HEADING_MIN_KMH)) {
     const heading = Number.isFinite(headingDeg) && headingDeg >= 0 ? headingDeg
       : sample.distance >= Math.max(1.5, Math.min(6, accuracy * 0.4))
         ? Math.atan2(sample.east, sample.north) * 180 / Math.PI : NaN;
@@ -7283,20 +7362,9 @@ window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, beari
     }
   }
 
-  const mockChanged = Boolean(acceptedPose?.mock) !== fix.mock;
-  if (sample.relocated) {
-    osmHasSimPose = false;
-    osmSimY = 0;
-    roadTrack = null;
-    roadCandidate = null;
-    roadJoin = null;
-    osmMatchedWayIdx = -1;
-    matchedRoadName = '';
-    matchedMaxSpeed = 0;
-  }
   outlierPose = null;
   acceptedPose = fix;
-  if (jump || fix.mock) {
+  if (jump || fix.mock || reacquiring) {
     osmTargetLat = lat;
     osmTargetLon = lon;
   }
@@ -7306,7 +7374,12 @@ window.__onGpsPose = (lat, lon, headingDeg, speedKmh, accuracy, timestamp, beari
   gpsHasFix = true;
   gpsKmh = Number.isFinite(speedKmh) && speedKmh >= GPS_ZERO_KMH_THRESHOLD ? speedKmh : 0;
   updateSpeedDisplay();
-  if (jump || mockChanged) {
+  if (fix.mock && gpsKmh === 0 && headingDeg >= 0 && osmHasSimPose && gpsHeadingDeg !== osmSimHeadingDeg) {
+    osmSimHeadingDeg = gpsHeadingDeg;
+    osmRotGroup.rotation.y = gpsHeadingDeg * Math.PI / 180;
+    updateOsmTraffic(0);
+  }
+  if (jump || mockChanged || reacquiring || !hadFix) {
     syncRoadVisibility();
     updateEnvBadge();
   }
@@ -7411,12 +7484,9 @@ window.__onRoadsUpdate = async (payload, contentKey) => {
     if (!projected || !pending()) return;
     const prepared = await prepareOsmSceneData(payload, projected, pending);
     if (!prepared || !pending()) return;
+    if (gpsHasFix && isGpsRelocation({ lat, lon }, acceptedPose, 390)) return;
     if (!prepared.rawWaysConverted.some(({ wayPts }) => wayPts.length >= 2)) return;
     osmData = payload;
-    if (gpsLat === null) {
-      gpsLat = lat;
-      gpsLon = lon;
-    }
     if (scene) {
       rebuildOsmGeometry(prepared);
       syncRoadVisibility();
@@ -8757,9 +8827,11 @@ window.__onWeatherUpdate = (code, tempC, isDay, windKmh, updatedMs) => {
 
 function applyEffectiveGear(gear, instantCam = false) {
   const isDrive = gear === 'drive';
+  if (controlMode === 'auto' && (instantCam || gear !== effectiveGear)) {
+    driveCamStyle = isDrive ? 'follow' : 'frontLeft';
+  }
   effectiveGear = gear;
-  if (isDrive) refreshRoadMatch();
-  if (isDrive) userPickedCamInPark = false;
+  if (isDrive && isOsmRoadEffective()) refreshRoadMatch();
   gearBadge.textContent = isDrive ? 'D' : 'P';
   gearBadge.classList.toggle('gear-d', isDrive);
   gearBadge.classList.toggle('gear-p', !isDrive);
@@ -8844,16 +8916,39 @@ function evaluateAutoGear(now) {
 
 window.__onGpsUpdate = (_rawKmh, hasFix, _accuracy, permState) => {
   gpsPermState = permState || gpsPermState;
-  if (!hasFix) {
+  if (!hasFix && gpsHasFix) {
     gpsHasFix = false;
     gpsKmh = 0;
+    outlierPose = null;
+    if (acceptedPose) {
+      gpsLat = gpsLon = null;
+      osmHasSimPose = false;
+      osmMatchedWayIdx = -1;
+      matchedRoadName = '';
+      matchedMaxSpeed = 0;
+      roadTrack = null;
+      roadJoin = null;
+      roadCandidate = null;
+      hasGpsHeading = false;
+      updateEnvBadge();
+      syncRoadVisibility();
+    }
   }
   updateSpeedDisplay();
 };
 
+let gpsWatch = null;
+let gpsRetry = null;
+function stopFallbackGeolocation() {
+  clearTimeout(gpsRetry);
+  if (gpsWatch !== null) navigator.geolocation.clearWatch(gpsWatch);
+  gpsWatch = null;
+}
+
 function initFallbackGeolocation() {
   if (window.AndroidBridge || !('geolocation' in navigator)) return;
-  navigator.geolocation.watchPosition(
+  if (document.hidden || gpsWatch !== null) return;
+  gpsWatch = navigator.geolocation.watchPosition(
     (pos) => {
       const mps = pos.coords && Number.isFinite(pos.coords.speed) ? pos.coords.speed : 0;
       window.__onGpsUpdate(Math.max(0, mps * 3.6), true, pos.coords.accuracy || 0, 'granted');
@@ -8865,9 +8960,11 @@ function initFallbackGeolocation() {
     },
     (err) => {
       const denied = err && err.code === 1;
+      stopFallbackGeolocation();
       window.__onGpsUpdate(0, false, 0, denied ? 'denied' : 'unknown');
+      if (!denied) gpsRetry = setTimeout(initFallbackGeolocation, 2000);
     },
-    { enableHighAccuracy: true, maximumAge: 1000, timeout: 10000 }
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
   );
 }
 
@@ -9599,7 +9696,7 @@ function nowRouteUpdateDue() {
 
 function startCarLoop() {
   if (rafId !== null || !renderer || carContextLost || activeTab !== 'car' || document.hidden || hostRenderPaused) return;
-  if (effectiveGear === 'drive') refreshRoadMatch();
+  if (effectiveGear === 'drive' && isOsmRoadEffective()) refreshRoadMatch();
   lastTime = performance.now();
   let nextFrame = lastTime;
   const loop = (now) => {
@@ -9609,7 +9706,11 @@ function startCarLoop() {
     const dt = Math.min(0.1, (now - lastTime) / 1000);
     lastTime = now;
 
-    if (gpsHasFix && Date.now() - gpsLastUpdateMs > GPS_STALE_MS) { gpsHasFix = false; gpsKmh = 0; updateSpeedDisplay(); }
+    if (gpsHasFix && Date.now() - gpsLastUpdateMs > GPS_STALE_MS) {
+      window.__onGpsUpdate(0, false, 0, gpsPermState);
+      stopFallbackGeolocation();
+      initFallbackGeolocation();
+    }
     evaluateAutoGear(Date.now());
 
     const lerpFactor = Math.min(1, dt * 6);
@@ -9748,6 +9849,8 @@ window.__setHostRenderPaused = (paused) => {
 };
 
 document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopFallbackGeolocation();
+  else initFallbackGeolocation();
   if (document.hidden) {
     stopCarLoop();
     cancelVectorRoadTimer();
