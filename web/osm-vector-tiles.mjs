@@ -4,7 +4,7 @@ import { parseRoadSpeed } from './road-geometry.mjs';
 
 const TILE_ROOT = 'https://tiles.openfreemap.org/planet';
 const ROAD_RADIUS = 400;
-const BUILDING_RADIUS = 230;
+const BUILDING_RADIUS = 280;
 const roadClasses = {
   motorway: 'motorway', trunk: 'trunk', primary: 'primary', secondary: 'secondary',
   tertiary: 'tertiary', minor: 'residential', service: 'service'

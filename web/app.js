@@ -4,7 +4,7 @@ import { fetchOsmVectorTile } from './osm-vector-tiles.mjs';
 import { connectSeatAudio } from './seat-audio.mjs';
 import { createRouteTracker } from './navigation.mjs';
 import { autoGearTarget, exceedsSpeedLimit, classifyGpsFix, isGpsRelocation } from './gps.mjs';
-import { estimatedRoadSpeed, parseRoadSpeed, laneCenters, rightLaneCenter, laneLayout, sampleDrivingCurve, dampHeading, roadChains, addRoadCell, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from './road-geometry.mjs';
+import { roadPaintOverlap, estimatedRoadSpeed, parseRoadSpeed, laneCenters, rightLaneCenter, laneLayout, sampleDrivingCurve, dampHeading, roadChains, addRoadCell, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from './road-geometry.mjs';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
@@ -140,6 +140,7 @@ const BUILDING_REAR_M = 18;
 const BUILDING_AHEAD_MARGIN_M = 42;
 const BUILDING_QUEUE_MS = 350;
 const BUILDING_TRANSITION_SECONDS = 0.75;
+const BUILDING_ENTRY_SECONDS = 1.05;
 const BLD_SHOP_COLORS = [0x334155, 0x475569, 0x57534e, 0x3f3f46, 0x1e3a5f, 0x4c1d95];
 const BLD_HOUSE_COLORS = [0x64748b, 0x78716c, 0x4b5563, 0x374151, 0x52525b, 0x292524];
 
@@ -4347,7 +4348,61 @@ function pushRoadArrowGeometry(pos, idx, cx, cz, fwdX, fwdZ, y) {
     neckX-leftX*.48,neckZ-leftZ*.48,cx+fwdX*1.75,cz+fwdZ*1.75,y);
 }
 
-function pushDashedStripAlongPolyline(pos, idx, vPts, yVals, latOff, halfStripW, yLift) {
+function forEachPaintSpan(gaps, start, end, draw) {
+  if (end <= start) return;
+  for (const [from,to] of gaps || []) {
+    if (from >= end) break;
+    if (to <= start) continue;
+    if (from > start) draw(start,from);
+    start = to;
+  }
+  if (start < end) draw(start,end);
+}
+
+function osmRoadPaintGaps(way, points, heights) {
+  const gaps = [];
+  for (let i = 0; i < points.length-1; i++) {
+    const e0 = -points[i].vx, n0 = points[i].vz;
+    const e1 = -points[i+1].vx, n1 = points[i+1].vz;
+    const de = e1-e0, dn = n1-n0, length = Math.hypot(de,dn);
+    if (length < 0.05) continue;
+    const seen = new Set();
+    const excluded = [];
+    for (let x = roadCell(Math.min(e0,e1)); x <= roadCell(Math.max(e0,e1)); x++) {
+      for (let z = roadCell(Math.min(n0,n1)); z <= roadCell(Math.max(n0,n1)); z++) {
+        for (const other of osmSegmentCells.get(x+','+z) || []) {
+          if (other.wayIdx === way.wayIdx || other.br !== way.br || seen.has(other)) continue;
+          seen.add(other);
+          const cross = Math.abs((de*other.uz-dn*other.ux)/length);
+          const pad = cross < 0.12 ? 0 : 0.75;
+          const overlap = roadPaintOverlap(e0,n0,e1,n1,other,pad,
+            cross < 0.12 ? 0.75-other.halfW : way.halfW);
+          if (!overlap) continue;
+          if (cross < 0.12 && (way.halfW > other.halfW ||
+              (way.halfW === other.halfW && way.wayIdx < other.wayIdx))) continue;
+          const middle = (overlap[0]+overlap[1])*0.5;
+          const along = ((e0+middle*de-other.e0)*other.ux +
+            (n0+middle*dn-other.n0)*other.uz)/other.len;
+          const otherY = other.y0 + (other.y1-other.y0)*Math.max(0,Math.min(1,along));
+          const ownY = heights[i] + (heights[i+1]-heights[i])*middle;
+          if (Math.abs(ownY-otherY) < 0.65) excluded.push(overlap);
+        }
+      }
+    }
+    if (!excluded.length) continue;
+    excluded.sort((a,b) => a[0]-b[0]);
+    const merged = [excluded[0]];
+    for (const overlap of excluded.slice(1)) {
+      const last = merged.at(-1);
+      if (overlap[0] <= last[1]) last[1] = Math.max(last[1],overlap[1]);
+      else merged.push(overlap);
+    }
+    gaps[i] = merged;
+  }
+  return gaps;
+}
+
+function pushDashedStripAlongPolyline(pos, idx, vPts, yVals, latOff, halfStripW, yLift, paintGaps) {
   const dashLen = 2.5;
   const period = 5.4;
   let phase = 0;
@@ -4368,10 +4423,12 @@ function pushDashedStripAlongPolyline(pos, idx, vPts, yVals, latOff, halfStripW,
     while (s < limit - 0.02) {
       if (phase < dashLen) {
         const rem = Math.min(dashLen - phase, limit - s);
-        if (rem >= 0.08) {
-          pushStripQuad(pos, idx, cx0 + ux * s, cz0 + uz * s, cx0 + ux * (s + rem), cz0 + uz * (s + rem), nx, nz, halfStripW,
-            yVals[i] + slope * s + yLift, yVals[i] + slope * (s + rem) + yLift);
-        }
+        forEachPaintSpan(paintGaps[i], s/segLen, (s+rem)/segLen, (from,to) => {
+          const a = from*segLen, b = to*segLen;
+          if (b-a < 0.08) return;
+          pushStripQuad(pos,idx,cx0+ux*a,cz0+uz*a,cx0+ux*b,cz0+uz*b,nx,nz,halfStripW,
+            yVals[i]+slope*a+yLift,yVals[i]+slope*b+yLift);
+        });
         s += rem;
         phase += rem;
         if (phase >= period - 0.001) phase = 0;
@@ -4386,7 +4443,7 @@ function pushDashedStripAlongPolyline(pos, idx, vPts, yVals, latOff, halfStripW,
 }
 
 // Clamped miter sürekli şerit üretici (virajlarda kesiksiz ve patlamasız)
-function pushMiteredRibbon(pos, uvs, idx, vPts, yVals, leftOff, rightOff, uvScaleU, uvScaleV, yLift, isClosed) {
+function pushMiteredRibbon(pos, uvs, idx, vPts, yVals, leftOff, rightOff, uvScaleU, uvScaleV, yLift, isClosed, paintGaps = null) {
   const n = vPts.length;
   if (n < 2) return;
   const miterN = new Array(n);
@@ -4451,16 +4508,23 @@ function pushMiteredRibbon(pos, uvs, idx, vPts, yVals, leftOff, rightOff, uvScal
 
   for (let i = 0; i < n - 1; i++) {
     const a = base + i * 2;
-    if (widthSpan <= 0.3 && (vPts[i].junction || vPts[i + 1].junction)) {
+    if (paintGaps) {
       const len = cumLen[i + 1] - cumLen[i];
-      const t0 = vPts[i].junction ? 5 / len : 0;
-      const t1 = vPts[i + 1].junction ? 1 - 5 / len : 1;
-      if (t1 <= t0) continue;
-      const start = pos.length / 3;
-      for (const t of [t0, t1]) {
-        for (let j = a * 3; j < a * 3 + 6; j++) pos.push(pos[j] + t * (pos[j + 6] - pos[j]));
-      }
-      idx.push(start, start+1, start+2, start+1, start+3, start+2);
+      if (len < 0.05) continue;
+      const from = vPts[i].junction ? 5/len : 0;
+      const to = vPts[i+1].junction ? 1-5/len : 1;
+      forEachPaintSpan(paintGaps[i],from,to,(t0,t1) => {
+        if ((t1-t0)*len < 0.08) return;
+        if (t0 === 0 && t1 === 1) {
+          idx.push(a,a+1,a+2,a+1,a+3,a+2);
+          return;
+        }
+        const start = pos.length / 3;
+        for (const t of [t0,t1]) {
+          for (let j = a*3; j < a*3+6; j++) pos.push(pos[j] + t*(pos[j+6]-pos[j]));
+        }
+        idx.push(start,start+1,start+2,start+1,start+3,start+2);
+      });
       continue;
     }
     idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
@@ -5532,8 +5596,9 @@ function removeStreamBuilding(stream, building) {
 
 function updateBuildingRise(stream, dt) {
   const position = stream.attributes.position;
-  const step = dt / BUILDING_TRANSITION_SECONDS;
   for (const building of stream.rising) {
+    const duration = building.targetRise === 1 ? BUILDING_ENTRY_SECONDS : BUILDING_TRANSITION_SECONDS;
+    const step = dt / duration;
     building.rise += Math.max(-step, Math.min(step, building.targetRise - building.rise));
     if (building.rise <= 0 && building.targetRise === 0) {
       removeStreamBuilding(stream,building);
@@ -5594,8 +5659,9 @@ function updateBuildingQueue(stream, now, originE, originN) {
     if (stream.active.has(item.key)) continue;
     const placement = measure(item);
     if (!placement.close) continue;
-    // Prioritize the next visible blocks, then the rest of the forward window.
-    item.priority = placement.distance + (placement.ahead < 0 ? 85 : 0);
+    const sideways = Math.sqrt(Math.max(0,placement.distance**2-placement.ahead**2));
+    item.priority = Math.max(0,placement.ahead-item.rearPad) + 1.6*sideways +
+      (placement.ahead < 0 ? 85 : 0);
     stream.queue.push(item);
   }
   stream.queue.sort((a,b) => a.priority-b.priority);
@@ -7003,6 +7069,7 @@ function rebuildOsmGeometry(prepared) {
   const roadIdx = [];
   const edgePos = [];
   const edgeIdx = [];
+  const paintWays = [];
   const centerPos = [];
   const centerIdx = [];
   const dashPos = [];
@@ -7112,24 +7179,7 @@ function rebuildOsmGeometry(prepared) {
     // 2) Yumuşak spline asfalt yol yüzeyi
     pushMiteredRibbon(roadPos, roadUv, roadIdx, vPts, yVals, halfW, -halfW, 3.5, 3.5, 0.0, isClosedLoop);
 
-    // 3) Kenar bordür çizgileri
-    const edgeOff = Math.max(0.2, halfW - 0.14);
-    const eHalf = wayBr === 1 ? 0.14 : 0.068;
-    pushMiteredRibbon(edgePos, null, edgeIdx, vPts, yVals, edgeOff + eHalf, edgeOff - eHalf, 0, 0, 0.015, isClosedLoop);
-    pushMiteredRibbon(edgePos, null, edgeIdx, vPts, yVals, -edgeOff + eHalf, -edgeOff - eHalf, 0, 0, 0.015, isClosedLoop);
-
-    // The lane centers and paint use the same boundaries in both travel directions.
-    const layout = laneLayout(halfW, lanes, oneway, metrics.forwardLanes);
-    for (let k = 1; k < lanes; k++) {
-      const offset = -halfW + k * layout.width;
-      const divider = !oneway && k === layout.forward;
-      if (divider && isMajor) {
-        pushMiteredRibbon(centerPos, null, centerIdx, vPts, yVals,
-          offset + 0.068, offset - 0.068, 0, 0, 0.019, isClosedLoop);
-      } else {
-        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, offset, divider ? 0.058 : 0.052, 0.018);
-      }
-    }
+    paintWays.push({way:wayObj,vPts,yVals,isMajor,forwardLanes:metrics.forwardLanes});
   }
 
   // Döner kavşak iç göbek bordür halkası (kaldırım matıyla)
@@ -7171,6 +7221,30 @@ function rebuildOsmGeometry(prepared) {
     osmWorldGroup.add(osmRoadMesh);
   }
 
+  indexRoadGeometry(osmSegments, osmWays, osmSegmentCells, osmExitCells, ROAD_LINK_GAP_M, OSM_MATCH_MAX_DIST_M);
+  for (const {way,vPts,yVals,isMajor,forwardLanes} of paintWays) {
+    const {halfW,lanes,oneway,br:wayBr,isClosedLoop} = way;
+    const gaps = osmRoadPaintGaps(way,vPts,yVals);
+    // 3) Kenar bordür çizgileri
+    const edgeOff = Math.max(0.2, halfW - 0.14);
+    const eHalf = wayBr === 1 ? 0.14 : 0.068;
+    pushMiteredRibbon(edgePos, null, edgeIdx, vPts, yVals, edgeOff + eHalf, edgeOff - eHalf, 0, 0, 0.015, isClosedLoop, gaps);
+    pushMiteredRibbon(edgePos, null, edgeIdx, vPts, yVals, -edgeOff + eHalf, -edgeOff - eHalf, 0, 0, 0.015, isClosedLoop, gaps);
+
+    // The lane centers and paint use the same boundaries in both travel directions.
+    const layout = laneLayout(halfW, lanes, oneway, forwardLanes);
+    for (let k = 1; k < lanes; k++) {
+      const offset = -halfW + k * layout.width;
+      const divider = !oneway && k === layout.forward;
+      if (divider && isMajor) {
+        pushMiteredRibbon(centerPos, null, centerIdx, vPts, yVals,
+          offset + 0.068, offset - 0.068, 0, 0, 0.019, isClosedLoop, gaps);
+      } else {
+        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, offset, divider ? 0.058 : 0.052, 0.018, gaps);
+      }
+    }
+  }
+
   if (edgePos.length > 0) {
     const edgeGeo = new THREE.BufferGeometry();
     edgeGeo.setAttribute('position', new THREE.Float32BufferAttribute(edgePos, 3));
@@ -7190,7 +7264,7 @@ function rebuildOsmGeometry(prepared) {
   }
 
   // Kavşakları, trafik ışıklarını ve yaya geçitlerini ÖNCE kur, osmLaneDashMesh'i TEK SEFERDE üret
-  indexRoadGeometry(osmSegments, osmWays, osmSegmentCells, osmExitCells, ROAD_LINK_GAP_M, OSM_MATCH_MAX_DIST_M);
+
   buildOsmIntersections();
   rebindTraffic(trafficCoordinates);
   buildOsmSignalsAndCrossings(osmData.signals, osmData.crossings, dashPos, dashIdx);

@@ -127,6 +127,27 @@ export function indexRoadGeometry(osmSegments, osmWays, osmSegmentCells, osmExit
 }
 
 // Offsets in this layout are positive to the right of the mapped way direction.
+// Intersect a line with the other road's surface in its local coordinates.
+export function roadPaintOverlap(e0,n0,e1,n1,road,padding,sidePadding=0) {
+  const de = e0-road.e0, dn = n0-road.n0;
+  const stepE = e1-e0, stepN = n1-n0;
+  const along = de*road.ux + dn*road.uz;
+  const across = de*road.uz - dn*road.ux;
+  const alongStep = stepE*road.ux + stepN*road.uz;
+  const acrossStep = stepE*road.uz - stepN*road.ux;
+  let start = 0, end = 1;
+  const clip = (position, delta, min, max) => {
+    if (Math.abs(delta) < 1e-7) return position >= min && position <= max;
+    const a = (min-position)/delta, b = (max-position)/delta;
+    start = Math.max(start, Math.min(a,b));
+    end = Math.min(end, Math.max(a,b));
+    return end > start;
+  };
+  const width = road.halfW + padding + sidePadding;
+  return clip(along,alongStep,-padding,road.len + padding) &&
+    clip(across,acrossStep,-width,width) ? [start,end] : null;
+}
+
 export function parseRoadSpeed(value) {
   const text = String(value ?? '').trim().toLowerCase();
   if (text === 'tr:urban') return 50;
