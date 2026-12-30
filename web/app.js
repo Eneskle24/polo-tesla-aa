@@ -133,8 +133,12 @@ const TREE_MIN_Z = -18;
 const TREE_CANOPY_COLORS = [0x1d3b27, 0x2d5a36, 0x1b4332, 0x3b6e3c];
 
 const BLD_COUNT = 36;
-const BLD_MIN_Z = -20;
-const BLD_SPAN_Z = 148;
+const BLD_MIN_Z = -12;
+const BLD_SPAN_Z = 272;
+const OSM_BUILDING_LIMIT = 450;
+const BUILDING_REAR_M = 18;
+const BUILDING_AHEAD_MARGIN_M = 42;
+const BUILDING_QUEUE_MS = 350;
 const BLD_SHOP_COLORS = [0x334155, 0x475569, 0x57534e, 0x3f3f46, 0x1e3a5f, 0x4c1d95];
 const BLD_HOUSE_COLORS = [0x64748b, 0x78716c, 0x4b5563, 0x374151, 0x52525b, 0x292524];
 
@@ -658,7 +662,7 @@ let osmBldEmissiveTex = null;
 let osmBldMat = null;
 let osmBldMats = [];
 let osmBldTexList = [];
-let osmBldMesh = null;
+let osmBuildingStream = null;
 let osmBuildingCells = new Map();
 let osmParsedBlds = [];
 
@@ -2394,9 +2398,10 @@ function applyBuildingMatrices(item, coastOn, effSide) {
     return;
   }
 
-  tmpDummy.position.set(item.x, item.h * 0.5 - 0.02, item.z);
+  const height = item.h * (item.rise === undefined ? 1 : Math.max(0.02, smoothstep(0,1,item.rise)));
+  tmpDummy.position.set(item.x, height * 0.5 - 0.02, item.z);
   tmpDummy.rotation.set(0, 0, 0);
-  tmpDummy.scale.set(item.w, item.h, item.d);
+  tmpDummy.scale.set(item.w, height, item.d);
   tmpDummy.updateMatrix();
   buildingInst.setMatrixAt(item.idx, tmpDummy.matrix);
 
@@ -2406,8 +2411,8 @@ function applyBuildingMatrices(item, coastOn, effSide) {
   if (shopGlowInst) {
     if (item.kind === 0) {
       const faceX = item.x - item.side * (item.w * 0.5 + 0.04);
-      tmpDummy.position.set(faceX, 1.35, item.z);
-      tmpDummy.scale.set(0.12, 1.25, item.d * 0.72);
+      tmpDummy.position.set(faceX, 1.35 * height/item.h, item.z);
+      tmpDummy.scale.set(0.12, 1.25 * height/item.h, item.d * 0.72);
     } else {
       tmpDummy.position.set(0, -60, 0);
       tmpDummy.scale.set(0.001, 0.001, 0.001);
@@ -4476,7 +4481,6 @@ function disposeOsmMeshes() {
   disposeMeshGeo(osmGreenGrassMesh); osmGreenGrassMesh = null;
   disposeMeshGeo(osmGreenPitchMesh); osmGreenPitchMesh = null;
   disposeMeshGeo(osmCoastMesh); osmCoastMesh = null;
-  disposeMeshGeo(osmBldMesh); osmBldMesh = null;
 
   const disposeInst = (inst) => { if (inst) { osmWorldGroup.remove(inst); if (typeof inst.dispose === 'function') inst.dispose(); } };
   disposeInst(osmLampPoleInst); osmLampPoleInst = null;
@@ -4734,7 +4738,9 @@ async function prepareOsmBuildingFootprints(bldList, project, seaSegments, yield
       if (n < minN) minN = n; if (n > maxN) maxN = n;
     }
     if (ringEN.length >= 3 && Math.hypot(ringEN[0].e - ringEN[ringEN.length - 1].e, ringEN[0].n - ringEN[ringEN.length - 1].n) < 0.25) {
-      ringEN.pop();
+      const duplicate = ringEN.pop();
+      sumE -= duplicate.e;
+      sumN -= duplicate.n;
     }
     if (ringEN.length < 3) continue;
 
@@ -5134,8 +5140,7 @@ function buildOsmGreenAreas(greenList) {
   osmGreenPitchMesh = buildBucketMesh(buckets.pitch);
 }
 
-function buildOsmBuildingsGeometry() {
-  if (!osmParsedBlds.length || !osmBldMats.length) return;
+function buildOsmBuildingGeometry(entry) {
   const pos = [];
   const norm = [];
   const uvs = [];
@@ -5177,8 +5182,8 @@ function buildOsmBuildingsGeometry() {
     groupBuckets[matIdx].push(base, base + 1, base + 2, base, base + 2, base + 3);
   };
 
-  for (let b = 0; b < osmParsedBlds.length; b++) {
-    const entry = osmParsedBlds[b];
+  {
+    const b = entry.bIdx;
     const { bld, area, cenE, cenN } = entry;
     const nearRoad = entry.ringEN.some(point => isPointOnAnyOsmRoad(point.e,point.n,1.2));
     const ringEN = nearRoad ? entry.ringEN.map(point => {
@@ -5370,24 +5375,240 @@ function buildOsmBuildingsGeometry() {
     }
   }
 
-  if (pos.length > 0) {
-    const idx = [];
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
-    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-    geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  return {pos, norm, uvs, cols, groupBuckets};
+}
 
-    for (let m = 0; m < groupBuckets.length; m++) {
-      const bk = groupBuckets[m];
-      if (!bk.length) continue;
-      const start = idx.length;
-      for (let k = 0; k < bk.length; k++) idx.push(bk[k]);
-      geo.addGroup(start, bk.length, m);
+const buildingViewPoint = new THREE.Vector3();
+
+function buildingVisible(x, y, z, radius) {
+  if (!camera) return false;
+  buildingViewPoint.set(x,y,z).applyMatrix4(camera.matrixWorldInverse);
+  const depth = -buildingViewPoint.z;
+  if (depth < -radius || depth > (scene.fog?.far || camera.far) + radius) return false;
+  const projection = camera.projectionMatrix.elements;
+  return Math.abs(buildingViewPoint.x) <= depth/projection[0] + radius*(1 + 1/projection[0])
+    && Math.abs(buildingViewPoint.y) <= depth/projection[5] + radius*(1 + 1/projection[5]);
+}
+
+function claimBuildingRange(pool, size) {
+  const index = pool.free.findIndex(range => range.size >= size);
+  if (index < 0) {
+    const offset = pool.end;
+    pool.end += size;
+    return {offset,size};
+  }
+  const range = pool.free[index];
+  const offset = range.offset;
+  range.offset += size;
+  range.size -= size;
+  if (!range.size) pool.free.splice(index,1);
+  return {offset,size};
+}
+
+function releaseBuildingRange(pool, range) {
+  pool.free.push(range);
+  pool.free.sort((a,b) => a.offset-b.offset);
+  for (let i = pool.free.length - 1; i > 0; i--) {
+    const before = pool.free[i-1], after = pool.free[i];
+    if (before.offset + before.size !== after.offset) continue;
+    before.size += after.size;
+    pool.free.splice(i,1);
+  }
+  const tail = pool.free.at(-1);
+  if (tail.offset + tail.size === pool.end) {
+    pool.end = tail.offset;
+    pool.free.pop();
+  }
+}
+
+function makeBuildingAttribute(Type, size, components, previous) {
+  const attribute = new THREE.BufferAttribute(new Type(size*components), components);
+  attribute.setUsage(THREE.DynamicDrawUsage);
+  if (previous) attribute.array.set(previous.array);
+  return attribute;
+}
+
+function buildBuildingStream() {
+  const group = new THREE.Group();
+  osmWorldGroup.add(group);
+  const attributes = { position:null, normal:null, uv:null, color:null };
+  const layers = osmBldMats.map(material => ({material,end:0,free:[],index:null,mesh:null}));
+  return {group,attributes,layers,vertices:{end:0,free:[]},active:new Map(),rising:new Set(),
+    queue:[],retire:[],nextQueueAt:0,lat:osmAnchorLat,lon:osmAnchorLon,cos:osmCosLat};
+}
+
+function refreshBuildingLayer(stream, layer) {
+  if (layer.mesh) {
+    stream.group.remove(layer.mesh);
+    layer.mesh.geometry.dispose();
+  }
+  const geometry = new THREE.BufferGeometry();
+  for (const [name,attribute] of Object.entries(stream.attributes)) geometry.setAttribute(name,attribute);
+  geometry.setIndex(layer.index);
+  geometry.setDrawRange(0,layer.end);
+  layer.mesh = new THREE.Mesh(geometry,layer.material);
+  layer.mesh.frustumCulled = false;
+  stream.group.add(layer.mesh);
+}
+
+function appendStreamBuilding(stream, item) {
+  const data = buildOsmBuildingGeometry(item.entry);
+  if (!data.pos.length) return;
+  const range = claimBuildingRange(stream.vertices,data.pos.length/3);
+  if (!stream.attributes.position || stream.vertices.end > stream.attributes.position.count) {
+    const size = Math.max(8192, stream.vertices.end, (stream.attributes.position?.count || 0)*2);
+    for (const [name, components] of [['position',3],['normal',3],['uv',2],['color',3]]) {
+      stream.attributes[name] = makeBuildingAttribute(Float32Array,size,components,stream.attributes[name]);
     }
-    geo.setIndex(idx);
-    osmBldMesh = new THREE.Mesh(geo, osmBldMats);
-    osmWorldGroup.add(osmBldMesh);
+    for (const layer of stream.layers) if (layer.index) refreshBuildingLayer(stream,layer);
+  }
+  const minRise = item.fogged ? 1 : 0;
+  const heights = minRise < 1 ? new Float32Array(range.size) : null;
+  for (let i = 0; i < range.size; i++) {
+    const j = i*3;
+    data.pos[j] = (data.pos[j] - item.originE) * stream.cos/osmCosLat;
+    data.pos[j+2] += item.originN;
+    if (heights) {
+      heights[i] = data.pos[j+1];
+      data.pos[j+1] *= 0.02;
+    }
+  }
+  for (const [name,values] of [['position',data.pos],['normal',data.norm],['uv',data.uvs],['color',data.cols]]) {
+    const attribute = stream.attributes[name];
+    const offset = range.offset*attribute.itemSize;
+    attribute.array.set(values,offset);
+    attribute.addUpdateRange(offset,values.length);
+    attribute.needsUpdate = true;
+  }
+  const indices = [];
+  data.groupBuckets.forEach((bucket,i) => {
+    if (!bucket.length) return;
+    const layer = stream.layers[i];
+    const block = claimBuildingRange(layer,bucket.length);
+    if (!layer.index || layer.end > layer.index.count) {
+      layer.index = makeBuildingAttribute(Uint32Array,Math.max(2048,layer.end,(layer.index?.count || 0)*2),1,layer.index);
+      refreshBuildingLayer(stream,layer);
+    }
+    for (let k = 0; k < bucket.length; k++) layer.index.array[block.offset+k] = range.offset + bucket[k];
+    layer.index.addUpdateRange(block.offset,block.size);
+    layer.index.needsUpdate = true;
+    layer.mesh.geometry.setDrawRange(0,layer.end);
+    indices.push({layer,block});
+  });
+  const building = {key:item.key,e:item.e,n:item.n,radius:item.radius,range,indices,heights,rise:minRise};
+  stream.active.set(item.key,building);
+  if (heights) stream.rising.add(building);
+}
+
+function removeStreamBuilding(stream, building) {
+  for (const {layer,block} of building.indices) {
+    // Unused triangles are degenerate until another building reuses this index range.
+    layer.index.array.fill(0,block.offset,block.offset+block.size);
+    layer.index.addUpdateRange(block.offset,block.size);
+    layer.index.needsUpdate = true;
+    releaseBuildingRange(layer,block);
+    layer.mesh.geometry.setDrawRange(0,layer.end);
+  }
+  releaseBuildingRange(stream.vertices,building.range);
+  stream.rising.delete(building);
+  stream.active.delete(building.key);
+}
+
+function updateBuildingRise(stream, dt) {
+  const position = stream.attributes.position;
+  for (const building of stream.rising) {
+    building.rise = Math.min(1,building.rise + dt/0.45);
+    const scale = Math.max(0.02,smoothstep(0,1,building.rise));
+    const start = building.range.offset*3;
+    for (let i = 0; i < building.heights.length; i++) {
+      position.array[start + i*3 + 1] = building.heights[i]*scale;
+    }
+    position.addUpdateRange(start,building.range.size*3);
+    position.needsUpdate = true;
+    if (building.rise === 1) {
+      building.heights = null;
+      stream.rising.delete(building);
+    }
+  }
+}
+
+function buildingPlacement(stream, entry, originE, originN) {
+  const {cenE,cenN,minE,maxE,minN,maxN,bld} = entry;
+  const [lat,lon] = anchorENToLatLon(cenE,cenN);
+  return {key:Math.round(lat*1e5)+','+Math.round(lon*1e5)+','+Math.round(entry.area/6),
+    e:(cenE+originE)*stream.cos/osmCosLat,n:cenN+originN,originE,originN,entry,
+    radius:Math.hypot(maxE-minE,maxN-minN,Math.min(60,Number(bld.h)||25))/2 + 3};
+}
+
+function updateBuildingQueue(stream, now, originE, originN) {
+  stream.nextQueueAt = now + BUILDING_QUEUE_MS;
+  stream.queue.length = stream.retire.length = 0;
+  stream.queueIndex = stream.retireIndex = 0;
+  const cosRatio = osmCosLat/stream.cos;
+  const far = scene.fog?.far || 165;
+  const heading = osmSimHeadingDeg * Math.PI/180;
+  const forwardE = Math.sin(heading), forwardN = Math.cos(heading);
+  const viewYaw = osmRotGroup.rotation.y;
+  const viewCos = Math.cos(viewYaw), viewSin = Math.sin(viewYaw);
+  const measure = (building) => {
+    const e = building.e*cosRatio-originE-osmSimE, n = building.n-originN-osmSimN;
+    const distance = Math.hypot(e,n);
+    const ahead = e*forwardE + n*forwardN;
+    const close = ahead >= -BUILDING_REAR_M - building.radius && distance <= far + BUILDING_AHEAD_MARGIN_M;
+    const x = -e*viewCos+n*viewSin;
+    const z = e*viewSin+n*viewCos;
+    return {close,distance,ahead,x,z};
+  };
+  for (const building of stream.active.values()) {
+    const placement = measure(building);
+    if (!placement.close && !buildingVisible(placement.x,building.radius-osmSimY,placement.z,building.radius)) {
+      stream.retire.push(building);
+    }
+  }
+  for (const entry of osmParsedBlds) {
+    const item = entry.streamPlacement ??= buildingPlacement(stream,entry,originE,originN);
+    if (stream.active.has(item.key)) continue;
+    const placement = measure(item);
+    if (!placement.close) continue;
+    // Prioritize the next visible blocks, then the rest of the forward window.
+    item.priority = placement.distance + (placement.ahead < 0 ? 85 : 0);
+    stream.queue.push(item);
+  }
+  stream.queue.sort((a,b) => a.priority-b.priority);
+}
+
+function buildOsmBuildingsBatchFrame(dt, now) {
+  if (!osmGroup?.visible || !Number.isFinite(osmAnchorLat) || !osmBldMats.length) return;
+  const stream = osmBuildingStream ??= buildBuildingStream();
+  const originE = (osmAnchorLon-stream.lon)*111320*osmCosLat;
+  const originN = (osmAnchorLat-stream.lat)*111320;
+  stream.group.scale.x = osmCosLat/stream.cos;
+  stream.group.position.set(originE,0,-originN);
+  // Re-evaluate the window at low frequency, with a tile swap invalidating the queue.
+  if (now >= stream.nextQueueAt) updateBuildingQueue(stream,now,originE,originN);
+  const deadline = performance.now() + 1.25;
+  for (let count = 0; count < 2 && stream.retireIndex < stream.retire.length; count++) {
+    const building = stream.retire[stream.retireIndex++];
+    const de = building.e*stream.group.scale.x-originE-osmSimE;
+    const dn = building.n-originN-osmSimN;
+    const yaw = osmRotGroup.rotation.y;
+    if (!buildingVisible(-de*Math.cos(yaw)+dn*Math.sin(yaw),building.radius-osmSimY,
+        de*Math.sin(yaw)+dn*Math.cos(yaw),building.radius)) removeStreamBuilding(stream,building);
+  }
+  updateBuildingRise(stream,dt);
+  for (let count = 0; count < 2 && stream.active.size < OSM_BUILDING_LIMIT; count++) {
+    if (stream.queueIndex >= stream.queue.length || performance.now() >= deadline) break;
+    const item = stream.queue[stream.queueIndex++];
+    if (stream.active.has(item.key)) continue;
+    // A building already in clear air grows from the ground over a few frames.
+    const e = item.e*osmCosLat/stream.cos-originE-osmSimE;
+    const n = item.n-originN-osmSimN;
+    const viewYaw = osmRotGroup.rotation.y;
+    const x = -e*Math.cos(viewYaw)+n*Math.sin(viewYaw);
+    const z = e*Math.sin(viewYaw)+n*Math.cos(viewYaw);
+    buildingViewPoint.set(x,0,z).applyMatrix4(camera.matrixWorldInverse);
+    item.fogged = -buildingViewPoint.z > (scene.fog?.far || 165) + item.radius;
+    appendStreamBuilding(stream,item);
   }
 }
 
@@ -6972,12 +7193,10 @@ function rebuildOsmGeometry(prepared) {
   buildOsmRoadArrows();
   buildOsmRoundaboutXmasTrees();
   // Finish the road first. A replacement tile cancels outstanding scenery work.
+  if (osmBuildingStream) osmBuildingStream.nextQueueAt = 0;
   sceneryTimer = setTimeout(() => {
-    buildOsmBuildingsGeometry();
-    sceneryTimer = setTimeout(() => {
-      buildOsmLampsAndGreenTrees(osmData.trees, osmData.lamps);
-      sceneryTimer = setTimeout(buildOsmParkedAndTraffic, 0);
-    }, 0);
+    buildOsmLampsAndGreenTrees(osmData.trees, osmData.lamps);
+    sceneryTimer = setTimeout(buildOsmParkedAndTraffic, 0);
   }, 0);
   buildOsmRouteRibbon();
   refreshOsmCoastFallback();
@@ -9926,9 +10145,17 @@ function updateDynamicRoadWorld(speedMps, dt) {
     for (let i = 0; i < buildingItems.length; i++) {
       const item = buildingItems[i];
       item.z -= dz;
-      if (item.z < BLD_MIN_Z) {
-        randomizeBuildingItem(item, item.z + BLD_SPAN_Z);
+      if (item.z < BLD_MIN_Z && !buildingVisible(item.x,item.h*0.5,item.z,
+          Math.hypot(item.w,item.h,item.d)*0.5)) {
+        const depth = Math.max(BLD_SPAN_Z + BLD_MIN_Z, (scene.fog?.far || 0) + 15);
+        const ahead = buildingItems.reduce((z,other) => other.side === item.side ? Math.max(z,other.z) : z, depth - 7);
+        randomizeBuildingItem(item, Math.max(depth, ahead + 7));
+        item.rise = 0;
         bldDirty = true;
+      }
+      if (item.rise !== undefined) {
+        item.rise += dt / 0.45;
+        if (item.rise >= 1) item.rise = undefined;
       }
       applyBuildingMatrices(item, coastOn, effSide);
     }
@@ -10243,6 +10470,7 @@ function startCarLoop() {
     updateAmbientWeather(dt, speedMps);
 
     updateFollowCamera(dt, now);
+    buildOsmBuildingsBatchFrame(dt, now);
     controls.update();
     barbiePreset?.update(camera, effectiveGear === 'park');
     renderer.render(scene, camera);
