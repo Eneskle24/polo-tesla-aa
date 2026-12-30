@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRouteTracker } from '../navigation.mjs';
 import { autoGearTarget, exceedsSpeedLimit, classifyGpsFix } from '../gps.mjs';
-import { parseRoadSpeed, estimatedRoadSpeed, laneCenters, laneLayout, sampleDrivingCurve, dampHeading, roadChains, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from '../road-geometry.mjs';
+import { roadPaintOverlap, parseRoadSpeed, estimatedRoadSpeed, laneCenters, laneLayout, sampleDrivingCurve, dampHeading, roadChains, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from '../road-geometry.mjs';
 
 const m = 111320;
 const point = (e, n) => [n / m, e / m];
@@ -199,4 +199,13 @@ test('speed limits accept Turkish urban tags and common numeric formats', () => 
   assert.equal(parseRoadSpeed('30 mph'), 48);
   assert.equal(parseRoadSpeed('signals'), 0);
   assert.ok(estimatedRoadSpeed('motorway') > estimatedRoadSpeed('residential'));
+});
+
+test('road paint clipping finds a crossing without a shared node and ignores a separated road', () => {
+  const road = {e0:-20,n0:15,ux:1,uz:0,len:40,halfW:3};
+  const overlap = roadPaintOverlap(0,0,0,30,road,0,2);
+  assert.deepEqual(overlap, [1/3,2/3]);
+  assert.equal(roadPaintOverlap(30,0,30,30,road,0,2), null);
+  const duplicate = {e0:0,n0:8,ux:0,uz:1,len:10,halfW:3};
+  assert.deepEqual(roadPaintOverlap(0,0,0,20,duplicate,0,-2.25), [.4,.9]);
 });
