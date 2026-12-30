@@ -126,6 +126,70 @@ export function indexRoadGeometry(osmSegments, osmWays, osmSegmentCells, osmExit
   }
 }
 
+// Offsets in this layout are positive to the right of the mapped way direction.
+export function laneLayout(halfWidth, lanes, oneway, forwardLanes = 0) {
+  const width = 2 * halfWidth / lanes;
+  const forward = oneway ? lanes : Math.min(lanes - 1, forwardLanes || Math.ceil(lanes / 2));
+  const divide = oneway || lanes === 1 ? null : halfWidth - forward * width;
+  return { width, forward, divide };
+}
+
+export function rightLaneCenter(seg) {
+  return seg.halfW * (1 - 1 / seg.lanes);
+}
+
+export function laneCenters(seg, sign) {
+  const { halfW, lanes, oneway } = seg;
+  const layout = laneLayout(halfW, lanes, oneway, seg.forwardLanes);
+  if (lanes === 1) return [0];
+  const count = oneway ? lanes : sign > 0 ? layout.forward : lanes - layout.forward;
+  const first = oneway ? -halfW : sign * layout.divide;
+  return Array.from({length:count}, (_, i) => first + (i + 0.5) * layout.width);
+}
+
+// Round the junction of adjacent line segments in a bounded window without adding mesh vertices.
+export function sampleDrivingCurve(pose, before, after, offset, lateral = 0) {
+  const { e, n, ux, uz, len } = pose;
+  const result = { e:e + ux*offset + uz*lateral, n:n + uz*offset - ux*lateral, ux, uz };
+  const atStart = offset < len / 2;
+  const next = atStart ? pose : after;
+  const prev = atStart ? before : pose;
+  if (!prev || !next) return result;
+  const along = atStart ? offset : offset - len;
+  const cut = Math.min(3.8, prev.len * 0.44, next.len * 0.44);
+  if (Math.abs(along) >= cut) return result;
+  const dot = prev.ux * next.ux + prev.uz * next.uz;
+  if (dot < -0.65 || dot > 0.9999) return result;
+  const t = (along + cut) / (2 * cut);
+  const vertexE = atStart ? e : e + ux*len;
+  const vertexN = atStart ? n : n + uz*len;
+  const turn = prev.uz * next.ux - prev.ux * next.uz;
+  // The lane tangent meets the same corner as the offset road ribbon.
+  const tangentShift = lateral * turn / (1 + dot);
+  const trim = Math.max(0.05, cut - Math.min(cut * 0.85, tangentShift));
+  // Blend between the offset endpoints explicitly. This keeps even tight inside curves continuous.
+  const aheadE = vertexE + next.uz*lateral + next.ux*cut;
+  const aheadN = vertexN - next.ux*lateral + next.uz*cut;
+  const startE = vertexE + prev.uz*lateral - prev.ux*cut;
+  const startN = vertexN - prev.ux*lateral - prev.uz*cut;
+  const u = 1 - t;
+  const handle = trim * 0.67;
+  const dx = aheadE - startE, dz = aheadN - startN;
+  result.e = startE + t*t*(3-2*t)*dx + 3*u*t*handle*(u*prev.ux - t*next.ux);
+  result.n = startN + t*t*(3-2*t)*dz + 3*u*t*handle*(u*prev.uz - t*next.uz);
+  result.ux = 2*u*t*dx + handle*(u*(1-3*t)*prev.ux + t*(3*t-2)*next.ux);
+  result.uz = 2*u*t*dz + handle*(u*(1-3*t)*prev.uz + t*(3*t-2)*next.uz);
+  const length = Math.hypot(result.ux,result.uz);
+  if (length > 1e-6) { result.ux /= length; result.uz /= length; }
+  else { result.ux = ux; result.uz = uz; }
+  return result;
+}
+
+export function dampHeading(current, target, dt, rate = 18) {
+  const delta = ((target - current + 540) % 360) - 180;
+  return (current + delta * (1 - Math.exp(-rate * dt)) + 360) % 360;
+}
+
 const normalizeDeg = (angle) => ((angle % 360) + 360) % 360;
 const shortestAngleDiffDeg = (angle, reference) => (angle - reference + 540) % 360 - 180;
 

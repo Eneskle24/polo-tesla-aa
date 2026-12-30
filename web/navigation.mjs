@@ -1,3 +1,5 @@
+import { sampleDrivingCurve } from './road-geometry.mjs';
+
 const METERS_PER_DEGREE = 111320;
 const OFF_ROUTE_M = 70;
 const ARRIVAL_M = 25;
@@ -42,7 +44,7 @@ export function createRouteTracker(route) {
     const size = Math.hypot(de, dn);
     distances[i] = length;
     if (size < 0.05) continue;
-    segments.push({ ...a, start: length, length: size, ue: de / size, un: dn / size,
+    segments.push({ ...a, start: length, length: size, len: size, ux: de / size, uz: dn / size, ue: de / size, un: dn / size,
       heading: (Math.atan2(de, dn) * 180 / Math.PI + 360) % 360 });
     length += size;
     distances[i] = length;
@@ -74,7 +76,7 @@ export function createRouteTracker(route) {
   return {
     length,
     progressMeters: () => current?.meters || 0,
-    sample(distance) {
+    sample(distance, lateral = 0) {
       const d = Math.max(0, Math.min(distance, length));
       let lo = 0, hi = segments.length - 1;
       while (lo < hi) {
@@ -84,8 +86,10 @@ export function createRouteTracker(route) {
       }
       const seg = segments[lo];
       const offset = d - seg.start;
-      return {lat: origin[0] + (seg.n + offset*seg.un)/METERS_PER_DEGREE,
-        lon: origin[1] + (seg.e + offset*seg.ue)/metersPerLon, heading: seg.heading};
+      const pose = sampleDrivingCurve(seg, segments[lo - 1], segments[lo + 1], offset, lateral);
+      return { lat: origin[0] + pose.n / METERS_PER_DEGREE,
+        lon: origin[1] + pose.e / metersPerLon,
+        heading: (Math.atan2(pose.ux, pose.uz) * 180 / Math.PI + 360) % 360 };
     },
     visibleRange() {
       const meters = current?.meters || 0;

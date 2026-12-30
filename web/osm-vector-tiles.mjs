@@ -111,6 +111,8 @@ export function decodeRoadTiles(tiles, lat, lon) {
         ways.push({ id: ways.length + 1, h: ramp ? hw + '_link' : hw, o: roundabout && props.oneway == null ? 1 : o, br, p,
           driveway, n: props.name || props['name:tr'] || '',
           l: /^[1-8]$/.test(props.lanes) ? Number(props.lanes) : 0,
+          lf: Number(props['lanes:forward']) || 0,
+          lb: Number(props['lanes:backward']) || 0,
           ms: /^[0-9]{1,3}$/.test(props.maxspeed) && +props.maxspeed >= 5 && +props.maxspeed <= 160 ? +props.maxspeed : 0,
           tl: props['turn:lanes'] || '',
           ...(roundabout ? { jb: 1 } : {}) });

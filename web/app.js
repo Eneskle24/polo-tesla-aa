@@ -4,7 +4,7 @@ import { fetchOsmVectorTile } from './osm-vector-tiles.mjs';
 import { connectSeatAudio } from './seat-audio.mjs';
 import { createRouteTracker } from './navigation.mjs';
 import { autoGearTarget, exceedsSpeedLimit, classifyGpsFix, isGpsRelocation } from './gps.mjs';
-import { roadChains, addRoadCell, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from './road-geometry.mjs';
+import { laneCenters, rightLaneCenter, laneLayout, sampleDrivingCurve, dampHeading, roadChains, addRoadCell, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from './road-geometry.mjs';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
@@ -161,7 +161,6 @@ const MAX_DPR = 1.5;
 const TARGET_FPS = 45;
 const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
 const MAX_CORRECTION_MPS = 3;
-const LANE_DEADZONE_M = 0.5;
 const HEADING_MIN_KMH = 6;
 const RELIABLE_HEADING_MIN_KMH = 3;
 const RELIABLE_HEADING_MAX_ERROR_DEG = 25;
@@ -170,7 +169,6 @@ const ROUTE_UPDATE_MS = 180;
 const ROAD_SWITCH_MARGIN_M = 3;
 const ROAD_SWITCH_HEADING_DEG = 45;
 const ROAD_SWITCH_FIXES = 3;
-const ROAD_TANGENT_HALF_SPAN_M = 1.25;
 const ROAD_LINK_GAP_M = 2.5;
 const ROAD_LINK_LOOK_AHEAD_M = 8;
 const ROAD_JOIN_SAMPLES = 12;
@@ -178,7 +176,6 @@ const FP_IDLE_MS = 3500;
 const DOCK_IDLE_MS = 3000;
 
 const OSM_MATCH_MAX_DIST_M = 30.0;
-const OSM_CAR_MARGIN_M = 0.92;
 const GPS_ZERO_KMH_THRESHOLD = 1.5;
 const OSM_PARKED_MAX_CARS = 152;
 const OSM_TRAFFIC_MAX_CARS = 32;
@@ -4284,11 +4281,13 @@ function resolveOsmRoadMetrics(way) {
     lanes = defaultLanes;
   }
 
+  const forwardLanes = Number.isInteger(way.lf) && way.lf > 0 && way.lf < lanes ? way.lf
+    : Number.isInteger(way.lb) && way.lb > 0 && way.lb < lanes ? lanes - way.lb : 0;
   const halfW = totalWidth * 0.5;
   const isMultiLane = (lanes >= 2 || isRoundabout) && hw !== 'service' && hw !== 'living_street';
   const isSingleLane = !isMultiLane && !isRoundabout && hw !== 'motorway' && hw !== 'trunk' && hw !== 'service';
 
-  return { hw, rawLanes, lanes, totalWidth, halfW, isMultiLane, isNarrowOrSingle: isSingleLane, isSingleLane, isRoundabout };
+  return { hw, rawLanes, lanes, forwardLanes, totalWidth, halfW, isMultiLane, isNarrowOrSingle: isSingleLane, isSingleLane, isRoundabout };
 }
 
 function pushStripQuad(pos, idx, x0, z0, x1, z1, nx, nz, halfStripW, y, endY = y) {
@@ -5804,9 +5803,9 @@ function buildOsmParkedAndTraffic() {
     for (let i = 0; i < Math.min(capacity, OSM_TRAFFIC_MAX_CARS); i++) {
       const way = trafficWays[i % trafficWays.length];
       const sign = way.oneway === -1 ? -1 : (way.oneway === 1 ? 1 : (i % 2 === 0 ? 1 : -1));
-      const corridor = getLaneCorridor(way.segs[0]);
-      const laneIdx = i % corridor.centers.length;
-      const laneLat = corridor.centers[laneIdx];
+      const centers = laneCenters(way.segs[0], sign);
+      const laneIdx = i % centers.length;
+      const laneLat = centers[laneIdx];
       const slotOnWay = Math.floor(i / trafficWays.length);
       if (slotOnWay >= Math.max(1, Math.floor(way.totalLen / 26))) continue;
       const span = Math.max(12, way.totalLen - 8);
@@ -6176,8 +6175,7 @@ function buildOsmRoadArrows() {
         const rgtE = fwdN, rgtN = -fwdE;
         const fwdVx = -fwdE, fwdVz = fwdN;
         const y = getBridgeElevation(way, distM) + 0.023;
-        const corridor = getLaneCorridor(seg);
-        const centers = corridor.centers;
+        const centers = laneCenters(seg, sign);
         const laneCnt = centers.length;
 
         let turnOpts = null;
@@ -6309,9 +6307,9 @@ function respawnTrafficCarDistant(tc, idx) {
   tc.wayIdx = bestWay.wayIdx;
   tc.sign = bestSign;
   tc.dist = bestSign === 1 ? 0.5 : Math.max(0.5, bestWay.totalLen - 0.5);
-  const corridor = getLaneCorridor(bestWay.segs[0]);
-  tc.laneIdx = idx % corridor.centers.length;
-  tc.laneLat = corridor.centers[tc.laneIdx];
+  const centers = laneCenters(bestWay.segs[0], bestSign);
+  tc.laneIdx = idx % centers.length;
+  tc.laneLat = centers[tc.laneIdx];
   tc.exiting = false;
   tc.retry = 0;
   tc.curSpeed = tc.baseSpeed * 0.7;
@@ -6446,8 +6444,8 @@ function updateOsmTraffic(dt) {
             tc.wayIdx = nWay.wayIdx;
             tc.sign = nextLink.sign;
             tc.dist = nextLink.distance;
-            const nextCorr = getLaneCorridor(nWay.segs[0]);
-            tc.laneLat = nextCorr.centers[tc.laneIdx % nextCorr.centers.length];
+            const centers = laneCenters(nWay.segs[0], nextLink.sign);
+            tc.laneLat = centers[tc.laneIdx % centers.length];
           } else {
             respawnTrafficCarDistant(tc, i);
           }
@@ -6897,6 +6895,7 @@ function rebuildOsmGeometry(prepared) {
             bearingDeg,
             halfW,
             lanes,
+            forwardLanes: metrics.forwardLanes,
             oneway,
             isRoundabout: metrics.isRoundabout,
             br: wayBr,
@@ -6929,27 +6928,16 @@ function rebuildOsmGeometry(prepared) {
     pushMiteredRibbon(edgePos, null, edgeIdx, vPts, yVals, edgeOff + eHalf, edgeOff - eHalf, 0, 0, 0.015, isClosedLoop);
     pushMiteredRibbon(edgePos, null, edgeIdx, vPts, yVals, -edgeOff + eHalf, -edgeOff - eHalf, 0, 0, 0.015, isClosedLoop);
 
-    // 4) Orta çizgi ve şerit ayırıcı kesikli çizgiler
-    if (oneway === 0 && halfW >= 2.35) {
-      if (isMajor) {
-        pushMiteredRibbon(centerPos, null, centerIdx, vPts, yVals, 0.068, -0.068, 0, 0, 0.019, isClosedLoop);
+    // The lane centers and paint use the same boundaries in both travel directions.
+    const layout = laneLayout(halfW, lanes, oneway, metrics.forwardLanes);
+    for (let k = 1; k < lanes; k++) {
+      const offset = -halfW + k * layout.width;
+      const divider = !oneway && k === layout.forward;
+      if (divider && isMajor) {
+        pushMiteredRibbon(centerPos, null, centerIdx, vPts, yVals,
+          offset + 0.068, offset - 0.068, 0, 0, 0.019, isClosedLoop);
       } else {
-        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, 0, 0.058, 0.018);
-      }
-    }
-
-    if (oneway === 0 && lanes >= 4) {
-      const halfLanes = Math.floor(lanes / 2);
-      const subStep = halfW / halfLanes;
-      for (let k = 1; k < halfLanes; k++) {
-        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, k * subStep, 0.052, 0.017);
-        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, -k * subStep, 0.052, 0.017);
-      }
-    } else if (oneway !== 0 && lanes >= 2) {
-      const laneStep = (halfW * 2) / lanes;
-      for (let k = 1; k < lanes; k++) {
-        const latOff = -halfW + k * laneStep;
-        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, latOff, 0.052, 0.017);
+        pushDashedStripAlongPolyline(dashPos, dashIdx, vPts, yVals, offset, divider ? 0.058 : 0.052, 0.018);
       }
     }
   }
@@ -7055,37 +7043,6 @@ function matchOsmSegment(e, n, heading, useHeading, moving, lock = null) {
     osmMatchedWayIdx, osmMatchedTravelSign, OSM_MATCH_MAX_DIST_M);
 }
 
-function getLaneCorridor(seg) {
-  const halfW = seg.halfW;
-  const maxSafe = Math.max(0.0, halfW - OSM_CAR_MARGIN_M);
-
-  if (seg.oneway === 0) {
-    if (halfW <= 2.35) {
-      return { minLat: -maxSafe, maxLat: maxSafe, centers: [0] };
-    }
-    const dirLanes = Math.max(1, Math.floor(seg.lanes / 2));
-    const minLat = Math.min(maxSafe, halfW >= 3.0 ? 0.92 : 0.42);
-    const maxLat = Math.max(minLat, maxSafe);
-    const laneW = halfW / dirLanes;
-    const centers = [];
-    for (let k = 0; k < dirLanes; k++) {
-      centers.push(Math.max(minLat, Math.min(maxLat, (k + 0.5) * laneW)));
-    }
-    return { minLat, maxLat, centers };
-  }
-
-  const dirLanes = Math.max(1, seg.lanes);
-  const minLat = -maxSafe;
-  const maxLat = maxSafe;
-  const laneW = (halfW * 2) / dirLanes;
-  const centers = [];
-  for (let k = 0; k < dirLanes; k++) {
-    const c = -halfW + (k + 0.5) * laneW;
-    centers.push(Math.max(minLat, Math.min(maxLat, c)));
-  }
-  return { minLat, maxLat, centers };
-}
-
 function roadDistance(match) {
   return match.seg.cumStart + match.t * match.seg.len;
 }
@@ -7109,7 +7066,7 @@ function sampleTrackedWay(way, distance) {
 
 function selectRoad(match, entry = match) {
   roadJoin = null;
-  const { centers } = getLaneCorridor(match.seg);
+  const centers = laneCenters(match.seg, match.travelSign);
   const center = centers.reduce((best, lane) =>
     Math.abs(lane - match.rawLatOffset) < Math.abs(best - match.rawLatOffset) ? lane : best);
   roadTrack = {
@@ -7117,9 +7074,7 @@ function selectRoad(match, entry = match) {
     sign: match.travelSign,
     distance: roadDistance(entry),
     fixDistance: roadDistance(match),
-    center,
     lane: center,
-    targetLane: center,
     joining: osmHasSimPose,
     exitChoice: null
   };
@@ -7133,18 +7088,18 @@ function selectRoad(match, entry = match) {
 
 function roadLanePose(track, way, distance) {
   const sample = sampleTrackedWay(way, distance);
-  const before = sampleTrackedWay(way, distance - track.sign * ROAD_TANGENT_HALF_SPAN_M);
-  const after = sampleTrackedWay(way, distance + track.sign * ROAD_TANGENT_HALF_SPAN_M);
-  const de = after.e - before.e, dn = after.n - before.n;
-  const length = Math.hypot(de, dn);
-  const fwdE = length > 1e-5 ? de / length : sample.seg.ux * track.sign;
-  const fwdN = length > 1e-5 ? dn / length : sample.seg.uz * track.sign;
-  const halfW = Math.max(0, sample.seg.halfW - OSM_CAR_MARGIN_M);
-  const lane = Math.max(-halfW, Math.min(halfW, track.lane));
+  const {seg, localT} = sample;
+  const i = seg.segIdx;
+  const before = way.segs[i-1] || (way.isClosedLoop ? way.segs.at(-1) : null);
+  const after = way.segs[i+1] || (way.isClosedLoop ? way.segs[0] : null);
+  const pose = sampleDrivingCurve({e:seg.e0,n:seg.n0,ux:seg.ux,uz:seg.uz,len:seg.len},
+    before, after, localT * seg.len, track.lane * track.sign);
   return {
-    e: sample.e + fwdN * lane,
-    n: sample.n - fwdE * lane,
-    fwdE, fwdN,
+    e: pose.e,
+    n: pose.n,
+    fwdE: pose.ux * track.sign,
+    fwdN: pose.uz * track.sign,
+    seg,
     y: sample.seg.y0 + (sample.seg.y1 - sample.seg.y0) * sample.localT
   };
 }
@@ -7324,9 +7279,6 @@ function refreshRoadMatch() {
     return;
   }
   roadTrack.fixDistance = roadDistance(current);
-  const deviation = current.rawLatOffset - roadTrack.center;
-  const correction = Math.sign(deviation) * Math.max(0, Math.abs(deviation) - LANE_DEADZONE_M);
-  roadTrack.targetLane = roadTrack.center + Math.max(-0.4, Math.min(0.4, correction * 0.18));
 }
 
 const simButton = document.getElementById('btn-simulation');
@@ -7447,6 +7399,10 @@ function tourExit(s, at = s.sign > 0 ? s.way.totalLen : 0) {
   return best;
 }
 
+function blendSimulationLane(current, target, dt) {
+  return current === undefined ? target : current + (target-current) * (1 - Math.exp(-5 * dt));
+}
+
 function simulationMotion(dt) {
   const s = simulation;
   if (pendingRouteRequest !== null) {
@@ -7460,9 +7416,12 @@ function simulationMotion(dt) {
     s.tracker = routeTracker;
     s.distance = routeTracker?.progressMeters() || 0;
     s.source = null;
+    s.joinE = s.joinN = 0;
   }
   if (!routed && s.source !== osmWays) startTour(s);
   if (s !== simulation || (!routed && !s.way)) return 0;
+  const previousWay = s.way;
+  const previousSign = s.sign;
   // Leave a mapped roundabout at a connected main-road node on the next pass.
   if (!routed && s.way.isClosedLoop && s.way.isRoundabout && s.lastLoop !== s.way) {
     s.lastLoop = s.way;
@@ -7514,7 +7473,7 @@ function simulationMotion(dt) {
   s.speed += Math.max(-3*dt, Math.min(2.3*dt, desired-s.speed));
   s.speed = Math.min(s.speed, limit/3.6);
   const step = Math.min(remaining,s.speed*dt);
-  let e,n,heading,seg;
+  let e,n,heading,seg,y;
   if (routed) {
     s.distance += step;
     const pose = routeTracker.sample(s.distance);
@@ -7524,7 +7483,16 @@ function simulationMotion(dt) {
       s.source = osmWays;
       s.routeMatch = matchOsmSegment(e,n,heading,true,true);
     }
-    seg = s.routeMatch?.dist < 12 ? s.routeMatch.seg : null;
+    const match = s.routeMatch;
+    seg = match && match.dist < Math.min(6, match.seg.halfW + 1) &&
+      Math.abs(shortestAngleDiffDeg(heading, match.travelBearingDeg)) < 55 ? match.seg : null;
+    const lane = seg ? rightLaneCenter(seg) : 0;
+    s.lane = blendSimulationLane(s.lane, lane, dt);
+    if (s.lane) {
+      const lanePose = routeTracker.sample(s.distance, s.lane);
+      [e,n] = latLonToAnchorEN(lanePose.lat,lanePose.lon);
+      heading = lanePose.heading;
+    }
   } else {
     s.distance += step*s.sign;
     if (remaining <= step + 0.001 && dt > 0) {
@@ -7542,8 +7510,16 @@ function simulationMotion(dt) {
       }
       s.exit = undefined;
     }
-    const pose = sampleTrackedWay(s.way,s.distance);
-    seg = pose.seg; e = pose.e; n = pose.n; heading = headingAt(pose,s.sign);
+    const lane = rightLaneCenter(s.way.segs[0]);
+    s.lane = blendSimulationLane(s.lane, lane, dt);
+    const pose = roadLanePose({lane:s.lane, sign:s.sign}, s.way, s.distance);
+    seg = pose.seg;
+    e = pose.e; n = pose.n; y = pose.y;
+    heading = normalizeDeg(Math.atan2(pose.fwdE, pose.fwdN) * 180 / Math.PI);
+    if (osmHasSimPose && (previousWay !== s.way || previousSign !== s.sign)) {
+      s.joinE = osmSimE - e;
+      s.joinN = osmSimN - n;
+    }
   }
   if (s.seg !== seg) {
     const changed = s.seg?.wayIdx !== seg?.wayIdx;
@@ -7553,10 +7529,17 @@ function simulationMotion(dt) {
     if (matchedMaxSpeed) s.speed = Math.min(s.speed, matchedMaxSpeed / 3.6);
     if (changed) { s.elapsed = 1; updateEnvBadge(); }
   }
-  const delta = shortestAngleDiffDeg(heading,before);
-  osmSimHeadingDeg = osmHasSimPose ? normalizeDeg(before + Math.max(-105*dt, Math.min(105*dt,delta))) : heading;
+  osmSimHeadingDeg = osmHasSimPose ? dampHeading(before, heading, dt) : heading;
+  if (s.joinE || s.joinN) {
+    const decay = Math.exp(-5 * dt);
+    s.joinE *= decay;
+    s.joinN *= decay;
+    if (Math.hypot(s.joinE,s.joinN) < 0.01) s.joinE = s.joinN = 0;
+    e += s.joinE;
+    n += s.joinN;
+  }
   osmSimE = e; osmSimN = n;
-  osmSimY = seg ? seg.y0 + (seg.y1-seg.y0)*Math.max(0,Math.min(1,((e-seg.e0)*seg.ux+(n-seg.n0)*seg.uz)/seg.len)) : 0;
+  osmSimY = y ?? (seg ? seg.y0 + (seg.y1-seg.y0)*Math.max(0,Math.min(1,((e-seg.e0)*seg.ux+(n-seg.n0)*seg.uz)/seg.len)) : 0);
   osmHasSimPose = true;
   osmTravelM = step;
   smoothedHeadingDeg = osmSimHeadingDeg;
@@ -7623,7 +7606,6 @@ function updateOsmMotion(dt, speedMps) {
     if (!roadTrack.joining) roadTrack.distance += sign * Math.max(0, speed + correction) * dt;
     if (!way.isClosedLoop) roadTrack.distance = Math.max(0, Math.min(way.totalLen, roadTrack.distance));
 
-    if (speed > 0) roadTrack.lane += (roadTrack.targetLane - roadTrack.lane) * (1 - Math.exp(-3 * dt));
     const pose = roadLanePose(roadTrack, way, roadTrack.distance);
     const laneE = pose.e, laneN = pose.n;
     const tangent = normalizeDeg(Math.atan2(pose.fwdE, pose.fwdN) * 180 / Math.PI);
@@ -7640,9 +7622,7 @@ function updateOsmMotion(dt, speedMps) {
         osmSimE += offsetE * budget / gap;
         osmSimN += offsetN * budget / gap;
       }
-      const delta = shortestAngleDiffDeg(tangent, osmSimHeadingDeg);
-      osmSimHeadingDeg = normalizeDeg(osmSimHeadingDeg + Math.max(-145 * dt, Math.min(145 * dt, delta)));
-      if (Math.abs(delta) > 5) roadTrack.joining = true;
+      osmSimHeadingDeg = tangent;
     } else {
       osmSimE = laneE;
       osmSimN = laneN;
@@ -7673,6 +7653,9 @@ function updateOsmMotion(dt, speedMps) {
     }
   }
 
+  if (hadPose && (roadTrack || roadJoin)) {
+    osmSimHeadingDeg = dampHeading(previousHeading, osmSimHeadingDeg, dt);
+  }
   if (!hadPose && acceptedPose.mock && hasGpsHeading && !speed) osmSimHeadingDeg = gpsHeadingDeg;
   if (hadPose) osmTravelM = Math.hypot(osmSimE - previousE, osmSimN - previousN);
   osmHasSimPose = true;
