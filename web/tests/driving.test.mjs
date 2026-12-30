@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRouteTracker } from '../navigation.mjs';
 import { autoGearTarget, exceedsSpeedLimit, classifyGpsFix } from '../gps.mjs';
-import { roadChains, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from '../road-geometry.mjs';
+import { laneCenters, laneLayout, sampleDrivingCurve, dampHeading, roadChains, findRoadMatch, indexRoadGeometry, prepareRoadTile, roadCell } from '../road-geometry.mjs';
 
 const m = 111320;
 const point = (e, n) => [n / m, e / m];
@@ -167,4 +167,29 @@ test('tight turns tolerate a close segment but reject a distant perpendicular st
   assert.ok(match(1,75));
   assert.equal(match(8,90),null);
   assert.equal(match(1,180),null);
+});
+
+test('lane centers and markings agree for two and three lanes in both directions', () => {
+  assert.deepEqual(laneCenters({halfW:3, lanes:2, oneway:0},1), [1.5]);
+  assert.deepEqual(laneCenters({halfW:3, lanes:2, oneway:0},-1), [1.5]);
+  assert.deepEqual(laneCenters({halfW:3, lanes:2, oneway:-1},-1), [-1.5,1.5]);
+  const three = {halfW:4.5, lanes:3, oneway:0, forwardLanes:1};
+  assert.equal(laneLayout(three.halfW, three.lanes,0,1).divide,1.5);
+  assert.deepEqual(laneCenters(three,1), [3]);
+  assert.deepEqual(laneCenters(three,-1), [0,3]);
+  assert.deepEqual(laneCenters({...three, oneway:1},1), [-3,0,3]);
+});
+
+test('lane curve is continuous across a right turn and heading damping wraps correctly', () => {
+  const first = {e:0,n:0,ux:0,uz:1,len:20};
+  const next = {e:0,n:20,ux:1,uz:0,len:20};
+  const a = sampleDrivingCurve(first,null,next,20,1.5);
+  const b = sampleDrivingCurve(next,first,null,0,1.5);
+  assert.deepEqual(a,b);
+  assert.ok(a.ux > 0 && a.uz > 0);
+  assert.equal(sampleDrivingCurve(first,null,next,15,1.5).e,1.5);
+  const target = dampHeading(359,1,0.1);
+  assert.ok(target < 1 || target > 359);
+  const split = dampHeading(dampHeading(359,1,0.05),1,0.05);
+  assert.ok(Math.abs(split-target)<1e-9);
 });
