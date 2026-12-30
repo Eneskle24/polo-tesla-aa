@@ -86,7 +86,7 @@ public class PoloWebEngine implements LocationListener {
     private static final float WEATHER_REFRESH_DIST_M = 5000f;
 
     private static final String DRIVING_CLASSES =
-            "^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$";
+            "^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$";
     private static final java.util.regex.Pattern DRIVING_ROAD = java.util.regex.Pattern.compile(DRIVING_CLASSES);
     private static final int OVERPASS_ROAD_RADIUS_M = 400;
     private static final int OVERPASS_GREEN_RADIUS_M = 280;
@@ -1499,6 +1499,11 @@ public class PoloWebEngine implements LocationListener {
 
                 String hw = tags.optString("highway", "residential");
                 if (!DRIVING_ROAD.matcher(hw).matches()) continue;
+                if ("service".equals(hw)) {
+                    String subtype = tags.optString("service", "");
+                    if ("parking_aisle".equals(subtype) || "driveway".equals(subtype)
+                            || "drive-through".equals(subtype) || "emergency_access".equals(subtype)) continue;
+                }
                 String name = tags.optString("name", "");
                 int lanes = 0;
                 if (tags.has("lanes")) {
