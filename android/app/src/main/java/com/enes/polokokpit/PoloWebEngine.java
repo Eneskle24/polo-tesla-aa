@@ -90,7 +90,7 @@ public class PoloWebEngine implements LocationListener {
     private static final java.util.regex.Pattern DRIVING_ROAD = java.util.regex.Pattern.compile(DRIVING_CLASSES);
     private static final int OVERPASS_ROAD_RADIUS_M = 400;
     private static final int OVERPASS_GREEN_RADIUS_M = 280;
-    private static final int OVERPASS_BLD_RADIUS_M = 210;
+    private static final int OVERPASS_BLD_RADIUS_M = 260;
     private static final int OVERPASS_DETAIL_RADIUS_M = 190;
     private static final int OVERPASS_COAST_RADIUS_M = 400;
     private static final double OVERPASS_MIN_MOVE_M = 140.0;
